@@ -53,6 +53,7 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "XDG_CONFIG_HOME",
     "SHARDC_DISABLE",
     "SHARDC_NO_CACHE",
+    "SHARDC_SPLIT_DEBUGINFO",
     "SHARDC_CONFIG",
     "SHARDC_WRAPPER_MODE",
     "SHARDC_COLOCATED_WORKER",
@@ -580,6 +581,7 @@ impl ClientTestEnv {
         }
         cmd.env("SHARDC_COLOCATED_WORKER", "1")
             .env("SHARDC_THIN_TARGET", "1")
+            .env("SHARDC_SPLIT_DEBUGINFO", "off")
             .env("SHARDC_DATA_DIR", &self.client_data_dir)
             .env("SHARDC_DAEMON_SOCKET", &self.daemon_socket)
             .env("XDG_CONFIG_HOME", &self.xdg_config_home)

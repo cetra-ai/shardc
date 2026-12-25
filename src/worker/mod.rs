@@ -20,6 +20,7 @@ pub mod runner;
 pub mod safe_fs;
 pub mod sandbox;
 pub mod seccomp;
+pub mod thinlto_prelink_cache;
 pub use crate::toolchain;
 pub mod tree_cache;
 pub mod vm_driver;

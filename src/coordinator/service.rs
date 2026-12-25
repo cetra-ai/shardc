@@ -49,10 +49,11 @@ use crate::coordinator::singleflight::{
 };
 use crate::coordinator::state::{
     AdminWorkerSnapshot, AssignCJobOutcome, AssignDecision, AssignedCJob, AssignedJob, AssignedShard,
-    CAS_PIN_GRACE, ClientShardsAssignment, CoordinatorState, DispatchAccess, JobEvent,
-    LiveReadStep, LiveUploadEntry, LiveUploadRegistry, LiveUploadTerminal, QueueWaiterGuard,
-    ResumeDtltoResult, S3InflightGuard, SessionLeaseError, ShardedAssignment, WorkerDigestLease,
-    extract_crate_name_from_execute_request,
+    CAS_PIN_GRACE, ClientShardsAssignment, CoordinatorState, DispatchAccess, JobDwoOutputLease,
+    JobEvent, LiveReadStep, LiveUploadEntry, LiveUploadRegistry, LiveUploadTerminal,
+    PendingRlibSplitUploadTicket, PlannedRlibSplitDisposition, PlannedRlibSplitSliceEntry,
+    QueueWaiterGuard, ResumeDtltoResult, S3InflightGuard, SessionLeaseError, ShardedAssignment,
+    WorkerDigestLease, extract_crate_name_from_execute_request,
 };
 use crate::coordinator::usage::UsageCounters;
 use crate::proto::admin_service_server::{AdminService, AdminServiceServer};
@@ -73,10 +74,12 @@ use crate::proto::{
     BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse, BitcodeCguResult,
     BitcodeCguTask, BitcodeShardSpec, BlobChunk, BuildSourceProto, BuildStatusProto,
     CHUNK_SIZE_BYTES, CObjectResult, ClusterStatus, ConfirmPresignedUploadsRequest,
-    ConfirmPresignedUploadsResponse, CoordinatorToWorker, CratesIoHint, CreateTokenRequest,
+    ConfirmPresignedUploadsResponse, ConfirmRlibSplitUploadRequest,
+    ConfirmRlibSplitUploadResponse, CoordinatorToWorker, CratesIoHint, CreateTokenRequest,
     CreateTokenResponse, DeliverShardObjects, DirectBlobHint, DownloadBlobRequest,
     DrainWorkerRequest, DrainWorkerResponse, DrainWorkerSignal, DriverKind, DtltoLeaderParkAck,
-    DtltoLeaderResumeGrant, DtltoTransientChunk, DtltoTransientUploadResponse, ExecuteCRequest,
+    DtltoLeaderResumeGrant, DtltoOutputArtifactKind, DtltoTransientChunk,
+    DtltoTransientUploadResponse, ExecuteCRequest,
     ExecuteCResponse, ExecuteEvent, ExecuteRequest, ExecuteShardsEvent, ExecuteShardsRequest,
     FindMissingBlobsRequest, FindMissingBlobsResponse, GetActionResultRequest,
     GetActionResultResponse, GetAdminOverviewRequest, GetAdminOverviewResponse, GetBuildRequest,
@@ -87,9 +90,11 @@ use crate::proto::{
     InputKind, InstallToolchain, JobSlotsGrant, LeasePrewarmSpecsRequest,
     LeasePrewarmSpecsResponse, LinkFallbackEvent, LinkMode, ListAdminEventsRequest,
     ListAdminEventsResponse, ListBuildsRequest, ListBuildsResponse, ListTokensRequest,
-    ListTokensResponse, ListWorkersRequest, ListWorkersResponse,
+    ListTokensResponse, ListWorkersRequest, ListWorkersResponse, LookupRlibSplitCacheRequest,
+    LookupRlibSplitCacheResponse,
     MAX_COORDINATOR_INLINE_INPUT_FILE_BYTES, MAX_COORDINATOR_INLINE_INPUT_TOTAL_BYTES,
-    MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_INPUT_BLOBS, MAX_INLINE_INPUT_FILE_BYTES,
+    MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_C_PREPROCESSED_RAW_BYTES,
+    MAX_INLINE_C_PREPROCESSED_WIRE_BYTES, MAX_INLINE_INPUT_BLOBS, MAX_INLINE_INPUT_FILE_BYTES,
     MAX_INLINE_INPUT_TOTAL_BYTES, MAX_INLINE_OUTPUT_BLOBS, MAX_INLINE_OUTPUT_FILE_BYTES,
     MAX_INLINE_OUTPUT_TOTAL_BYTES, MAX_VERIFY_AND_PIN_DIGESTS, MissingBlobsEvent, OutputFile,
     PROTOCOL_VERSION, PipelinedMetadataEvent, PoolQueueDepth,
@@ -100,12 +105,15 @@ use crate::proto::{
     ReportBuildRequest, ReportBuildResponse, ReportPrewarmResultRequest,
     ReportPrewarmResultResponse, RequestDtltoOutputUploadUrlRequest,
     RequestDtltoOutputUploadUrlResponse, RequestPresignedUploadUrlsRequest,
-    RequestPresignedUploadUrlsResponse, ConfirmDtltoOutputUploadRequest,
+    RequestPresignedUploadUrlsResponse, RequestRlibSplitUploadPlanRequest,
+    RequestRlibSplitUploadPlanResponse, RlibSplitPlannedSlice, RlibSplitSliceDisposition,
+    RlibSplitSliceDownload, ConfirmDtltoOutputUploadRequest,
     ConfirmDtltoOutputUploadResponse, RevokeTokenRequest, RevokeTokenResponse,
     RotateTokenRequest, RotateTokenResponse, SetTenantSuspendedRequest, SetTenantSuspendedResponse,
     ShardCguArtifact, ShardObjectsEvent, ShardRole, ShardSpec, ShardsAccepted,
     TenantAdminSummary, TokenRole, ThinLtoRequestBlobs, UpdateTenantQuotasRequest, UpdateTenantQuotasResponse,
     UploadBlobLiveAck, UploadBlobLiveStage, UploadBlobResponse, UsageBucketProto,
+    VerifyAndPinJobDwoOutputsRequest, VerifyAndPinJobDwoOutputsResponse,
     VerifyAndPinOutputsRequest, VerifyAndPinOutputsResponse, WhoAmIRequest,
     WhoAmIResponse, WorkerAdminInfo, WorkerRegistered, WorkerToCoordinator,
     batch_download_blob_event, coordinator_to_worker, execute_event, execute_shards_event,
@@ -388,33 +396,6 @@ pub(super) fn record_visibility_blob_status(
     Ok(())
 }
 
-fn record_visibility_blobs_batch_status(
-    state: &CoordinatorState,
-    namespace: &str,
-    blobs: &[(String, u64)],
-) -> Result<(), Status> {
-    if let Some(vis) = &state.cas_visibility
-        && !blobs.is_empty()
-    {
-        vis.record_blobs_batch(namespace, blobs).map_err(|e| {
-            Status::internal(format!("failed to record CAS visibility batch: {e}"))
-        })?;
-    }
-    Ok(())
-}
-
-fn record_visibility_blob_anyhow(
-    state: &CoordinatorState,
-    namespace: &str,
-    digest: &str,
-    size_bytes: u64,
-) -> anyhow::Result<()> {
-    if let Some(vis) = &state.cas_visibility {
-        vis.record_blob(namespace, digest, size_bytes)?;
-    }
-    Ok(())
-}
-
 fn record_visibility_blobs_batch_anyhow(
     state: &CoordinatorState,
     namespace: &str,
@@ -496,6 +477,266 @@ fn record_ingested_inline_blobs(
     )
 }
 
+fn record_output_visibility_for_job(
+    state: &CoordinatorState,
+    namespace: &str,
+    outputs: &[OutputFile],
+    committed_outputs: &[(String, u64)],
+    is_linked_binary: bool,
+) -> anyhow::Result<()> {
+    if !is_linked_binary {
+        return record_visibility_blobs_batch_with_kind_anyhow(
+            state,
+            namespace,
+            committed_outputs,
+            false,
+        );
+    }
+    let non_dwo_digests: HashSet<&str> = outputs
+        .iter()
+        .filter(|o| !crate::stub::is_dwo_output(&o.rel_path))
+        .map(|o| o.digest.as_str())
+        .collect();
+    let mut non_dwo_blobs = Vec::with_capacity(committed_outputs.len());
+    let mut dwo_only_blobs = Vec::new();
+    for (digest, size) in committed_outputs {
+        if non_dwo_digests.contains(digest.as_str()) {
+            non_dwo_blobs.push((digest.clone(), *size));
+        } else {
+            dwo_only_blobs.push((digest.clone(), *size));
+        }
+    }
+    if !non_dwo_blobs.is_empty() {
+        record_visibility_blobs_batch_with_kind_anyhow(state, namespace, &non_dwo_blobs, true)?;
+    }
+    if !dwo_only_blobs.is_empty() {
+        record_visibility_blobs_batch_with_kind_anyhow(state, namespace, &dwo_only_blobs, false)?;
+    }
+    Ok(())
+}
+
+fn record_ingested_inline_output_blobs(
+    state: &CoordinatorState,
+    caller_namespace: &str,
+    worker_token_id: Option<&str>,
+    outputs: &[OutputFile],
+    verified_bytes: &HashMap<String, Vec<u8>>,
+    is_linked_binary: bool,
+) -> anyhow::Result<()> {
+    if verified_bytes.is_empty() {
+        return Ok(());
+    }
+    let pairs: Vec<(String, u64)> = verified_bytes
+        .iter()
+        .map(|(d, raw)| (d.clone(), raw.len() as u64))
+        .collect();
+    if let Some(tid) = worker_token_id {
+        for (digest, _) in &pairs {
+            state.record_worker_uploaded_digest(tid, digest);
+        }
+    }
+    record_output_visibility_for_job(state, caller_namespace, outputs, &pairs, is_linked_binary)?;
+    for (d, sz) in pairs {
+        state.enqueue_s3_spill(d, sz);
+    }
+    Ok(())
+}
+
+async fn record_visibility_blob_status_async(
+    state: &CoordinatorState,
+    namespace: &str,
+    digest: &str,
+    size_bytes: u64,
+) -> Result<(), Status> {
+    let Some(vis) = state.cas_visibility.as_ref().map(Arc::clone) else {
+        return Ok(());
+    };
+    let ns = namespace.to_string();
+    let d = digest.to_string();
+    tokio::task::spawn_blocking(move || vis.record_blob(&ns, &d, size_bytes))
+        .await
+        .map_err(|e| Status::internal(format!("CAS visibility task failed: {e}")))?
+        .map_err(|e| Status::internal(format!("failed to record CAS visibility: {e}")))
+}
+
+async fn record_visibility_blobs_batch_status_async(
+    state: &CoordinatorState,
+    namespace: &str,
+    blobs: &[(String, u64)],
+) -> Result<(), Status> {
+    let Some(vis) = state.cas_visibility.as_ref().map(Arc::clone) else {
+        return Ok(());
+    };
+    if blobs.is_empty() {
+        return Ok(());
+    }
+    let ns = namespace.to_string();
+    let owned = blobs.to_vec();
+    tokio::task::spawn_blocking(move || vis.record_blobs_batch(&ns, &owned))
+        .await
+        .map_err(|e| Status::internal(format!("CAS visibility batch task failed: {e}")))?
+        .map_err(|e| Status::internal(format!("failed to record CAS visibility batch: {e}")))
+}
+
+async fn record_visibility_blob_anyhow_async(
+    state: &CoordinatorState,
+    namespace: &str,
+    digest: &str,
+    size_bytes: u64,
+) -> anyhow::Result<()> {
+    let Some(vis) = state.cas_visibility.as_ref().map(Arc::clone) else {
+        return Ok(());
+    };
+    let ns = namespace.to_string();
+    let d = digest.to_string();
+    tokio::task::spawn_blocking(move || vis.record_blob(&ns, &d, size_bytes))
+        .await
+        .map_err(|e| anyhow::anyhow!("CAS visibility task failed: {e}"))?
+}
+
+async fn record_visibility_blobs_batch_with_kind_anyhow_async(
+    state: &CoordinatorState,
+    namespace: &str,
+    blobs: &[(String, u64)],
+    is_linked_binary: bool,
+) -> anyhow::Result<()> {
+    let Some(vis) = state.cas_visibility.as_ref().map(Arc::clone) else {
+        return Ok(());
+    };
+    if blobs.is_empty() {
+        return Ok(());
+    }
+    let ns = namespace.to_string();
+    let owned = blobs.to_vec();
+    tokio::task::spawn_blocking(move || {
+        vis.record_blobs_batch_with_kind(&ns, &owned, is_linked_binary)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("CAS visibility batch task failed: {e}"))?
+}
+
+async fn record_ingested_inline_pairs_async(
+    state: &CoordinatorState,
+    caller_namespace: &str,
+    worker_token_id: Option<&str>,
+    pairs: &[(String, u64)],
+    is_client_upload: bool,
+    is_linked_binary: bool,
+) -> anyhow::Result<()> {
+    if pairs.is_empty() {
+        return Ok(());
+    }
+    if let Some(tid) = worker_token_id {
+        for (digest, _) in pairs {
+            state.record_worker_uploaded_digest(tid, digest);
+        }
+    }
+    record_visibility_blobs_batch_with_kind_anyhow_async(
+        state,
+        caller_namespace,
+        pairs,
+        is_linked_binary,
+    )
+    .await?;
+    for (d, sz) in pairs {
+        state.enqueue_s3_spill(d.clone(), *sz);
+    }
+    if is_client_upload {
+        let total_bytes: u64 = pairs
+            .iter()
+            .fold(0u64, |acc, (_, sz)| acc.saturating_add(*sz));
+        state
+            .usage
+            .record_cas_upload(caller_namespace, total_bytes);
+    }
+    Ok(())
+}
+
+async fn record_output_visibility_for_job_async(
+    state: &CoordinatorState,
+    namespace: &str,
+    outputs: &[OutputFile],
+    committed_outputs: &[(String, u64)],
+    is_linked_binary: bool,
+) -> anyhow::Result<()> {
+    if !is_linked_binary {
+        return record_visibility_blobs_batch_with_kind_anyhow_async(
+            state,
+            namespace,
+            committed_outputs,
+            false,
+        )
+        .await;
+    }
+    let non_dwo_digests: HashSet<&str> = outputs
+        .iter()
+        .filter(|o| !crate::stub::is_dwo_output(&o.rel_path))
+        .map(|o| o.digest.as_str())
+        .collect();
+    let mut non_dwo_blobs = Vec::with_capacity(committed_outputs.len());
+    let mut dwo_only_blobs = Vec::new();
+    for (digest, size) in committed_outputs {
+        if non_dwo_digests.contains(digest.as_str()) {
+            non_dwo_blobs.push((digest.clone(), *size));
+        } else {
+            dwo_only_blobs.push((digest.clone(), *size));
+        }
+    }
+    if !non_dwo_blobs.is_empty() {
+        record_visibility_blobs_batch_with_kind_anyhow_async(
+            state,
+            namespace,
+            &non_dwo_blobs,
+            true,
+        )
+        .await?;
+    }
+    if !dwo_only_blobs.is_empty() {
+        record_visibility_blobs_batch_with_kind_anyhow_async(
+            state,
+            namespace,
+            &dwo_only_blobs,
+            false,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn record_ingested_inline_output_blobs_async(
+    state: &CoordinatorState,
+    caller_namespace: &str,
+    worker_token_id: Option<&str>,
+    outputs: &[OutputFile],
+    verified_bytes: &HashMap<String, Vec<u8>>,
+    is_linked_binary: bool,
+) -> anyhow::Result<()> {
+    if verified_bytes.is_empty() {
+        return Ok(());
+    }
+    let pairs: Vec<(String, u64)> = verified_bytes
+        .iter()
+        .map(|(d, raw)| (d.clone(), raw.len() as u64))
+        .collect();
+    if let Some(tid) = worker_token_id {
+        for (digest, _) in &pairs {
+            state.record_worker_uploaded_digest(tid, digest);
+        }
+    }
+    record_output_visibility_for_job_async(
+        state,
+        caller_namespace,
+        outputs,
+        &pairs,
+        is_linked_binary,
+    )
+    .await?;
+    for (d, sz) in pairs {
+        state.enqueue_s3_spill(d, sz);
+    }
+    Ok(())
+}
+
 fn non_system_tenant_opt(ns: &str) -> Option<String> {
     (!ns.is_empty() && ns != PUBLIC_NAMESPACE && ns != LEGACY_NAMESPACE).then(|| ns.to_string())
 }
@@ -541,10 +782,43 @@ fn verify_and_pin_outputs_or_live(
     outputs: &[OutputFile],
     allow_live: bool,
     is_linked_binary: bool,
+    authorized_dwos: Option<&HashMap<String, u64>>,
 ) -> Result<VerifiedOutputs, CasError> {
+    if outputs.len() > crate::proto::MAX_JOB_COMPLETED_OUTPUTS {
+        return Err(CasError::NotFound(format!(
+            "output count {} exceeds max {}",
+            outputs.len(),
+            crate::proto::MAX_JOB_COMPLETED_OUTPUTS
+        )));
+    }
     let mut pins = Vec::with_capacity(outputs.len());
     let mut committed_outputs = Vec::with_capacity(outputs.len());
+    let mut seen_rel_paths: HashSet<&str> = HashSet::with_capacity(outputs.len());
     for output in outputs {
+        if !seen_rel_paths.insert(output.rel_path.as_str()) {
+            return Err(CasError::NotFound(format!(
+                "duplicate output rel_path: {}",
+                output.rel_path
+            )));
+        }
+        if crate::stub::is_dwo_output(&output.rel_path)
+            && let Some(allowlist) = authorized_dwos
+            && let Some(&expected_size) = allowlist.get(&output.digest)
+        {
+            if output.size_bytes != expected_size {
+                return Err(CasError::NotFound(output.digest.clone()));
+            }
+            match state.pin_or_verify_blob_any_tier(&output.digest, CAS_PIN_GRACE) {
+                Ok((pin_opt, actual_size)) if actual_size == expected_size => {
+                    if let Some(pin) = pin_opt {
+                        pins.push(pin);
+                    }
+                    committed_outputs.push((output.digest.clone(), actual_size));
+                    continue;
+                }
+                Ok(_) | Err(_) => return Err(CasError::NotFound(output.digest.clone())),
+            }
+        }
         if state.verify_worker_output_provenance(
             worker_token_ids,
             caller_namespace,
@@ -565,13 +839,15 @@ fn verify_and_pin_outputs_or_live(
         if !allow_live {
             return Err(CasError::NotFound(output.digest.clone()));
         }
+        let output_is_linked_binary =
+            is_linked_binary && !crate::stub::is_dwo_output(&output.rel_path);
         if state.live_uploads.verify_and_authorize_for_worker(
             &output.digest,
             output.size_bytes,
             worker_token_ids,
             caller_namespace,
             state.is_multi_tenant(),
-            is_linked_binary,
+            output_is_linked_binary,
         ) {
             continue;
         }
@@ -593,6 +869,79 @@ fn verify_and_pin_outputs_or_live(
         return Err(CasError::NotFound(output.digest.clone()));
     }
     Ok((pins, committed_outputs))
+}
+
+/// Verifies provenance, pins in local CAS, and records tenant visibility for a non-S3
+/// `CasBlobDigest` binary delta. Returns `Some((PinGuard, digest))` if verified and pinned;
+/// clears `*binary_delta = None` and returns `None` if verification, pinning, size check, or
+/// visibility persistence fails. Leaves non-`CasBlobDigest` deltas untouched.
+fn verify_and_pin_cas_binary_delta(
+    state: &CoordinatorState,
+    caller_namespace: &str,
+    worker_tids: &[&str],
+    log_context: &str,
+    worker_id: &str,
+    binary_delta: &mut Option<crate::proto::BinaryDeltaDelivery>,
+) -> Option<(PinGuard, String)> {
+    let Some(crate::proto::BinaryDeltaDelivery {
+        delta_size,
+        payload:
+            Some(crate::proto::binary_delta_delivery::Payload::CasBlobDigest(cas_digest)),
+        ..
+    }) = binary_delta.as_ref()
+    else {
+        return None;
+    };
+    let cas_digest = cas_digest.clone();
+    let delta_size = *delta_size;
+
+    if !state.verify_worker_output_provenance(worker_tids, caller_namespace, &cas_digest) {
+        tracing::warn!(
+            context = log_context,
+            worker_id,
+            cas_digest = %cas_digest,
+            delta_size,
+            "dropping CasBlobDigest binary delta without worker output provenance"
+        );
+        *binary_delta = None;
+        return None;
+    }
+
+    let key = CasBlobKey::new(cas_digest.clone(), false);
+    match state.cas.pin_with_size(&key, CAS_PIN_GRACE) {
+        Ok((pin, actual_size)) if actual_size == delta_size => {
+            if let Err(err) = record_visibility_blobs_batch_with_kind_anyhow(
+                state,
+                caller_namespace,
+                &[(cas_digest.clone(), delta_size)],
+                true,
+            ) {
+                tracing::warn!(
+                    context = log_context,
+                    worker_id,
+                    cas_digest = %cas_digest,
+                    error = %err,
+                    "failed recording CAS visibility for binary delta; dropping delta"
+                );
+                *binary_delta = None;
+                None
+            } else {
+                Some((pin, cas_digest))
+            }
+        }
+        pin_res => {
+            tracing::warn!(
+                context = log_context,
+                worker_id,
+                cas_digest = %cas_digest,
+                pin_ok = pin_res.is_ok(),
+                delta_size,
+                "dropping missing or size-mismatched CasBlobDigest binary delta"
+            );
+            *binary_delta = None;
+            None
+        }
+    }
 }
 
 fn spawn_s3_delete_guards(state: &Arc<CoordinatorState>, s3_guards: Vec<S3InflightGuard>) {
@@ -710,12 +1059,6 @@ fn store_linked_binary_action_cache_entry(
     }
 }
 
-fn total_output_bytes(outputs: &[OutputFile]) -> u64 {
-    outputs
-        .iter()
-        .fold(0u64, |acc, o| acc.saturating_add(o.size_bytes))
-}
-
 /// Evaluates whether a completed job may satisfy CAS verification via in-flight
 /// `UploadBlobLive` (`allow_live`) and whether its result should be written to
 /// Action Cache (`should_write_ac`).
@@ -739,7 +1082,9 @@ fn evaluate_completion_cache_policy(
         // !omit_output_blobs; accept live completion and skip AC write.
         return (!req.omit_output_blobs, false);
     }
-    if max_cached_binary_bytes == 0 || total_output_bytes(outputs) > max_cached_binary_bytes {
+    if max_cached_binary_bytes == 0
+        || crate::stub::binary_cache_policy_output_bytes(outputs) > max_cached_binary_bytes
+    {
         // Oversized binary (or coordinator cap == 0): worker used UploadBlobLive;
         // accept live completion and skip AC write.
         return (!req.omit_output_blobs, false);
@@ -963,6 +1308,9 @@ fn collect_inline_outputs_blocking(
         if omit_stub_eligible && crate::stub::is_stub_eligible_output(&out.rel_path) {
             continue;
         }
+        if crate::stub::is_dwo_output(&out.rel_path) {
+            continue;
+        }
         if out.size_bytes > MAX_INLINE_OUTPUT_FILE_BYTES as u64 {
             continue;
         }
@@ -1026,6 +1374,8 @@ async fn send_execute_event_with_blobs(
         matched_action_key: None,
         dtlto_telemetry: None,
         binary_delta: None,
+        assigned_parallel_frontend_threads: 0,
+        assigned_cpu_slots: 0,
     }))
     .await
     .is_ok()
@@ -1067,6 +1417,8 @@ async fn send_completed_event(
     matched_action_key: Option<String>,
     dtlto_telemetry: Option<crate::proto::DtltoJobTelemetry>,
     binary_delta: Option<crate::proto::BinaryDeltaDelivery>,
+    assigned_parallel_frontend_threads: u32,
+    assigned_cpu_slots: u32,
 ) -> bool {
     tx.send(Ok(ExecuteEvent {
         event: Some(execute_event::Event::Completed(result)),
@@ -1080,6 +1432,8 @@ async fn send_completed_event(
         matched_action_key,
         dtlto_telemetry,
         binary_delta,
+        assigned_parallel_frontend_threads,
+        assigned_cpu_slots,
     }))
     .await
     .is_ok()
@@ -1103,6 +1457,8 @@ async fn send_accepted_event(
         matched_action_key: None,
         dtlto_telemetry: None,
         binary_delta: None,
+        assigned_parallel_frontend_threads: 0,
+        assigned_cpu_slots: 0,
     }))
     .await
     .is_ok()
@@ -1119,7 +1475,9 @@ async fn try_lookup_single_key_in(
     let Some(result) = state.action_cache.get_in(hit_ns, key)? else {
         return Ok(None);
     };
-    if is_linked_binary && total_output_bytes(&result.outputs) > state.config.max_cached_binary_bytes
+    if is_linked_binary
+        && crate::stub::binary_cache_policy_output_bytes(&result.outputs)
+            > state.config.max_cached_binary_bytes
     {
         return Ok(None);
     }
@@ -1132,7 +1490,7 @@ async fn try_lookup_single_key_in(
             return Ok(None);
         }
     }
-    match verify_and_pin_outputs_or_live(state, hit_ns, &[], &result.outputs, false, false) {
+    match verify_and_pin_outputs_or_live(state, hit_ns, &[], &result.outputs, false, false, None) {
         Ok((_pins, _committed)) => {
             let cas = Arc::clone(&state.cas);
             let hot_cache = Arc::clone(&state.hot_cache);
@@ -1288,6 +1646,44 @@ async fn try_lookup_c_object_in(
 
     drop(pin_guard);
     Ok(Some((result, inline_object)))
+}
+
+async fn try_lookup_remote_c_ac_or_no_worker(
+    state: &CoordinatorState,
+    ns: &str,
+    access: &DispatchAccess,
+    req: &ExecuteCRequest,
+    max_pin_bytes: Option<u64>,
+) -> Result<Option<ExecuteCResponse>, Status> {
+    let distinct_clangs =
+        state.distinct_online_clang_infos(access, &req.target_triple, &req.language);
+    if distinct_clangs.is_empty() {
+        return Ok(Some(ExecuteCResponse {
+            fallback_reason: "no_matching_clang_worker".to_string(),
+            ..Default::default()
+        }));
+    }
+
+    if !req.no_cache && state.config.max_cached_c_object_bytes > 0 {
+        for clang_info in &distinct_clangs {
+            let key = compute_remote_c_action_key(req, clang_info);
+            if let Some((result, inline_object)) =
+                try_lookup_c_object_in(state, ns, ns, &req.session_id, max_pin_bytes, &key).await?
+            {
+                state.usage.record_c_ac_hit(ns);
+                return Ok(Some(ExecuteCResponse {
+                    cache_hit: true,
+                    result: Some(result),
+                    inline_object,
+                    fallback_reason: String::new(),
+                    worker_clang_version: clang_info.clang_version.clone(),
+                    duration_ms: 0,
+                }));
+            }
+        }
+    }
+
+    Ok(None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1624,7 +2020,7 @@ impl CasService for CasServiceImpl {
         match &principal {
             AuthPrincipal::Tenant { .. } | AuthPrincipal::Prewarmer { .. } => {
                 let ns = principal_namespace(&principal);
-                record_visibility_blob_status(&self.state, ns, &resp.digest, resp.committed_bytes)?;
+                record_visibility_blob_status_async(&self.state, ns, &resp.digest, resp.committed_bytes).await?;
                 self.state.pin_digests_for_session_in(
                     ns,
                     &session_id,
@@ -2026,7 +2422,7 @@ impl CasService for CasServiceImpl {
                 .iter()
                 .map(|r| (r.digest.clone(), r.committed_bytes))
                 .collect();
-            record_visibility_blobs_batch_status(&self.state, ns, &committed_pairs)?;
+            record_visibility_blobs_batch_status_async(&self.state, ns, &committed_pairs).await?;
         }
         let mut by_session: HashMap<&str, Vec<&str>> = HashMap::new();
         for (sid, digest) in &session_bindings {
@@ -2438,6 +2834,7 @@ impl CasService for CasServiceImpl {
                     (digest, expected_raw_size, head_res)
                 });
             }
+            let mut to_record: Vec<(String, u64, u64)> = Vec::new();
             while let Some(res) = join_set.join_next().await {
                 let (digest, expected_raw_size, head_res) = res.map_err(|e| {
                     Status::internal(format!("ConfirmPresignedUploads HEAD task failed: {e}"))
@@ -2448,25 +2845,7 @@ impl CasService for CasServiceImpl {
                             missing_digests.push(digest);
                             continue;
                         }
-                        s3.record_uploaded(&digest, expected_raw_size, s3_size)
-                            .map_err(|e| {
-                                let msg = format!(
-                                    "failed to record S3 upload metadata for {digest}: {e}"
-                                );
-                                self.state.admin_events.record(
-                                    AdminEventSeverity::Error,
-                                    AdminEventCategory::CasError,
-                                    None,
-                                    None,
-                                    None,
-                                    &msg,
-                                );
-                                Status::internal(msg)
-                            })?;
-                        if let AuthPrincipal::Worker { token_id, .. } = &principal {
-                            self.state.record_worker_uploaded_digest(token_id, &digest);
-                        }
-                        confirmed_digests.push(digest);
+                        to_record.push((digest, expected_raw_size, s3_size));
                     }
                     Ok(_) => {
                         missing_digests.push(digest);
@@ -2489,6 +2868,43 @@ impl CasService for CasServiceImpl {
                         );
                         missing_digests.push(digest);
                     }
+                }
+            }
+            let mut batch_to_record: Vec<(String, u64, u64)> = Vec::with_capacity(to_record.len());
+            for (digest, expected_raw_size, s3_size) in to_record {
+                if self.state.is_s3_spill_in_flight(&digest) {
+                    missing_digests.push(digest);
+                } else {
+                    batch_to_record.push((digest, expected_raw_size, s3_size));
+                }
+            }
+            if !batch_to_record.is_empty() {
+                let s3_c = Arc::clone(s3);
+                let batch = batch_to_record.clone();
+                tokio::task::spawn_blocking(move || s3_c.record_uploaded_batch(&batch))
+                    .await
+                    .map_err(|e| {
+                        Status::internal(format!(
+                            "ConfirmPresignedUploads S3 index task failed: {e}"
+                        ))
+                    })?
+                    .map_err(|e| {
+                        let msg = format!("failed to record S3 upload metadata batch: {e}");
+                        self.state.admin_events.record(
+                            AdminEventSeverity::Error,
+                            AdminEventCategory::CasError,
+                            None,
+                            None,
+                            None,
+                            &msg,
+                        );
+                        Status::internal(msg)
+                    })?;
+                for (digest, _, _) in batch_to_record {
+                    if let AuthPrincipal::Worker { token_id, .. } = &principal {
+                        self.state.record_worker_uploaded_digest(token_id, &digest);
+                    }
+                    confirmed_digests.push(digest);
                 }
             }
         }
@@ -4355,7 +4771,7 @@ impl ExecutionService for ExecutionServiceImpl {
             .await
             .map_err(|e| Status::internal(format!("inline object store task failed: {e}")))??;
 
-            record_visibility_blob_status(&self.state, ns, &obj.digest, obj.size_bytes)?;
+            record_visibility_blob_status_async(&self.state, ns, &obj.digest, obj.size_bytes).await?;
             self.state.usage.record_cas_upload(ns, obj.size_bytes);
             self.state
                 .enqueue_s3_spill(obj.digest.clone(), obj.size_bytes);
@@ -4437,21 +4853,30 @@ impl ExecutionService for ExecutionServiceImpl {
         let max_pin_bytes = principal_max_pin_bytes(&principal);
         let access = self.state.dispatch_access_for_principal(&principal);
 
+        let checked_ac_before_cas = req.inline_preprocessed.is_none();
+        if checked_ac_before_cas
+            && let Some(resp) =
+                try_lookup_remote_c_ac_or_no_worker(&self.state, ns, &access, &req, max_pin_bytes)
+                    .await?
+        {
+            return Ok(Response::new(resp));
+        }
+
         let _input_pin = if let Some(ref inline_ref) = req.inline_preprocessed {
             if inline_ref.digest != req.preprocessed_digest {
                 return Err(Status::invalid_argument(
                     "inline_preprocessed digest does not match preprocessed_digest",
                 ));
             }
-            if req.preprocessed_size_bytes > MAX_INLINE_INPUT_FILE_BYTES as u64 {
+            if req.preprocessed_size_bytes > MAX_INLINE_C_PREPROCESSED_RAW_BYTES as u64 {
                 return Err(Status::invalid_argument(format!(
-                    "inline_preprocessed size {} exceeds MAX_INLINE_INPUT_FILE_BYTES ({MAX_INLINE_INPUT_FILE_BYTES})",
+                    "inline_preprocessed size {} exceeds MAX_INLINE_C_PREPROCESSED_RAW_BYTES ({MAX_INLINE_C_PREPROCESSED_RAW_BYTES})",
                     req.preprocessed_size_bytes
                 )));
             }
-            if inline_ref.data.len() > MAX_INLINE_INPUT_FILE_BYTES {
+            if inline_ref.data.len() > MAX_INLINE_C_PREPROCESSED_WIRE_BYTES {
                 return Err(Status::invalid_argument(format!(
-                    "inline_preprocessed wire size {} exceeds MAX_INLINE_INPUT_FILE_BYTES ({MAX_INLINE_INPUT_FILE_BYTES})",
+                    "inline_preprocessed wire size {} exceeds MAX_INLINE_C_PREPROCESSED_WIRE_BYTES ({MAX_INLINE_C_PREPROCESSED_WIRE_BYTES})",
                     inline_ref.data.len()
                 )));
             }
@@ -4474,7 +4899,7 @@ impl ExecutionService for ExecutionServiceImpl {
             let expected_size = req.preprocessed_size_bytes;
             let pin = tokio::task::spawn_blocking(move || -> Result<PinGuard, Status> {
                 let (digest, bytes) =
-                    decode_inline_blob(inline, MAX_INLINE_INPUT_FILE_BYTES)
+                    decode_inline_blob(inline, MAX_INLINE_C_PREPROCESSED_RAW_BYTES)
                         .map_err(cas_err_to_status)?;
                 if digest != expected_digest {
                     return Err(Status::invalid_argument(
@@ -4497,12 +4922,13 @@ impl ExecutionService for ExecutionServiceImpl {
             .await
             .map_err(|e| Status::internal(format!("inline preprocessed store task failed: {e}")))??;
 
-            record_visibility_blob_status(
+            record_visibility_blob_status_async(
                 &self.state,
                 ns,
                 &req.preprocessed_digest,
                 req.preprocessed_size_bytes,
-            )?;
+            )
+            .await?;
             self.state
                 .usage
                 .record_cas_upload(ns, req.preprocessed_size_bytes);
@@ -4554,40 +4980,12 @@ impl ExecutionService for ExecutionServiceImpl {
             );
         }
 
-        let distinct_clangs =
-            self.state
-                .distinct_online_clang_infos(&access, &req.target_triple, &req.language);
-        if distinct_clangs.is_empty() {
-            return Ok(Response::new(ExecuteCResponse {
-                fallback_reason: "no_matching_clang_worker".to_string(),
-                ..Default::default()
-            }));
-        }
-
-        if !req.no_cache && self.state.config.max_cached_c_object_bytes > 0 {
-            for clang_info in &distinct_clangs {
-                let key = compute_remote_c_action_key(&req, clang_info);
-                if let Some((result, inline_object)) = try_lookup_c_object_in(
-                    &self.state,
-                    ns,
-                    ns,
-                    &req.session_id,
-                    max_pin_bytes,
-                    &key,
-                )
-                .await?
-                {
-                    self.state.usage.record_c_ac_hit(ns);
-                    return Ok(Response::new(ExecuteCResponse {
-                        cache_hit: true,
-                        result: Some(result),
-                        inline_object,
-                        fallback_reason: String::new(),
-                        worker_clang_version: clang_info.clang_version.clone(),
-                        duration_ms: 0,
-                    }));
-                }
-            }
+        if !checked_ac_before_cas
+            && let Some(resp) =
+                try_lookup_remote_c_ac_or_no_worker(&self.state, ns, &access, &req, max_pin_bytes)
+                    .await?
+        {
+            return Ok(Response::new(resp));
         }
 
         let mut pending_c_ac_miss = !req.no_cache && self.state.config.max_cached_c_object_bytes > 0;
@@ -5197,7 +5595,7 @@ async fn run_execute_c_dispatch(
                     if let Some(ref tid) = assigned.owner_token_id {
                         state.record_worker_uploaded_digest(tid, &obj.digest);
                     }
-                    record_visibility_blob_status(&state, &ns, &obj.digest, obj.size_bytes)?;
+                    record_visibility_blob_status_async(&state, &ns, &obj.digest, obj.size_bytes).await?;
                     post_record_visibility_quota_check(
                         &state,
                         &ns,
@@ -5228,7 +5626,7 @@ async fn run_execute_c_dispatch(
                             });
                         }
                     };
-                    record_visibility_blob_status(&state, &ns, &obj.digest, obj.size_bytes)?;
+                    record_visibility_blob_status_async(&state, &ns, &obj.digest, obj.size_bytes).await?;
                     post_record_visibility_quota_check(
                         &state,
                         &ns,
@@ -5365,14 +5763,16 @@ async fn run_execute_shards_task(
             .await
         {
             Ok(Ok((pins, ingested_meta))) => {
-                if let Err(err) = record_ingested_inline_pairs(
+                if let Err(err) = record_ingested_inline_pairs_async(
                     &state,
                     &caller_namespace,
                     None,
                     &ingested_meta,
                     true,
                     false,
-                ) {
+                )
+                .await
+                {
                     let _ = send_execute_shards_event(
                         &tx,
                         execute_shards_event::Event::UnavailableReason(format!(
@@ -5761,6 +6161,7 @@ async fn run_execute_shards_task(
                                     &shard_files,
                                     false,
                                     false,
+                                    None,
                                 ) {
                                     Ok((pins, committed)) => {
                                         shard_blob_pins.extend(pins);
@@ -6038,6 +6439,7 @@ async fn handle_w0_terminal_event(
             dtlto_fallback: _,
             dtlto_telemetry: _,
             binary_delta: _,
+            dwo_output_lease: _,
         }) => {
             cancel_remaining_shards(state, None, pending_remote_shards, "assembler completed")
                 .await;
@@ -6058,6 +6460,8 @@ async fn handle_w0_terminal_event(
                     None,
                     None,
                     None,
+                    0,
+                    0,
                 )
                 .await;
                 return ShardedAttemptOutcome::Done;
@@ -6128,6 +6532,7 @@ async fn handle_w0_terminal_event(
                 &result.outputs,
                 false,
                 false,
+                None,
             ) {
                 Ok(pair) => pair,
                 Err(err) => {
@@ -6224,6 +6629,8 @@ async fn handle_w0_terminal_event(
                 matched_action_key,
                 None,
                 None,
+                0,
+                0,
             )
             .await;
             ShardedAttemptOutcome::Done
@@ -6365,12 +6772,14 @@ async fn forward_pipelined_metadata(
                 if let Some(tid) = worker_owner_token {
                     state.record_worker_uploaded_digest(tid, &meta.digest);
                 }
-                if let Err(err) = record_visibility_blob_anyhow(
+                if let Err(err) = record_visibility_blob_anyhow_async(
                     state,
                     caller_namespace,
                     &meta.digest,
                     data.len() as u64,
-                ) {
+                )
+                .await
+                {
                     tracing::warn!(%action_key, %worker_id, digest = %meta.digest, error = %err, "failed to persist pipelined inline metadata CAS visibility");
                     return true;
                 }
@@ -6424,7 +6833,8 @@ async fn forward_pipelined_metadata(
             }
         };
         if let Err(err) =
-            record_visibility_blob_anyhow(state, caller_namespace, &meta.digest, actual_size)
+            record_visibility_blob_anyhow_async(state, caller_namespace, &meta.digest, actual_size)
+                .await
         {
             tracing::warn!(%action_key, %worker_id, digest = %meta.digest, error = %err, "failed to persist pipelined metadata CAS visibility");
             return true;
@@ -6934,7 +7344,8 @@ async fn run_bitcode_sharded_attempt(
                         duration_ms,
                         dtlto_fallback: _,
                         dtlto_telemetry: _,
-                        binary_delta,
+                        mut binary_delta,
+                        dwo_output_lease,
                     }) => {
                         let ice_under_parallel_frontend =
                             result.exit_code == 101 && shard0_parallel_frontend_threads >= 2;
@@ -7017,6 +7428,8 @@ async fn run_bitcode_sharded_attempt(
                                 None,
                                 None,
                                 None,
+                                shard0_parallel_frontend_threads,
+                                shard0_cpu_slots,
                             )
                             .await;
                             return ShardedAttemptOutcome::Done;
@@ -7036,12 +7449,12 @@ async fn run_bitcode_sharded_attempt(
                             .await
                             {
                                 Ok(Ok((pins, bytes))) => {
-                                    if let Err(err) = record_ingested_inline_blobs(
+                                    if let Err(err) = record_ingested_inline_output_blobs(
                                         state,
                                         caller_namespace,
                                         shard0_owner_token.as_deref(),
+                                        &result.outputs,
                                         &bytes,
-                                        false,
                                         is_linked_bin,
                                     ) {
                                         let reason = format!(
@@ -7097,6 +7510,15 @@ async fn run_bitcode_sharded_attempt(
                             state.config.max_cached_binary_bytes,
                             &result.outputs,
                         );
+                        // Workers may defer large linked-binary uploads via `UploadBlobLive` when
+                        // `delta_base_digest` was requested, even if `binary_delta` is subsequently
+                        // dropped during validation; `verify_and_pin_outputs_or_live` enforces
+                        // provenance/size and `all_outputs_committed` gates AC writes.
+                        let allow_live = allow_live
+                            || (is_linked_bin
+                                && !req.omit_output_blobs
+                                && (binary_delta.is_some()
+                                    || CasStore::validate_digest(&req.delta_base_digest).is_ok()));
                         let mut worker_tids_owned: Vec<String> = participating_peer_token_ids
                             .lock()
                             .expect("participating_peer_token_ids lock")
@@ -7117,6 +7539,8 @@ async fn run_bitcode_sharded_attempt(
                             &result.outputs,
                             allow_live,
                             is_linked_bin,
+                            (!dwo_output_lease.authorized_dwos.is_empty())
+                                .then_some(&dwo_output_lease.authorized_dwos),
                         ) {
                             Ok(pair) => pair,
                             Err(err) => {
@@ -7129,12 +7553,26 @@ async fn run_bitcode_sharded_attempt(
                                 };
                             }
                         };
-                        if let Err(err) = record_visibility_blobs_batch_with_kind_anyhow(
+                        let all_outputs_committed = {
+                            let committed_digests: HashSet<&str> = committed_outputs
+                                .iter()
+                                .map(|(d, _)| d.as_str())
+                                .collect();
+                            result
+                                .outputs
+                                .iter()
+                                .all(|o| committed_digests.contains(o.digest.as_str()))
+                        };
+                        let should_write_ac = should_write_ac && all_outputs_committed;
+                        if let Err(err) = record_output_visibility_for_job_async(
                             state,
                             caller_namespace,
+                            &result.outputs,
                             &committed_outputs,
                             is_linked_bin,
-                        ) {
+                        )
+                        .await
+                        {
                             tracing::warn!(worker_id = %shard0_worker_id, error = %err, "failed to persist bitcode shard0 CAS visibility");
                             return ShardedAttemptOutcome::FallbackUnsharded {
                                 reason: format!(
@@ -7146,7 +7584,9 @@ async fn run_bitcode_sharded_attempt(
                         }
                         if !req.omit_output_blobs && is_linked_bin {
                             for out in &result.outputs {
-                                if out.size_bytes >= crate::proto::MIN_BINARY_DELTA_BYTES {
+                                if out.size_bytes >= crate::proto::MIN_BINARY_DELTA_BYTES
+                                    && !crate::stub::is_dwo_output(&out.rel_path)
+                                {
                                     state.record_binary_delta_base(
                                         caller_namespace,
                                         &out.digest,
@@ -7193,6 +7633,20 @@ async fn run_bitcode_sharded_attempt(
                         };
                         maybe_record_prewarm_miss(state, is_tenant, req, total_cpu_ms);
 
+                        let shard0_tids: Vec<&str> =
+                            shard0_owner_token.as_deref().into_iter().collect();
+                        let cas_delta_pin_and_digest = verify_and_pin_cas_binary_delta(
+                            state,
+                            caller_namespace,
+                            &shard0_tids,
+                            bitcode_key.unwrap_or("bitcode_sharded"),
+                            &shard0_worker_id,
+                            &mut binary_delta,
+                        );
+                        let _cas_delta_pin = cas_delta_pin_and_digest.as_ref().map(|(p, _)| p);
+                        let cas_delta_digest_opt =
+                            cas_delta_pin_and_digest.as_ref().map(|(_, d)| d.as_str());
+
                         let committed_set: HashSet<&str> = committed_outputs
                             .iter()
                             .map(|(d, _)| d.as_str())
@@ -7201,10 +7655,16 @@ async fn run_bitcode_sharded_attempt(
                             caller_namespace,
                             &req.session_id,
                             max_pin_bytes,
-                            committed_outputs.iter().map(|(d, _)| d.as_str()),
+                            committed_outputs
+                                .iter()
+                                .map(|(d, _)| d.as_str())
+                                .chain(cas_delta_digest_opt),
                         );
-                        let committed_skip: Vec<String> =
+                        let mut committed_skip: Vec<String> =
                             committed_outputs.iter().map(|(d, _)| d.clone()).collect();
+                        if let Some(d) = cas_delta_digest_opt {
+                            committed_skip.push(d.to_string());
+                        }
                         post_record_visibility_quota_check(state, caller_namespace, committed_skip)
                             .await;
 
@@ -7232,10 +7692,11 @@ async fn run_bitcode_sharded_attempt(
                         .await
                         .unwrap_or_default();
 
-                        let skip_digests: HashSet<String> = out_inline_blobs
+                        let mut skip_digests: HashSet<String> = out_inline_blobs
                             .iter()
                             .map(|b| b.digest.clone())
                             .collect();
+                        skip_digests.extend(dwo_output_lease.authorized_dwos.keys().cloned());
                         let direct_blob_hints = state.mint_direct_blob_hints(
                             &shard0_worker_id,
                             shard0_session_id,
@@ -7260,8 +7721,11 @@ async fn run_bitcode_sharded_attempt(
                             matched_action_key,
                             None,
                             binary_delta,
+                            shard0_parallel_frontend_threads,
+                            shard0_cpu_slots,
                         )
                         .await;
+                        drop(dwo_output_lease);
                         return ShardedAttemptOutcome::Done;
                     }
                     Some(JobEvent::LinkFallback {
@@ -7596,6 +8060,7 @@ async fn run_sharded_attempt(
                                     &shard_files,
                                     false,
                                     false,
+                                    None,
                                 ) {
                                     Ok((pins, committed)) => {
                                         shard_blob_pins.extend(pins);
@@ -7766,6 +8231,8 @@ async fn run_sharded_attempt(
                                     None,
                                     None,
                                     None,
+                                    0,
+                                    0,
                                 )
                                 .await;
                                 return ShardedAttemptOutcome::Done;
@@ -7837,6 +8304,14 @@ async fn run_sharded_attempt(
             }
         }
     }
+}
+
+fn should_record_prewarmed_rlib_for_request(req: &ExecuteRequest) -> bool {
+    req.driver_kind == crate::proto::DriverKind::Rustc as i32
+        && crate::dtlto_validate::parse_llvm_major(&req.llvm_version)
+            >= crate::worker::clang::MIN_DTLTO_CLANG_MAJOR
+        && crate::dtlto_validate::SUPPORTED_DTLTO_TARGETS.contains(&req.target_triple.as_str())
+        && crate::action_key::args_rlib_extract_embedded_llvmbc(&req.normalized_args).is_some()
 }
 
 fn maybe_record_prewarm_miss(
@@ -7962,11 +8437,53 @@ async fn drive_rust_singleflight_follower(
                             }
                             return RustFollowerOutcome::Fallback;
                         }
+                        let mut follower_delta =
+                            filter_binary_delta_for_subscriber(req, comp.binary_delta.as_ref());
+                        let follower_cas_delta_pin: Option<(PinGuard, String)> =
+                            if let Some(crate::proto::BinaryDeltaDelivery {
+                                delta_size,
+                                payload:
+                                    Some(
+                                        crate::proto::binary_delta_delivery::Payload::CasBlobDigest(
+                                            ref cas_digest,
+                                        ),
+                                    ),
+                                ..
+                            }) = follower_delta
+                            {
+                                let key = CasBlobKey::new(cas_digest.clone(), false);
+                                match state.cas.pin_with_size(&key, CAS_PIN_GRACE) {
+                                    Ok((pin, actual_size))
+                                        if actual_size == delta_size
+                                            && is_digest_visible_to(
+                                                state,
+                                                caller_namespace,
+                                                cas_digest,
+                                            ) =>
+                                    {
+                                        Some((pin, cas_digest.clone()))
+                                    }
+                                    _ => {
+                                        follower_delta = None;
+                                        None
+                                    }
+                                }
+                            } else {
+                                None
+                            };
+                        let _follower_cas_delta_pin_guard =
+                            follower_cas_delta_pin.as_ref().map(|(p, _)| p);
+                        let follower_cas_delta_digest =
+                            follower_cas_delta_pin.as_ref().map(|(_, d)| d.as_str());
                         state.pin_digests_for_session_in(
                             caller_namespace,
                             &req.session_id,
                             max_pin_bytes,
-                            comp.result.outputs.iter().map(|o| o.digest.as_str()),
+                            comp.result
+                                .outputs
+                                .iter()
+                                .map(|o| o.digest.as_str())
+                                .chain(follower_cas_delta_digest),
                         );
                         let cas = Arc::clone(&state.cas);
                         let hot_cache = Arc::clone(&state.hot_cache);
@@ -7990,8 +8507,6 @@ async fn drive_rust_singleflight_follower(
                         state
                             .usage
                             .record_ac_hit(caller_namespace, caller_namespace == PUBLIC_NAMESPACE);
-                        let follower_delta =
-                            filter_binary_delta_for_subscriber(req, comp.binary_delta.as_ref());
                         let _ = send_completed_event(
                             tx,
                             comp.result,
@@ -8003,6 +8518,8 @@ async fn drive_rust_singleflight_follower(
                             comp.matched_action_key,
                             None,
                             follower_delta,
+                            0,
+                            0,
                         )
                         .await;
                     } else {
@@ -8018,6 +8535,8 @@ async fn drive_rust_singleflight_follower(
                             None,
                             None,
                             None,
+                            0,
+                            0,
                         )
                         .await;
                     }
@@ -8274,6 +8793,8 @@ async fn run_execute_task(
                     Some(matched_key),
                     None,
                     None,
+                    0,
+                    0,
                 )
                 .await;
                 return;
@@ -8319,14 +8840,16 @@ async fn run_execute_task(
             .await
         {
             Ok(Ok((pins, ingested_meta))) => {
-                if let Err(err) = record_ingested_inline_pairs(
+                if let Err(err) = record_ingested_inline_pairs_async(
                     &state,
                     &caller_namespace,
                     None,
                     &ingested_meta,
                     true,
                     false,
-                ) {
+                )
+                .await
+                {
                     record_deferred_rust_ac_miss(&state, &caller_namespace, &mut pending_ac_miss);
                     let _ = send_execute_event(
                         &tx,
@@ -8817,6 +9340,8 @@ async fn run_execute_dispatch_body(
                                 None,
                                 oom_dtlto_telemetry,
                                 None,
+                                0,
+                                0,
                             )
                             .await;
                             return;
@@ -8877,6 +9402,8 @@ async fn run_execute_dispatch_body(
                                         None,
                                         oom_dtlto_telemetry,
                                         None,
+                                        0,
+                                        0,
                                     )
                                     .await;
                                     return;
@@ -8920,6 +9447,8 @@ async fn run_execute_dispatch_body(
                                     None,
                                     oom_dtlto_telemetry,
                                     None,
+                                    0,
+                                    0,
                                 )
                                 .await;
                                 return;
@@ -8985,6 +9514,8 @@ async fn run_execute_dispatch_body(
                             None,
                             oom_dtlto_telemetry,
                             None,
+                            0,
+                            0,
                         )
                         .await;
                         return;
@@ -9209,7 +9740,8 @@ async fn run_execute_dispatch_body(
                     duration_ms,
                     dtlto_fallback,
                     dtlto_telemetry,
-                    binary_delta,
+                    mut binary_delta,
+                    dwo_output_lease,
                 }) => {
                     if result.exit_code == 0 {
                         let is_linked_bin = request_is_linked_binary(&req);
@@ -9226,14 +9758,16 @@ async fn run_execute_dispatch_body(
                             .await
                             {
                                 Ok(Ok((pins, bytes))) => {
-                                    if let Err(err) = record_ingested_inline_blobs(
+                                    if let Err(err) = record_ingested_inline_output_blobs_async(
                                         &state,
                                         &caller_namespace,
                                         worker_owner_token.as_deref(),
+                                        &result.outputs,
                                         &bytes,
-                                        false,
                                         is_linked_bin,
-                                    ) {
+                                    )
+                                    .await
+                                    {
                                         tracing::warn!(%action_key, %worker_id, error = %err, "failed to persist inline output CAS visibility");
                                         state.usage.record_job(&caller_namespace, true, 0, 0);
                                         let _ = send_execute_event(
@@ -9305,6 +9839,15 @@ async fn run_execute_dispatch_body(
                             state.config.max_cached_binary_bytes,
                             &result.outputs,
                         );
+                        // Workers may defer large linked-binary uploads via `UploadBlobLive` when
+                        // `delta_base_digest` was requested, even if `binary_delta` is subsequently
+                        // dropped during validation; `verify_and_pin_outputs_or_live` enforces
+                        // provenance/size and `all_outputs_committed` gates AC writes.
+                        let allow_live = allow_live
+                            || (is_linked_bin
+                                && !req.omit_output_blobs
+                                && (binary_delta.is_some()
+                                    || CasStore::validate_digest(&req.delta_base_digest).is_ok()));
                         let should_write_ac = should_write_ac && !dtlto_fallback;
                         let worker_tids: Vec<&str> =
                             worker_owner_token.as_deref().into_iter().collect();
@@ -9315,14 +9858,29 @@ async fn run_execute_dispatch_body(
                             &result.outputs,
                             allow_live,
                             is_linked_bin,
+                            (!dwo_output_lease.authorized_dwos.is_empty())
+                                .then_some(&dwo_output_lease.authorized_dwos),
                         ) {
                             Ok((_output_pins, committed_outputs)) => {
-                                if let Err(err) = record_visibility_blobs_batch_with_kind_anyhow(
+                                let all_outputs_committed = {
+                                    let committed_digests: HashSet<&str> = committed_outputs
+                                        .iter()
+                                        .map(|(d, _)| d.as_str())
+                                        .collect();
+                                    result.outputs.iter().all(|o| {
+                                        committed_digests.contains(o.digest.as_str())
+                                    })
+                                };
+                                let should_write_ac = should_write_ac && all_outputs_committed;
+                                if let Err(err) = record_output_visibility_for_job_async(
                                     &state,
                                     &caller_namespace,
+                                    &result.outputs,
                                     &committed_outputs,
                                     is_linked_bin,
-                                ) {
+                                )
+                                .await
+                                {
                                     tracing::warn!(%action_key, %worker_id, error = %err, "failed to persist completed job CAS visibility");
                                     state.usage.record_job(&caller_namespace, true, 0, 0);
                                     let _ = send_execute_event(
@@ -9336,12 +9894,42 @@ async fn run_execute_dispatch_body(
                                 }
                                 if !req.omit_output_blobs && is_linked_bin {
                                     for out in &result.outputs {
-                                        if out.size_bytes >= crate::proto::MIN_BINARY_DELTA_BYTES {
+                                        if out.size_bytes >= crate::proto::MIN_BINARY_DELTA_BYTES
+                                            && !crate::stub::is_dwo_output(&out.rel_path)
+                                        {
                                             state.record_binary_delta_base(
                                                 &caller_namespace,
                                                 &out.digest,
                                                 &worker_id,
                                             );
+                                        }
+                                    }
+                                }
+                                if should_record_prewarmed_rlib_for_request(&req) {
+                                    for out in &result.outputs {
+                                        if out.rel_path.ends_with(".rlib") {
+                                            let verified_size = committed_outputs
+                                                .iter()
+                                                .find_map(|(d, sz)| {
+                                                    (d == &out.digest).then_some(*sz)
+                                                })
+                                                .unwrap_or(out.size_bytes);
+                                            if verified_size
+                                                >= crate::worker::rlib_unpack::PROACTIVE_RLIB_PREWARM_MIN_BYTES
+                                            {
+                                                state.record_prewarmed_rlib(
+                                                    &caller_namespace,
+                                                    &out.digest,
+                                                    verified_size,
+                                                    &worker_id,
+                                                );
+                                                state.record_rlib_split_publish_grant(
+                                                    &job_id,
+                                                    &out.digest,
+                                                    worker_owner_token.as_deref(),
+                                                    &caller_namespace,
+                                                );
+                                            }
                                         }
                                     }
                                 }
@@ -9392,14 +9980,22 @@ async fn run_execute_dispatch_body(
                                             &result,
                                         )
                                     } else {
-                                        match state.action_cache.put_in(
-                                            &caller_namespace,
-                                            &action_key,
-                                            &result,
-                                        ) {
-                                            Ok(()) => true,
-                                            Err(e) => {
+                                        let ac = Arc::clone(&state.action_cache);
+                                        let ns = caller_namespace.clone();
+                                        let ak = action_key.clone();
+                                        let res_clone = result.clone();
+                                        match tokio::task::spawn_blocking(move || {
+                                            ac.put_in(&ns, &ak, &res_clone)
+                                        })
+                                        .await
+                                        {
+                                            Ok(Ok(())) => true,
+                                            Ok(Err(e)) => {
                                                 tracing::warn!(%action_key, error = %e, "failed to store action cache entry");
+                                                false
+                                            }
+                                            Err(e) => {
+                                                tracing::warn!(%action_key, error = %e, "action cache put task failed");
                                                 false
                                             }
                                         }
@@ -9408,6 +10004,21 @@ async fn run_execute_dispatch_body(
                                 } else {
                                     None
                                 };
+                                // Verify provenance, pin in CAS, and record tenant visibility for
+                                // non-S3 `CasBlobDigest` binary deltas only after output provenance
+                                // passes; hold the pin guard until `send_completed_event` returns.
+                                let cas_delta_pin_and_digest = verify_and_pin_cas_binary_delta(
+                                    &state,
+                                    &caller_namespace,
+                                    &worker_tids,
+                                    &action_key,
+                                    &worker_id,
+                                    &mut binary_delta,
+                                );
+                                let _cas_delta_pin = cas_delta_pin_and_digest.as_ref().map(|(p, _)| p);
+                                let cas_delta_digest_opt =
+                                    cas_delta_pin_and_digest.as_ref().map(|(_, d)| d.as_str());
+
                                 let committed_set: HashSet<&str> = committed_outputs
                                     .iter()
                                     .map(|(d, _)| d.as_str())
@@ -9416,12 +10027,18 @@ async fn run_execute_dispatch_body(
                                     &caller_namespace,
                                     &req.session_id,
                                     max_pin_bytes,
-                                    committed_outputs.iter().map(|(d, _)| d.as_str()),
+                                    committed_outputs
+                                        .iter()
+                                        .map(|(d, _)| d.as_str())
+                                        .chain(cas_delta_digest_opt),
                                 );
-                                let committed_skip: Vec<String> = committed_outputs
+                                let mut committed_skip: Vec<String> = committed_outputs
                                     .iter()
                                     .map(|(d, _)| d.clone())
                                     .collect();
+                                if let Some(d) = cas_delta_digest_opt {
+                                    committed_skip.push(d.to_string());
+                                }
                                 post_record_visibility_quota_check(
                                     &state,
                                     &caller_namespace,
@@ -9453,6 +10070,7 @@ async fn run_execute_dispatch_body(
                                 .await
                                 .unwrap_or_default();
                                 skip_digests.extend(out_inline_blobs.iter().map(|b| b.digest.clone()));
+                                skip_digests.extend(dwo_output_lease.authorized_dwos.keys().cloned());
                                 let direct_blob_hints = state.mint_direct_blob_hints(
                                     &worker_id,
                                     worker_session_id,
@@ -9477,8 +10095,11 @@ async fn run_execute_dispatch_body(
                                     matched_action_key,
                                     dtlto_telemetry,
                                     binary_delta,
+                                    assigned_parallel_frontend_threads,
+                                    assigned_cpu_slots,
                                 )
                                 .await;
+                                drop(dwo_output_lease);
                                 return;
                             }
                             Err(e) => {
@@ -9575,6 +10196,8 @@ async fn run_execute_dispatch_body(
                             None,
                             dtlto_telemetry,
                             None,
+                            assigned_parallel_frontend_threads,
+                            assigned_cpu_slots,
                         )
                         .await;
                         return;
@@ -9919,6 +10542,7 @@ impl WorkerService for WorkerServiceImpl {
                                         continue;
                                     };
                                     tokio::spawn(async move {
+                                        let head_started = std::time::Instant::now();
                                         let sem = Arc::new(tokio::sync::Semaphore::new(32));
                                         let mut join_set = JoinSet::new();
                                         let mut head_err: Option<String> = None;
@@ -9988,6 +10612,10 @@ impl WorkerService for WorkerServiceImpl {
                                         if head_err.is_some() {
                                             join_set.abort_all();
                                         }
+                                        let coord_head_ms = u64::try_from(
+                                            head_started.elapsed().as_millis(),
+                                        )
+                                        .unwrap_or(u64::MAX);
                                         let verify_res = match head_err {
                                             Some(err) => Err(err),
                                             None => {
@@ -10023,6 +10651,7 @@ impl WorkerService for WorkerServiceImpl {
                                                             &b_fin,
                                                             &p_fin,
                                                             presigned_gets,
+                                                            coord_head_ms,
                                                         )
                                                     })
                                                     .await
@@ -10161,8 +10790,20 @@ impl WorkerService for WorkerServiceImpl {
                                         is_rust_oom_completion(r.exit_code, &r.stderr)
                                             .then(|| extract_rust_oom_message(&r.stderr))
                                     });
-                                    let missing_result = done.result.is_none();
+                                    let mut invalid_result_reason: Option<String> = None;
                                     let event = match done.result {
+                                        Some(res)
+                                            if res.outputs.len()
+                                                > crate::proto::MAX_JOB_COMPLETED_OUTPUTS =>
+                                        {
+                                            let reason = format!(
+                                                "worker reported {} outputs, exceeding max {}",
+                                                res.outputs.len(),
+                                                crate::proto::MAX_JOB_COMPLETED_OUTPUTS
+                                            );
+                                            invalid_result_reason = Some(reason.clone());
+                                            JobEvent::Failed(reason)
+                                        }
                                         Some(res) => JobEvent::Completed {
                                             result: res,
                                             inline_outputs: done.inline_outputs,
@@ -10170,10 +10811,14 @@ impl WorkerService for WorkerServiceImpl {
                                             dtlto_fallback: done.dtlto_fallback,
                                             dtlto_telemetry: done.dtlto_telemetry,
                                             binary_delta: done.binary_delta,
+                                            dwo_output_lease: JobDwoOutputLease::default(),
                                         },
-                                        None => JobEvent::Failed(
-                                            "worker sent JobCompleted without result".to_string(),
-                                        ),
+                                        None => {
+                                            let reason = "worker sent JobCompleted without result"
+                                                .to_string();
+                                            invalid_result_reason = Some(reason.clone());
+                                            JobEvent::Failed(reason)
+                                        }
                                     };
                                     if let Some(meta) =
                                         state.finish_job(session_id, &done.job_id, event)
@@ -10187,14 +10832,14 @@ impl WorkerService for WorkerServiceImpl {
                                                 (!meta.label.is_empty()).then_some(meta.label),
                                                 stderr_text.trim(),
                                             );
-                                        } else if missing_result {
+                                        } else if let Some(reason) = invalid_result_reason {
                                             state.admin_events.record(
                                                 AdminEventSeverity::Warn,
                                                 AdminEventCategory::ExecError,
                                                 Some(meta.worker_id),
                                                 non_system_tenant_opt(&meta.namespace),
                                                 (!meta.label.is_empty()).then_some(meta.label),
-                                                "worker sent JobCompleted without result",
+                                                reason,
                                             );
                                         }
                                     }
@@ -11880,6 +12525,8 @@ impl DtltoService for DtltoServiceImpl {
             _ => return Err(Status::permission_denied("unauthorized caller")),
         };
         let req = request.into_inner();
+        let artifact_kind = DtltoOutputArtifactKind::try_from(req.artifact_kind)
+            .map_err(|_| Status::invalid_argument("invalid artifact_kind"))?;
         if !crate::dtlto_validate::is_valid_blake3_hex(&req.obj_digest) {
             return Err(Status::invalid_argument(format!(
                 "invalid obj_digest {:?}",
@@ -11905,6 +12552,11 @@ impl DtltoService for DtltoServiceImpl {
             req.job_index,
             caller_worker_token_id,
         )?;
+        if artifact_kind == DtltoOutputArtifactKind::Dwo && !ctx.job_has_dwo {
+            return Err(Status::invalid_argument(
+                "DTLTO task did not request split-debuginfo (.dwo)",
+            ));
+        }
 
         let spill_in_flight = self.state.is_s3_spill_in_flight(&req.obj_digest);
         let existing_meta = if spill_in_flight {
@@ -11934,6 +12586,11 @@ impl DtltoService for DtltoServiceImpl {
             }
         }
         if spill_in_flight || existing_meta.is_some() {
+            if artifact_kind == DtltoOutputArtifactKind::Dwo {
+                return Err(Status::failed_precondition(
+                    "DTLTO .dwo upload requires gRPC fallback on S3 collision",
+                ));
+            }
             if !ctx.leader_supports_s3_dtlto {
                 return Err(Status::failed_precondition(
                     "legacy DTLTO leader requires gRPC output upload",
@@ -11987,13 +12644,17 @@ impl DtltoService for DtltoServiceImpl {
             &req.parent_job_id,
             req.job_index,
             caller_worker_token_id,
+            artifact_kind as u8,
             &req.obj_digest,
             req.obj_raw_size,
             ticket_ttl,
         )?;
         let presigned = s3.presign_put(&req.obj_digest).map_err(|e| {
-            self.state
-                .remove_dtlto_persistent_output_ticket(&req.batch_id, &req.task_id);
+            self.state.remove_dtlto_persistent_output_ticket(
+                &req.batch_id,
+                &req.task_id,
+                artifact_kind as u8,
+            );
             let msg = format!(
                 "failed to presign DTLTO S3 PUT for {}: {e}",
                 req.obj_digest
@@ -12035,6 +12696,8 @@ impl DtltoService for DtltoServiceImpl {
             _ => return Err(Status::permission_denied("unauthorized caller")),
         };
         let req = request.into_inner();
+        let artifact_kind = DtltoOutputArtifactKind::try_from(req.artifact_kind)
+            .map_err(|_| Status::invalid_argument("invalid artifact_kind"))?;
         if !crate::dtlto_validate::is_valid_blake3_hex(&req.obj_digest) {
             return Err(Status::invalid_argument(format!(
                 "invalid obj_digest {:?}",
@@ -12060,6 +12723,16 @@ impl DtltoService for DtltoServiceImpl {
             req.job_index,
             caller_worker_token_id,
         )?;
+        if artifact_kind == DtltoOutputArtifactKind::Dwo && !ctx.job_has_dwo {
+            return Err(Status::invalid_argument(
+                "DTLTO task did not request split-debuginfo (.dwo)",
+            ));
+        }
+        if artifact_kind == DtltoOutputArtifactKind::Dwo && req.is_transient_fallback {
+            return Err(Status::invalid_argument(
+                "DTLTO .dwo upload cannot use transient S3 fallback",
+            ));
+        }
 
         if req.is_transient_fallback {
             let s3_key = match self.state.get_dtlto_transient_output_key(
@@ -12125,6 +12798,7 @@ impl DtltoService for DtltoServiceImpl {
             &req.parent_job_id,
             req.job_index,
             caller_worker_token_id,
+            artifact_kind as u8,
             &req.obj_digest,
             req.obj_raw_size,
         ) {
@@ -12237,6 +12911,775 @@ impl DtltoService for DtltoServiceImpl {
                 }))
             }
         }
+    }
+
+    async fn verify_and_pin_job_dwo_outputs(
+        &self,
+        request: Request<VerifyAndPinJobDwoOutputsRequest>,
+    ) -> Result<Response<VerifyAndPinJobDwoOutputsResponse>, Status> {
+        let principal = extract_principal(&request)?;
+        require_roles(
+            &principal,
+            &[AuthRole::Legacy, AuthRole::Worker],
+            "DtltoService/VerifyAndPinJobDwoOutputs",
+        )?;
+        let caller_worker_token_id: Option<String> = match &principal {
+            AuthPrincipal::Worker { token_id, .. } => Some(token_id.clone()),
+            AuthPrincipal::Legacy => None,
+            _ => return Err(Status::permission_denied("unauthorized caller")),
+        };
+        let req = request.into_inner();
+        let dwos: Vec<(String, u64)> = req
+            .dwos
+            .into_iter()
+            .map(|d| (d.dwo_digest, d.dwo_raw_size))
+            .collect();
+        let state = Arc::clone(&self.state);
+        let (ok, missing_digests) = tokio::task::spawn_blocking(move || {
+            state.verify_and_pin_job_dwo_outputs(
+                caller_worker_token_id.as_deref(),
+                &req.parent_job_id,
+                &dwos,
+            )
+        })
+        .await
+        .map_err(|e| Status::internal(format!("verify_and_pin_job_dwo_outputs task failed: {e}")))??;
+        Ok(Response::new(VerifyAndPinJobDwoOutputsResponse {
+            ok,
+            missing_digests,
+        }))
+    }
+
+    async fn request_rlib_split_upload_plan(
+        &self,
+        request: Request<RequestRlibSplitUploadPlanRequest>,
+    ) -> Result<Response<RequestRlibSplitUploadPlanResponse>, Status> {
+        let principal = extract_principal(&request)?;
+        require_roles(
+            &principal,
+            &[AuthRole::Legacy, AuthRole::Worker],
+            "DtltoService/RequestRlibSplitUploadPlan",
+        )?;
+        let caller_worker_token_id: Option<&str> = match &principal {
+            AuthPrincipal::Worker { token_id, .. } => Some(token_id.as_str()),
+            AuthPrincipal::Legacy => None,
+            _ => return Err(Status::permission_denied("unauthorized caller")),
+        };
+        let reject_plan = |reason: String| {
+            Response::new(RequestRlibSplitUploadPlanResponse {
+                accepted: false,
+                rejected_reason: reason,
+                ticket_id: String::new(),
+                planned_slices: Vec::new(),
+            })
+        };
+
+        let req = request.into_inner();
+        if let Err(err) = crate::dtlto_validate::validate_dtlto_id("job_id", &req.job_id) {
+            return Ok(reject_plan(err));
+        }
+        if !crate::dtlto_validate::is_valid_blake3_hex(&req.rlib_digest) {
+            return Ok(reject_plan(format!(
+                "invalid rlib_digest {:?}",
+                req.rlib_digest
+            )));
+        }
+        let Some(manifest) = req.manifest else {
+            return Ok(reject_plan("missing rlib split manifest".to_string()));
+        };
+        let validated = match crate::dtlto_validate::validate_rlib_split_manifest(&manifest) {
+            Ok(v) => v,
+            Err(err) => return Ok(reject_plan(err)),
+        };
+
+        let Some(namespace) = self.state.verify_rlib_split_publish_grant(
+            &req.job_id,
+            &req.rlib_digest,
+            caller_worker_token_id,
+        ) else {
+            return Ok(reject_plan(
+                "no valid publish grant for (job_id, rlib_digest)".to_string(),
+            ));
+        };
+
+        let cache_key = match crate::dtlto_validate::compute_rlib_split_cache_key(
+            &namespace,
+            &req.rlib_digest,
+            req.extract_embedded_llvmbc,
+            req.split_llvm_major,
+            req.split_uniquified,
+            req.split_manifest_version,
+        ) {
+            Ok(k) => k,
+            Err(err) => return Ok(reject_plan(err)),
+        };
+
+        let max_entries = self.state.config.rlib_split_cache_max_entries_per_tenant;
+        let max_bytes = self.state.config.rlib_split_cache_max_bytes_per_tenant;
+        if max_entries == 0 || max_bytes == 0 || validated.unique_slice_bytes > max_bytes {
+            return Ok(reject_plan(
+                "rlib split cache disabled or manifest exceeds tenant cap".to_string(),
+            ));
+        }
+
+        let mut planned_slices = Vec::with_capacity(validated.unique_slices.len());
+        let mut planned_ticket_slices = Vec::with_capacity(validated.unique_slices.len());
+
+        for slice in &validated.unique_slices {
+            let spill_in_flight = self.state.is_s3_spill_in_flight(&slice.digest);
+            let same_tenant_visible = !self.state.is_multi_tenant()
+                || self.state.cas_visibility.as_ref().is_some_and(|vis| {
+                    vis.is_public(&slice.digest)
+                        || vis.has_dtlto_blob(&namespace, &slice.digest)
+                        || vis.is_visible(&namespace, &slice.digest)
+                });
+            let already_present = !spill_in_flight
+                && same_tenant_visible
+                && matches!(
+                    self.state
+                        .pin_or_verify_blob_any_tier(&slice.digest, Duration::ZERO),
+                    Ok((_, actual_size)) if actual_size == slice.raw_size
+                );
+
+            let (ticket_disp, proto_disp, presigned_put_url, expires_at_unix_secs) =
+                if already_present {
+                    (
+                        PlannedRlibSplitDisposition::AlreadyPresent,
+                        RlibSplitSliceDisposition::AlreadyPresent,
+                        String::new(),
+                        0,
+                    )
+                } else if let Some(ref s3) = self.state.s3_cas
+                    && slice.raw_size >= s3.tier_threshold_bytes()
+                    && !spill_in_flight
+                    && s3.get_meta(&slice.digest).is_none()
+                {
+                    match s3.presign_put(&slice.digest) {
+                        Ok(presigned) => (
+                            PlannedRlibSplitDisposition::PresignedPut,
+                            RlibSplitSliceDisposition::PresignedPut,
+                            presigned.url,
+                            presigned.expires_at_unix_secs,
+                        ),
+                        Err(err) => {
+                            tracing::warn!(
+                                job_id = %req.job_id,
+                                digest = %slice.digest,
+                                error = %err,
+                                "failed to presign rlib split slice PUT; falling back to gRPC upload"
+                            );
+                            (
+                                PlannedRlibSplitDisposition::GrpcUpload,
+                                RlibSplitSliceDisposition::GrpcUpload,
+                                String::new(),
+                                0,
+                            )
+                        }
+                    }
+                } else {
+                    (
+                        PlannedRlibSplitDisposition::GrpcUpload,
+                        RlibSplitSliceDisposition::GrpcUpload,
+                        String::new(),
+                        0,
+                    )
+                };
+
+            planned_ticket_slices.push(PlannedRlibSplitSliceEntry {
+                digest: slice.digest.clone(),
+                raw_size: slice.raw_size,
+                disposition: ticket_disp,
+            });
+            planned_slices.push(RlibSplitPlannedSlice {
+                digest: slice.digest.clone(),
+                disposition: proto_disp as i32,
+                presigned_put_url,
+                expires_at_unix_secs,
+            });
+        }
+
+        let ticket_ttl = self
+            .state
+            .s3_cas
+            .as_ref()
+            .map_or(Duration::from_secs(15 * 60), |s3| {
+                Duration::from_secs(s3.presign_ttl_secs().saturating_add(60))
+            });
+        let ticket = PendingRlibSplitUploadTicket {
+            owner_token_id: caller_worker_token_id.map(str::to_string),
+            namespace,
+            cache_key,
+            manifest,
+            unique_slices: planned_ticket_slices,
+            unique_slice_bytes: validated.unique_slice_bytes,
+            expires_at: Instant::now() + ticket_ttl,
+        };
+        let ticket_id = match self.state.insert_pending_rlib_split_ticket(ticket) {
+            Ok(id) => id,
+            Err(reason) => return Ok(reject_plan(reason)),
+        };
+
+        Ok(Response::new(RequestRlibSplitUploadPlanResponse {
+            accepted: true,
+            rejected_reason: String::new(),
+            ticket_id,
+            planned_slices,
+        }))
+    }
+
+    async fn confirm_rlib_split_upload(
+        &self,
+        request: Request<ConfirmRlibSplitUploadRequest>,
+    ) -> Result<Response<ConfirmRlibSplitUploadResponse>, Status> {
+        let principal = extract_principal(&request)?;
+        require_roles(
+            &principal,
+            &[AuthRole::Legacy, AuthRole::Worker],
+            "DtltoService/ConfirmRlibSplitUpload",
+        )?;
+        let caller_worker_token_id: Option<&str> = match &principal {
+            AuthPrincipal::Worker { token_id, .. } => Some(token_id.as_str()),
+            AuthPrincipal::Legacy => None,
+            _ => return Err(Status::permission_denied("unauthorized caller")),
+        };
+        let reject_confirm = |err: String| {
+            Response::new(ConfirmRlibSplitUploadResponse {
+                confirmed: false,
+                error: err,
+            })
+        };
+
+        let req = request.into_inner();
+        crate::dtlto_validate::validate_dtlto_id("ticket_id", &req.ticket_id)
+            .map_err(Status::invalid_argument)?;
+
+        // Step 1 (OUTSIDE pin_evict_gate): peek ticket and run async S3 HEAD checks.
+        let Some(peeked) = self
+            .state
+            .peek_pending_rlib_split_ticket(&req.ticket_id, caller_worker_token_id)
+        else {
+            return Ok(reject_confirm(
+                "unknown or expired split upload ticket".to_string(),
+            ));
+        };
+
+        let mut s3_sizes: HashMap<String, u64> = HashMap::new();
+        for slice in &peeked.unique_slices {
+            if slice.disposition == PlannedRlibSplitDisposition::PresignedPut {
+                let Some(ref s3) = self.state.s3_cas else {
+                    return Ok(reject_confirm(
+                        "S3 CAS not configured for presigned split slice".to_string(),
+                    ));
+                };
+                match s3.head_object(&slice.digest).await {
+                    Ok(Some(s3_size)) if s3_size > 0 => {
+                        s3_sizes.insert(slice.digest.clone(), s3_size);
+                    }
+                    Ok(_) => {
+                        return Ok(reject_confirm(format!(
+                            "S3 split slice {} missing or empty",
+                            slice.digest
+                        )));
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            ticket_id = %req.ticket_id,
+                            digest = %slice.digest,
+                            error = %err,
+                            "S3 HEAD failed during ConfirmRlibSplitUpload"
+                        );
+                        return Ok(reject_confirm(format!(
+                            "S3 HEAD failed for split slice {}: {err}",
+                            slice.digest
+                        )));
+                    }
+                }
+            }
+        }
+
+        // Step 2 & 3 (UNDER pin_evict_gate.read()): consume ticket, validate ALL slices before ANY
+        // mutation, then commit S3 metadata, visibility, and ActionCache row.
+        let (ticket_ns, unreferenced_evicted_digests) = {
+            let _gate = self.state.pin_evict_gate_read();
+            let Some(ticket) = self
+                .state
+                .take_pending_rlib_split_ticket(&req.ticket_id, caller_worker_token_id)
+            else {
+                return Ok(reject_confirm(
+                    "split upload ticket revoked or expired".to_string(),
+                ));
+            };
+
+            let vis_allows = |digest: &str| {
+                !self.state.is_multi_tenant()
+                    || self.state.cas_visibility.as_ref().is_some_and(|vis| {
+                        vis.is_public(digest)
+                            || vis.has_dtlto_blob(&ticket.namespace, digest)
+                            || vis.is_visible(&ticket.namespace, digest)
+                    })
+            };
+            let worker_tids: Vec<&str> = caller_worker_token_id.into_iter().collect();
+            let mut local_pins: Vec<PinGuard> = Vec::new();
+
+            for slice in &ticket.unique_slices {
+                match slice.disposition {
+                    PlannedRlibSplitDisposition::PresignedPut => {
+                        let Some(ref s3) = self.state.s3_cas else {
+                            return Ok(reject_confirm("S3 CAS not configured".to_string()));
+                        };
+                        if self.state.is_s3_spill_in_flight(&slice.digest) {
+                            return Ok(reject_confirm(format!(
+                                "S3 operation in flight for split slice {}",
+                                slice.digest
+                            )));
+                        }
+                        if self.state.is_multi_tenant()
+                            && s3.get_meta(&slice.digest).is_some()
+                            && !vis_allows(&slice.digest)
+                        {
+                            return Ok(reject_confirm(format!(
+                                "split slice {} owned privately by another tenant",
+                                slice.digest
+                            )));
+                        }
+                        if let Some(meta) = s3.get_meta(&slice.digest)
+                            && meta.raw_size_bytes != slice.raw_size
+                        {
+                            return Ok(reject_confirm(format!(
+                                "S3 metadata size mismatch for split slice {}: existing {}, reported {}",
+                                slice.digest, meta.raw_size_bytes, slice.raw_size
+                            )));
+                        }
+                        if !s3_sizes.contains_key(&slice.digest) {
+                            return Ok(reject_confirm(format!(
+                                "missing S3 HEAD size for split slice {}",
+                                slice.digest
+                            )));
+                        }
+                    }
+                    PlannedRlibSplitDisposition::GrpcUpload => {
+                        if !self.state.verify_worker_output_provenance(
+                            &worker_tids,
+                            &ticket.namespace,
+                            &slice.digest,
+                        ) {
+                            return Ok(reject_confirm(format!(
+                                "missing worker UploadBlob provenance for split slice {}",
+                                slice.digest
+                            )));
+                        }
+                        match self
+                            .state
+                            .pin_or_verify_blob_any_tier(&slice.digest, Duration::ZERO)
+                        {
+                            Ok((pin_opt, actual_size)) if actual_size == slice.raw_size => {
+                                if let Some(pin) = pin_opt {
+                                    local_pins.push(pin);
+                                }
+                            }
+                            Ok((_, actual_size)) => {
+                                return Ok(reject_confirm(format!(
+                                    "split slice {} size mismatch: expected {}, got {actual_size}",
+                                    slice.digest, slice.raw_size
+                                )));
+                            }
+                            Err(err) => {
+                                return Ok(reject_confirm(format!(
+                                    "split slice {} missing from CAS: {err}",
+                                    slice.digest
+                                )));
+                            }
+                        }
+                    }
+                    PlannedRlibSplitDisposition::AlreadyPresent => {
+                        if !vis_allows(&slice.digest) {
+                            return Ok(reject_confirm(format!(
+                                "split slice {} not visible to tenant",
+                                slice.digest
+                            )));
+                        }
+                        match self
+                            .state
+                            .pin_or_verify_blob_any_tier(&slice.digest, Duration::ZERO)
+                        {
+                            Ok((pin_opt, actual_size)) if actual_size == slice.raw_size => {
+                                if let Some(pin) = pin_opt {
+                                    local_pins.push(pin);
+                                }
+                            }
+                            Ok((_, actual_size)) => {
+                                return Ok(reject_confirm(format!(
+                                    "split slice {} size mismatch: expected {}, got {actual_size}",
+                                    slice.digest, slice.raw_size
+                                )));
+                            }
+                            Err(err) => {
+                                return Ok(reject_confirm(format!(
+                                    "split slice {} missing from CAS: {err}",
+                                    slice.digest
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Step 3: All slices validated — perform mutations.
+            for slice in &ticket.unique_slices {
+                if slice.disposition == PlannedRlibSplitDisposition::PresignedPut {
+                    let s3 = self.state.s3_cas.as_ref().expect("checked in Step 2");
+                    let s3_size = s3_sizes[&slice.digest];
+                    s3.record_uploaded(&slice.digest, slice.raw_size, s3_size)
+                        .map_err(|e| {
+                            let msg = format!(
+                                "failed to record rlib split S3 upload metadata for {}: {e}",
+                                slice.digest
+                            );
+                            self.state.admin_events.record(
+                                AdminEventSeverity::Error,
+                                AdminEventCategory::CasError,
+                                None,
+                                None,
+                                None,
+                                &msg,
+                            );
+                            Status::internal(msg)
+                        })?;
+                }
+            }
+
+            let mut had_vis: Vec<(String, bool)> = Vec::with_capacity(ticket.unique_slices.len());
+            if let Some(ref vis) = self.state.cas_visibility {
+                for slice in &ticket.unique_slices {
+                    had_vis.push((
+                        slice.digest.clone(),
+                        vis.has_dtlto_blob(&ticket.namespace, &slice.digest),
+                    ));
+                }
+                let mut recorded_vis: Vec<(String, bool)> = Vec::with_capacity(had_vis.len());
+                for (slice, (_, prev_had)) in ticket.unique_slices.iter().zip(had_vis.iter()) {
+                    if let Err(err) =
+                        vis.record_dtlto_blob(&ticket.namespace, &slice.digest, slice.raw_size)
+                    {
+                        tracing::warn!(
+                            namespace = %ticket.namespace,
+                            digest = %slice.digest,
+                            error = %err,
+                            "failed to record split slice visibility; rolling back"
+                        );
+                        for (d, was_present) in &recorded_vis {
+                            if !*was_present
+                                && !self
+                                    .state
+                                    .action_cache
+                                    .is_dtlto_digest_referenced(&ticket.namespace, d)
+                                    .unwrap_or(true)
+                            {
+                                let _ = vis.remove_dtlto_namespace_digest(&ticket.namespace, d);
+                            }
+                        }
+                        return Ok(reject_confirm(format!(
+                            "failed to record split slice visibility: {err}"
+                        )));
+                    }
+                    recorded_vis.push((slice.digest.clone(), *prev_had));
+                }
+            }
+
+            let unique_slice_digests: Vec<String> = ticket
+                .unique_slices
+                .iter()
+                .map(|s| s.digest.clone())
+                .collect();
+            let put_outcome = match self.state.action_cache.put_rlib_split_manifest(
+                &ticket.namespace,
+                &ticket.cache_key,
+                &ticket.manifest,
+                &unique_slice_digests,
+                ticket.unique_slice_bytes,
+                self.state.config.rlib_split_cache_max_entries_per_tenant,
+                self.state.config.rlib_split_cache_max_bytes_per_tenant,
+            ) {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    tracing::warn!(
+                        namespace = %ticket.namespace,
+                        cache_key = %ticket.cache_key,
+                        error = %err,
+                        "failed to persist rlib split manifest; rolling back slice visibility"
+                    );
+                    if let Some(ref vis) = self.state.cas_visibility {
+                        for (d, prev_had) in &had_vis {
+                            if !*prev_had
+                                && !self
+                                    .state
+                                    .action_cache
+                                    .is_dtlto_digest_referenced(&ticket.namespace, d)
+                                    .unwrap_or(true)
+                            {
+                                let _ = vis.remove_dtlto_namespace_digest(&ticket.namespace, d);
+                            }
+                        }
+                    }
+                    return Ok(reject_confirm(format!(
+                        "failed to persist rlib split manifest: {err}"
+                    )));
+                }
+            };
+            drop(local_pins);
+            (ticket.namespace, put_outcome.unreferenced_evicted_digests)
+        };
+
+        // Step 4 (OUTSIDE pin_evict_gate): reclaim any unreferenced evicted digests.
+        if !unreferenced_evicted_digests.is_empty() {
+            let s3_guards = self
+                .state
+                .reclaim_evicted_dtlto_blobs(&ticket_ns, &unreferenced_evicted_digests);
+            spawn_s3_delete_guards(&self.state, s3_guards);
+        }
+
+        Ok(Response::new(ConfirmRlibSplitUploadResponse {
+            confirmed: true,
+            error: String::new(),
+        }))
+    }
+
+    async fn lookup_rlib_split_cache(
+        &self,
+        request: Request<LookupRlibSplitCacheRequest>,
+    ) -> Result<Response<LookupRlibSplitCacheResponse>, Status> {
+        let principal = extract_principal(&request)?;
+        require_roles(
+            &principal,
+            &[AuthRole::Legacy, AuthRole::Worker],
+            "DtltoService/LookupRlibSplitCache",
+        )?;
+        let caller_worker_token_id: Option<&str> = match &principal {
+            AuthPrincipal::Worker { token_id, .. } => Some(token_id.as_str()),
+            AuthPrincipal::Legacy => None,
+            _ => return Err(Status::permission_denied("unauthorized caller")),
+        };
+
+        let req = request.into_inner();
+        crate::dtlto_validate::validate_dtlto_id("link_job_id", &req.link_job_id)
+            .map_err(Status::invalid_argument)?;
+        if !crate::dtlto_validate::is_valid_blake3_hex(&req.rlib_digest) {
+            return Err(Status::invalid_argument(format!(
+                "invalid rlib_digest {:?}",
+                req.rlib_digest
+            )));
+        }
+        if req.split_llvm_major == 0 {
+            return Ok(Response::new(LookupRlibSplitCacheResponse {
+                hit: false,
+                manifest: None,
+                downloads: Vec::new(),
+            }));
+        }
+
+        // Step 1 (brief self.inner lock inside helper): authorize active link job & input rlib.
+        let namespace = self.state.authorize_active_link_rlib_lookup(
+            &req.link_job_id,
+            &req.rlib_digest,
+            caller_worker_token_id,
+        )?;
+
+        let Ok(cache_key) = crate::dtlto_validate::compute_rlib_split_cache_key(
+            &namespace,
+            &req.rlib_digest,
+            req.extract_embedded_llvmbc,
+            req.split_llvm_major,
+            req.split_uniquified,
+            req.split_manifest_version,
+        ) else {
+            return Ok(Response::new(LookupRlibSplitCacheResponse {
+                hit: false,
+                manifest: None,
+                downloads: Vec::new(),
+            }));
+        };
+
+        // Step 2 (UNDER pin_evict_gate.read()): verify manifest, visibility, existence & pins.
+        let mut hit_manifest: Option<crate::proto::RlibSplitManifestProto> = None;
+        let mut downloads: Vec<RlibSplitSliceDownload> = Vec::new();
+        let mut local_pins: Vec<PinGuard> = Vec::new();
+        let mut s3_pins: Vec<String> = Vec::new();
+        let mut all_slice_digests: Vec<String> = Vec::new();
+        let mut orphaned_digests: Vec<String> = Vec::new();
+
+        {
+            let _gate = self.state.pin_evict_gate_read();
+            match self
+                .state
+                .action_cache
+                .get_rlib_split_manifest(&namespace, &cache_key)
+            {
+                Err(err) => {
+                    tracing::warn!(
+                        namespace = %namespace,
+                        cache_key = %cache_key,
+                        error = %err,
+                        "failed to read rlib_split_cache; failing open to cache miss"
+                    );
+                }
+                Ok(None) => {}
+                Ok(Some(manifest)) => {
+                    match crate::dtlto_validate::validate_rlib_split_manifest(&manifest) {
+                        Err(err) => {
+                            tracing::warn!(
+                                namespace = %namespace,
+                                cache_key = %cache_key,
+                                error = %err,
+                                "corrupt cached rlib split manifest; deleting stale row"
+                            );
+                            orphaned_digests = self
+                                .state
+                                .action_cache
+                                .delete_rlib_split_manifest(&namespace, &cache_key)
+                                .unwrap_or_default();
+                        }
+                        Ok(validated) => {
+                            let mut all_ok = true;
+                            for slice in &validated.unique_slices {
+                                let vis_ok = self.state.cas_visibility.as_ref().is_none_or(|vis| {
+                                    vis.has_dtlto_blob(&namespace, &slice.digest)
+                                        || vis.is_visible(&namespace, &slice.digest)
+                                        || vis.is_public(&slice.digest)
+                                });
+                                if !vis_ok {
+                                    all_ok = false;
+                                    break;
+                                }
+                                match self
+                                    .state
+                                    .pin_or_verify_blob_any_tier(&slice.digest, Duration::ZERO)
+                                {
+                                    Ok((maybe_local_pin, actual_size))
+                                        if actual_size == slice.raw_size =>
+                                    {
+                                        if let Some(pin) = maybe_local_pin {
+                                            local_pins.push(pin);
+                                        } else {
+                                            self.state.add_dtlto_s3_pins_for_split(
+                                                std::slice::from_ref(&slice.digest),
+                                            );
+                                            s3_pins.push(slice.digest.clone());
+                                        }
+                                    }
+                                    _ => {
+                                        all_ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if !all_ok {
+                                drop(local_pins);
+                                local_pins = Vec::new();
+                                if !s3_pins.is_empty() {
+                                    self.state.remove_dtlto_s3_pins_for_split(&s3_pins);
+                                    s3_pins.clear();
+                                }
+                                orphaned_digests = self
+                                    .state
+                                    .action_cache
+                                    .delete_rlib_split_manifest(&namespace, &cache_key)
+                                    .unwrap_or_default();
+                            } else {
+                                downloads.reserve(validated.unique_slices.len());
+                                all_slice_digests.reserve(validated.unique_slices.len());
+                                for slice in &validated.unique_slices {
+                                    all_slice_digests.push(slice.digest.clone());
+                                    let (presigned_get_url, expires_at_unix_secs) =
+                                        if let Some(ref s3) = self.state.s3_cas
+                                            && s3.contains(&slice.digest)
+                                        {
+                                            match s3.presign_get(&slice.digest) {
+                                                Ok(p) => (p.url, p.expires_at_unix_secs),
+                                                Err(err) => {
+                                                    tracing::warn!(
+                                                        namespace = %namespace,
+                                                        digest = %slice.digest,
+                                                        error = %err,
+                                                        "failed to presign GET for rlib split slice; falling back to gRPC CAS"
+                                                    );
+                                                    (String::new(), 0)
+                                                }
+                                            }
+                                        } else {
+                                            (String::new(), 0)
+                                        };
+                                    downloads.push(RlibSplitSliceDownload {
+                                        digest: slice.digest.clone(),
+                                        raw_size: slice.raw_size,
+                                        presigned_get_url,
+                                        expires_at_unix_secs,
+                                    });
+                                }
+                                hit_manifest = Some(manifest);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Step 3 (OUTSIDE pin_evict_gate): stale-row reclamation, miss grant, or hit lease attach.
+        if !orphaned_digests.is_empty() {
+            let s3_guards = self
+                .state
+                .reclaim_evicted_dtlto_blobs(&namespace, &orphaned_digests);
+            spawn_s3_delete_guards(&self.state, s3_guards);
+        }
+
+        let Some(manifest) = hit_manifest else {
+            self.state.record_rlib_split_publish_grant(
+                &req.link_job_id,
+                &req.rlib_digest,
+                caller_worker_token_id,
+                &namespace,
+            );
+            return Ok(Response::new(LookupRlibSplitCacheResponse {
+                hit: false,
+                manifest: None,
+                downloads: Vec::new(),
+            }));
+        };
+
+        if let Some(ref vis) = self.state.cas_visibility
+            && let Err(err) = vis.touch_dtlto_blobs(&namespace, &all_slice_digests)
+        {
+            tracing::warn!(
+                namespace = %namespace,
+                error = %err,
+                "failed to touch dtlto_cas_visibility for rlib split hit slices"
+            );
+        }
+
+        let authed_digests = if let Some(tok) = caller_worker_token_id {
+            self.state
+                .add_worker_digest_auth_for_split(tok, &all_slice_digests);
+            all_slice_digests
+        } else {
+            Vec::new()
+        };
+
+        if !self.state.attach_rlib_split_lookup_lease(
+            &req.link_job_id,
+            caller_worker_token_id,
+            local_pins,
+            s3_pins,
+            authed_digests,
+        ) {
+            return Err(Status::failed_precondition(
+                "link job is no longer active",
+            ));
+        }
+
+        Ok(Response::new(LookupRlibSplitCacheResponse {
+            hit: true,
+            manifest: Some(manifest),
+            downloads,
+        }))
     }
 }
 
@@ -12387,13 +13830,35 @@ where
                             "periodic tenant private CAS soft-LRU sweep evicted blobs"
                         );
                     }
-                    if should_prune_builds
-                        && let Err(err) = maintenance_state.builds.prune_expired(now_unix_secs())
-                    {
-                        tracing::warn!(
-                            error = %err,
-                            "periodic build telemetry retention pruning failed"
-                        );
+                    if should_prune_builds {
+                        if let Err(err) = maintenance_state.builds.prune_expired(now_unix_secs()) {
+                            tracing::warn!(
+                                error = %err,
+                                "periodic build telemetry retention pruning failed"
+                            );
+                        }
+                        if let Err(err) = maintenance_state.action_cache.checkpoint_passive() {
+                            tracing::warn!(
+                                error = %err,
+                                "periodic action cache WAL checkpoint failed"
+                            );
+                        }
+                        if let Some(ref vis) = maintenance_state.cas_visibility
+                            && let Err(err) = vis.checkpoint_passive()
+                        {
+                            tracing::warn!(
+                                error = %err,
+                                "periodic cas visibility WAL checkpoint failed"
+                            );
+                        }
+                        if let Some(ref s3) = maintenance_state.s3_cas
+                            && let Err(err) = s3.checkpoint_passive()
+                        {
+                            tracing::warn!(
+                                error = %err,
+                                "periodic s3_cas WAL checkpoint failed"
+                            );
+                        }
                     }
                 })
                 .await;
@@ -18878,6 +20343,7 @@ mod tests {
                 std::slice::from_ref(&live_out),
                 false,
                 false,
+                None,
             ),
             Err(CasError::NotFound(_))
         ));
@@ -18890,6 +20356,7 @@ mod tests {
                 std::slice::from_ref(&live_out),
                 true,
                 false,
+                None,
             )
             .is_ok()
         );
@@ -18904,6 +20371,7 @@ mod tests {
                 &[bad_size_out],
                 true,
                 false,
+                None,
             ),
             Err(CasError::NotFound(_))
         ));
@@ -18928,6 +20396,7 @@ mod tests {
             &[live_out],
             true,
             false,
+            None,
         )
         .unwrap();
         assert_eq!(pins.len(), 1);
@@ -18961,6 +20430,7 @@ mod tests {
                 &[abort_out],
                 true,
                 false,
+                None,
             ),
             Err(CasError::NotFound(_))
         ));
@@ -22235,6 +23705,7 @@ mod tests {
                 max_job_memory_bytes: 0,
                 dtlto_clang_backends: Vec::new(),
                 supports_binary_delta: false,
+                supports_dtlto_split_debuginfo: false,
             })),
         })
         .await
@@ -22981,6 +24452,7 @@ mod tests {
                     max_job_memory_bytes: 0,
                     dtlto_clang_backends: Vec::new(),
                     supports_binary_delta: false,
+                    supports_dtlto_split_debuginfo: false,
                 })),
             })
             .await
@@ -23275,6 +24747,7 @@ mod tests {
                     max_job_memory_bytes: 0,
                     dtlto_clang_backends: Vec::new(),
                     supports_binary_delta: false,
+                    supports_dtlto_split_debuginfo: false,
                 })),
             })
             .await
@@ -25365,6 +26838,7 @@ mod tests {
                     max_job_memory_bytes: 0,
                     dtlto_clang_backends: Vec::new(),
                     supports_binary_delta: false,
+                    supports_dtlto_split_debuginfo: false,
                 })),
             })
             .await
@@ -26247,6 +27721,7 @@ mod tests {
                     max_job_memory_bytes: 0,
                     dtlto_clang_backends: Vec::new(),
                     supports_binary_delta: false,
+                    supports_dtlto_split_debuginfo: false,
                 },
             )),
         })
@@ -26457,6 +27932,254 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn execute_c_non_inline_hits_ac_without_preprocessed_blob_in_cas_and_preserves_tenant_isolation()
+     {
+        use crate::proto::ClangToolchainInfo;
+        use crate::proto::execution_service_client::ExecutionServiceClient;
+        use crate::proto::worker_service_client::WorkerServiceClient;
+        use crate::transport::BearerAuthInterceptor;
+        use tonic::service::interceptor::InterceptedService;
+
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.multi_tenant = true;
+            cfg.coordinator.require_sandboxed_workers = Some(true);
+        })
+        .await;
+        let store = coord.state.auth_store.as_ref().unwrap();
+        let worker_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Worker,
+                tenant_id: None,
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "w".to_string(),
+            })
+            .unwrap();
+        let acme_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Tenant,
+                tenant_id: Some("acme".to_string()),
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "acme".to_string(),
+            })
+            .unwrap();
+        let globex_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Tenant,
+                tenant_id: Some("globex".to_string()),
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "globex".to_string(),
+            })
+            .unwrap();
+
+        let mk_exec = |tok: &crate::transport::AuthTokenSecret| {
+            ExecutionServiceClient::new(InterceptedService::new(
+                coord.channel.clone(),
+                BearerAuthInterceptor::from_optional_token(Some(tok)).unwrap(),
+            ))
+        };
+        let mut acme_exec = mk_exec(&acme_tok.plaintext_token);
+        let mut globex_exec = mk_exec(&globex_tok.plaintext_token);
+
+        let worker_clang = ClangToolchainInfo {
+            clang_version: "19.1.7".to_string(),
+            version_banner: "Ubuntu clang version 19.1.7".to_string(),
+            supported_targets: vec!["aarch64-apple-darwin".to_string()],
+            supported_languages: vec!["c".to_string()],
+            target_capabilities: Vec::new(),
+        };
+
+        let mut worker_client = WorkerServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            BearerAuthInterceptor::from_optional_token(Some(&worker_tok.plaintext_token)).unwrap(),
+        ));
+        let (w_tx, w_rx) = mpsc::channel(16);
+        w_tx.send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::Register(
+                crate::proto::WorkerRegister {
+                    worker_id: "w-clang-pre-cas".to_string(),
+                    cpu_cores: 4,
+                    max_concurrent_jobs: 4,
+                    toolchains: Vec::new(),
+                    glibc_version: None,
+                    auto_install_toolchains: false,
+                    speed_score: 5.0,
+                    rtt_ms: 1.0,
+                    supports_tree_bundles: true,
+                    supports_native_linking: false,
+                    cas_advertise_url: String::new(),
+                    supports_conditional_overlapped_upload: false,
+                    tenant_pool: "default".to_string(),
+                    sandbox_mode: crate::config::SANDBOX_MODE_LINUX_NS.to_string(),
+                    supports_manifest_dir_mount: false,
+                    supports_out_dir_mount: false,
+                    supports_ws_manifest: false,
+                    supports_real_ws_manifest: false,
+                    supports_self_contained_linking: false,
+                    supports_ws_extra_files: false,
+                    supports_workspace_layout: false,
+                    clang: Some(worker_clang),
+                    supports_darwin_dsymutil: false,
+                    supports_darwin_llvm_ar: false,
+                    max_job_memory_bytes: 0,
+                    dtlto_clang_backends: Vec::new(),
+                    supports_binary_delta: false,
+                    supports_dtlto_split_debuginfo: false,
+                },
+            )),
+        })
+        .await
+        .unwrap();
+        let mut w_stream = worker_client
+            .worker_session(ReceiverStream::new(w_rx))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(matches!(
+            w_stream.message().await.unwrap().unwrap().msg,
+            Some(coordinator_to_worker::Msg::Registered(_))
+        ));
+
+        let valid_obj_bytes = b"\xcf\xfa\xed\xfe-cached-obj-bytes".to_vec();
+        let valid_obj_digest = blake3::hash(&valid_obj_bytes).to_hex().to_string();
+        let valid_obj_len = valid_obj_bytes.len() as u64;
+        let w_tx_valid = w_tx.clone();
+        let valid_digest_c = valid_obj_digest.clone();
+        let valid_bytes_c = valid_obj_bytes.clone();
+        let jobs_executed = Arc::new(AtomicU64::new(0));
+        let jobs_executed_w = Arc::clone(&jobs_executed);
+        let worker_loop = tokio::spawn(async move {
+            while let Ok(Some(msg)) = w_stream.message().await {
+                if let Some(coordinator_to_worker::Msg::AssignCJob(a)) = msg.msg {
+                    jobs_executed_w.fetch_add(1, Ordering::Relaxed);
+                    w_tx_valid
+                        .send(WorkerToCoordinator {
+                            msg: Some(worker_to_coordinator::Msg::CJobCompleted(
+                                crate::proto::CJobCompleted {
+                                    job_id: a.job_id,
+                                    result: Some(CObjectResult {
+                                        exit_code: 0,
+                                        stdout: Vec::new(),
+                                        stderr: Vec::new(),
+                                        object_file: Some(OutputFile {
+                                            rel_path: "foo.o".to_string(),
+                                            digest: valid_digest_c.clone(),
+                                            size_bytes: valid_obj_len,
+                                            is_executable: false,
+                                        }),
+                                    }),
+                                    duration_ms: 9,
+                                    inline_object: Some(InlineBlob {
+                                        digest: valid_digest_c.clone(),
+                                        data: valid_bytes_c.clone(),
+                                        is_zstd: false,
+                                        raw_len: valid_obj_len,
+                                    }),
+                                    embeds_canonical_path: false,
+                                },
+                            )),
+                        })
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+
+        let pp_bytes = b"# 1 \"foo.c\"\nint foo(void) { return 7; }\n".to_vec();
+        let pp_digest = blake3::hash(&pp_bytes).to_hex().to_string();
+        let base_req = ExecuteCRequest {
+            protocol_version: PROTOCOL_VERSION,
+            target_triple: "aarch64-apple-darwin".to_string(),
+            deployment_target: "14.0".to_string(),
+            language: "c".to_string(),
+            compile_flags: vec!["-O2".to_string()],
+            preprocessed_digest: pp_digest.clone(),
+            preprocessed_size_bytes: pp_bytes.len() as u64,
+            inline_preprocessed: Some(InlineBlob {
+                digest: pp_digest.clone(),
+                data: pp_bytes.clone(),
+                is_zstd: false,
+                raw_len: pp_bytes.len() as u64,
+            }),
+            output_rel_path: "foo.o".to_string(),
+            no_cache: false,
+            session_id: "sess-1".to_string(),
+            local_idle_slots: 0,
+            prefer_remote_queue: true,
+            msvc_compat_version: String::new(),
+        };
+
+        // Populate acme's c_action_cache via inline_preprocessed.
+        let acme_seed = acme_exec
+            .execute_c(base_req.clone())
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!acme_seed.cache_hit);
+        assert_eq!(acme_seed.fallback_reason, "");
+        assert_eq!(jobs_executed.load(Ordering::Relaxed), 1);
+
+        // Physically unlink the preprocessed blob from CAS so non-inline calls can only
+        // succeed if AC is checked before CAS.
+        assert!(coord.state.cas.delete_if_unpinned_if(&pp_digest, || true));
+        assert!(
+            !coord
+                .state
+                .cas
+                .touch_if_present(&CasBlobKey::new(&pp_digest, false))
+        );
+
+        let non_inline_req = ExecuteCRequest {
+            inline_preprocessed: None,
+            ..base_req.clone()
+        };
+
+        // acme hits AC without the preprocessed blob in CAS.
+        let acme_hit = acme_exec
+            .execute_c(non_inline_req.clone())
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(acme_hit.cache_hit);
+        assert_eq!(acme_hit.fallback_reason, "");
+        assert_eq!(acme_hit.inline_object.unwrap().data, valid_obj_bytes);
+        assert_eq!(jobs_executed.load(Ordering::Relaxed), 1);
+
+        // globex cannot hit acme's AC and falls through to missing_preprocessed_blob.
+        let globex_miss = globex_exec
+            .execute_c(non_inline_req.clone())
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!globex_miss.cache_hit);
+        assert_eq!(globex_miss.fallback_reason, "missing_preprocessed_blob");
+
+        // acme with no_cache: true skips pre-CAS AC lookup and sees missing_preprocessed_blob.
+        let acme_no_cache = acme_exec
+            .execute_c(ExecuteCRequest {
+                no_cache: true,
+                ..non_inline_req
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!acme_no_cache.cache_hit);
+        assert_eq!(acme_no_cache.fallback_reason, "missing_preprocessed_blob");
+        assert_eq!(jobs_executed.load(Ordering::Relaxed), 1);
+
+        drop(w_tx);
+        let _ = worker_loop.await;
+    }
+
+    #[tokio::test]
     async fn execute_c_client_drop_cancels_in_flight_worker_job() {
         use crate::proto::ClangToolchainInfo;
         use crate::proto::execution_service_client::ExecutionServiceClient;
@@ -26534,6 +28257,7 @@ mod tests {
                     max_job_memory_bytes: 0,
                     dtlto_clang_backends: Vec::new(),
                     supports_binary_delta: false,
+                    supports_dtlto_split_debuginfo: false,
                 },
             )),
         })
@@ -26963,6 +28687,7 @@ mod tests {
                     max_job_memory_bytes: 0,
                     dtlto_clang_backends: Vec::new(),
                     supports_binary_delta: false,
+                    supports_dtlto_split_debuginfo: false,
                 },
             )),
         })
@@ -27444,7 +29169,7 @@ mod tests {
             output_rel_path: "foo.o".to_string(),
             inline_preprocessed: Some(InlineBlob {
                 digest: c_small_digest,
-                data: vec![0u8; MAX_INLINE_INPUT_FILE_BYTES + 1],
+                data: vec![0u8; MAX_INLINE_C_PREPROCESSED_WIRE_BYTES + 1],
                 is_zstd: true,
                 raw_len: 10,
             }),
@@ -30017,6 +31742,8 @@ mod tests {
                             imports: Vec::new(),
                             primary_bc_raw_size: 0,
                             cluster_affinity_digest: String::new(),
+                            dwo_file_name: String::new(),
+                            canonical_index_digest: String::new(),
                         }],
                         input_sizes: Vec::new(),
                     },
@@ -30250,6 +31977,8 @@ mod tests {
                             imports: Vec::new(),
                             primary_bc_raw_size: 0,
                             cluster_affinity_digest: String::new(),
+                            dwo_file_name: String::new(),
+                            canonical_index_digest: String::new(),
                         }],
                         input_sizes: Vec::new(),
                     },
@@ -30362,6 +32091,8 @@ mod tests {
                             imports: Vec::new(),
                             primary_bc_raw_size: 0,
                             cluster_affinity_digest: String::new(),
+                            dwo_file_name: String::new(),
+                            canonical_index_digest: String::new(),
                         }],
                         input_sizes: Vec::new(),
                     },
@@ -30554,6 +32285,8 @@ mod tests {
                             imports: Vec::new(),
                             primary_bc_raw_size: 0,
                             cluster_affinity_digest: String::new(),
+                            dwo_file_name: String::new(),
+                            canonical_index_digest: String::new(),
                         }],
                         input_sizes: Vec::new(),
                     },
@@ -30702,6 +32435,8 @@ mod tests {
                         oom_killed: false,
                         oom_limit_bytes: 0,
                         obj_is_transient_s3: false,
+                        dwo_digest: String::new(),
+                        dwo_raw_size: 0,
                     },
                 )),
             })
@@ -30932,6 +32667,8 @@ mod tests {
                             imports: Vec::new(),
                             primary_bc_raw_size: 0,
                             cluster_affinity_digest: String::new(),
+                            dwo_file_name: String::new(),
+                            canonical_index_digest: String::new(),
                         }],
                         input_sizes: Vec::new(),
                     },
@@ -31116,6 +32853,8 @@ mod tests {
                         imports: Vec::new(),
                         primary_bc_raw_size: 0,
                         cluster_affinity_digest: String::new(),
+                        dwo_file_name: String::new(),
+                        canonical_index_digest: String::new(),
                     }],
                     input_sizes: Vec::new(),
                 },
@@ -31349,6 +33088,8 @@ mod tests {
             imports: Vec::new(),
             primary_bc_raw_size: 0,
             cluster_affinity_digest: String::new(),
+            dwo_file_name: String::new(),
+            canonical_index_digest: String::new(),
         };
 
         // 1. Cold miss round-trip -> inline `.o` ingested into cloud cache.
@@ -32023,6 +33764,8 @@ mod tests {
                                 imports: Vec::new(),
                                 primary_bc_raw_size: 512,
                                 cluster_affinity_digest: String::new(),
+                                dwo_file_name: String::new(),
+                                canonical_index_digest: String::new(),
                             },
                             ThinLtoJobSpec {
                                 job_index: 1,
@@ -32033,6 +33776,8 @@ mod tests {
                                 imports: Vec::new(),
                                 primary_bc_raw_size: 512,
                                 cluster_affinity_digest: String::new(),
+                                dwo_file_name: String::new(),
+                                canonical_index_digest: String::new(),
                             },
                         ],
                         input_sizes: vec![
@@ -32117,6 +33862,7 @@ mod tests {
                 obj_digest: obj_digest.clone(),
                 obj_raw_size: obj_raw.len() as u64,
                 task_id: task_a1_0.task_id.clone(),
+                artifact_kind: crate::proto::DtltoOutputArtifactKind::Obj as i32,
             })
             .await
             .unwrap_err();
@@ -32130,6 +33876,7 @@ mod tests {
                 obj_digest: obj_digest.clone(),
                 obj_raw_size: obj_raw.len() as u64,
                 task_id: "nonexistent-task".to_string(),
+                artifact_kind: crate::proto::DtltoOutputArtifactKind::Obj as i32,
             })
             .await
             .unwrap_err();
@@ -32144,6 +33891,7 @@ mod tests {
                 obj_digest: obj_digest.clone(),
                 obj_raw_size: obj_raw.len() as u64,
                 task_id: task_a1_0.task_id.clone(),
+                artifact_kind: crate::proto::DtltoOutputArtifactKind::Obj as i32,
             })
             .await
             .unwrap()
@@ -32161,6 +33909,7 @@ mod tests {
                 obj_raw_size: obj_raw.len() as u64,
                 is_transient_fallback: false,
                 task_id: task_a1_0.task_id.clone(),
+                artifact_kind: crate::proto::DtltoOutputArtifactKind::Obj as i32,
             })
             .await
             .unwrap()
@@ -32184,6 +33933,8 @@ mod tests {
                         oom_killed: false,
                         oom_limit_bytes: 0,
                         obj_is_transient_s3: false,
+                        dwo_digest: String::new(),
+                        dwo_raw_size: 0,
                     },
                 )),
             })
@@ -32219,6 +33970,7 @@ mod tests {
                 obj_digest: obj_digest.clone(),
                 obj_raw_size: obj_raw.len() as u64,
                 task_id: task_a1_1.task_id.clone(),
+                artifact_kind: crate::proto::DtltoOutputArtifactKind::Obj as i32,
             })
             .await
             .unwrap()
@@ -32242,6 +33994,8 @@ mod tests {
                         oom_killed: false,
                         oom_limit_bytes: 0,
                         obj_is_transient_s3: false,
+                        dwo_digest: String::new(),
+                        dwo_raw_size: 0,
                     },
                 )),
             })
@@ -32312,6 +34066,8 @@ mod tests {
                             imports: Vec::new(),
                             primary_bc_raw_size: 512,
                             cluster_affinity_digest: String::new(),
+                            dwo_file_name: String::new(),
+                            canonical_index_digest: String::new(),
                         }],
                         input_sizes: vec![
                             DtltoInputSize {
@@ -32370,6 +34126,7 @@ mod tests {
                 obj_digest: obj_digest.clone(),
                 obj_raw_size: obj_raw.len() as u64,
                 task_id: task_b_attempt1.task_id.clone(),
+                artifact_kind: crate::proto::DtltoOutputArtifactKind::Obj as i32,
             })
             .await
             .unwrap()
@@ -32398,6 +34155,8 @@ mod tests {
                         oom_killed: false,
                         oom_limit_bytes: 0,
                         obj_is_transient_s3: false,
+                        dwo_digest: String::new(),
+                        dwo_raw_size: 0,
                     },
                 )),
             })
@@ -32425,6 +34184,7 @@ mod tests {
                 obj_digest: obj_digest.clone(),
                 obj_raw_size: obj_raw.len() as u64,
                 task_id: task_b_attempt1.task_id.clone(),
+                artifact_kind: crate::proto::DtltoOutputArtifactKind::Obj as i32,
             })
             .await
             .unwrap_err();
@@ -32438,6 +34198,7 @@ mod tests {
                 obj_digest: obj_digest.clone(),
                 obj_raw_size: obj_raw.len() as u64,
                 task_id: task_b_attempt2.task_id.clone(),
+                artifact_kind: crate::proto::DtltoOutputArtifactKind::Obj as i32,
             })
             .await
             .unwrap()
@@ -32457,6 +34218,7 @@ mod tests {
                 obj_raw_size: obj_raw.len() as u64,
                 is_transient_fallback: true,
                 task_id: task_b_attempt2.task_id.clone(),
+                artifact_kind: crate::proto::DtltoOutputArtifactKind::Obj as i32,
             })
             .await
             .unwrap()
@@ -32480,6 +34242,8 @@ mod tests {
                         oom_killed: false,
                         oom_limit_bytes: 0,
                         obj_is_transient_s3: true,
+                        dwo_digest: String::new(),
+                        dwo_raw_size: 0,
                     },
                 )),
             })
@@ -32604,6 +34368,8 @@ mod tests {
                             imports: Vec::new(),
                             primary_bc_raw_size: 512,
                             cluster_affinity_digest: String::new(),
+                            dwo_file_name: String::new(),
+                            canonical_index_digest: String::new(),
                         }],
                         input_sizes: vec![
                             DtltoInputSize {
@@ -32660,6 +34426,7 @@ mod tests {
                 obj_digest: obj_digest.clone(),
                 obj_raw_size: obj_raw.len() as u64,
                 task_id: task_a2.task_id.clone(),
+                artifact_kind: crate::proto::DtltoOutputArtifactKind::Obj as i32,
             })
             .await
             .unwrap()
@@ -32688,6 +34455,8 @@ mod tests {
                         oom_killed: false,
                         oom_limit_bytes: 0,
                         obj_is_transient_s3: false,
+                        dwo_digest: String::new(),
+                        dwo_raw_size: 0,
                     },
                 )),
             })
@@ -32908,6 +34677,8 @@ mod tests {
                                 imports: Vec::new(),
                                 primary_bc_raw_size: 512,
                                 cluster_affinity_digest: String::new(),
+                                dwo_file_name: String::new(),
+                                canonical_index_digest: String::new(),
                             },
                             ThinLtoJobSpec {
                                 job_index: 1,
@@ -32918,6 +34689,8 @@ mod tests {
                                 imports: Vec::new(),
                                 primary_bc_raw_size: 512,
                                 cluster_affinity_digest: String::new(),
+                                dwo_file_name: String::new(),
+                                canonical_index_digest: String::new(),
                             },
                         ],
                         input_sizes: vec![
@@ -33000,6 +34773,7 @@ mod tests {
                 obj_digest: obj_digest.clone(),
                 obj_raw_size: obj_raw.len() as u64,
                 task_id: task0.task_id.clone(),
+                artifact_kind: crate::proto::DtltoOutputArtifactKind::Obj as i32,
             }),
             peer_dtlto_1.request_dtlto_output_upload_url(RequestDtltoOutputUploadUrlRequest {
                 batch_id: "batch-conc".to_string(),
@@ -33008,6 +34782,7 @@ mod tests {
                 obj_digest: obj_digest.clone(),
                 obj_raw_size: obj_raw.len() as u64,
                 task_id: task1.task_id.clone(),
+                artifact_kind: crate::proto::DtltoOutputArtifactKind::Obj as i32,
             })
         );
         let url0 = resp0.unwrap().into_inner();
@@ -33035,6 +34810,7 @@ mod tests {
                 obj_raw_size: obj_raw.len() as u64,
                 is_transient_fallback: false,
                 task_id: task0.task_id.clone(),
+                artifact_kind: crate::proto::DtltoOutputArtifactKind::Obj as i32,
             })
             .await
             .unwrap()
@@ -33050,6 +34826,7 @@ mod tests {
                 obj_raw_size: obj_raw.len() as u64,
                 is_transient_fallback: false,
                 task_id: task1.task_id.clone(),
+                artifact_kind: crate::proto::DtltoOutputArtifactKind::Obj as i32,
             })
             .await
             .unwrap()
@@ -33074,6 +34851,8 @@ mod tests {
                             oom_killed: false,
                             oom_limit_bytes: 0,
                             obj_is_transient_s3: false,
+                            dwo_digest: String::new(),
+                            dwo_raw_size: 0,
                         },
                     )),
                 })
@@ -33340,6 +35119,8 @@ mod tests {
                                 imports: Vec::new(),
                                 primary_bc_raw_size: 512,
                                 cluster_affinity_digest: String::new(),
+                                dwo_file_name: String::new(),
+                                canonical_index_digest: String::new(),
                             },
                             ThinLtoJobSpec {
                                 job_index: 1,
@@ -33350,6 +35131,8 @@ mod tests {
                                 imports: Vec::new(),
                                 primary_bc_raw_size: 512,
                                 cluster_affinity_digest: String::new(),
+                                dwo_file_name: String::new(),
+                                canonical_index_digest: String::new(),
                             },
                         ],
                         input_sizes: vec![
@@ -33434,6 +35217,7 @@ mod tests {
                 obj_digest: digest_toctou.clone(),
                 obj_raw_size: obj_toctou.len() as u64,
                 task_id: task0.task_id.clone(),
+                artifact_kind: crate::proto::DtltoOutputArtifactKind::Obj as i32,
             })
             .await
             .unwrap()
@@ -33463,6 +35247,7 @@ mod tests {
                     obj_raw_size: obj_len,
                     is_transient_fallback: false,
                     task_id: task0_id,
+                    artifact_kind: crate::proto::DtltoOutputArtifactKind::Obj as i32,
                 })
                 .await
                 .unwrap()
@@ -33510,6 +35295,7 @@ mod tests {
                 obj_digest: digest_pre.clone(),
                 obj_raw_size: obj_pre.len() as u64,
                 task_id: task1.task_id.clone(),
+                artifact_kind: crate::proto::DtltoOutputArtifactKind::Obj as i32,
             })
             .await
             .unwrap()
@@ -33538,6 +35324,7 @@ mod tests {
                 obj_raw_size: obj_pre.len() as u64,
                 is_transient_fallback: false,
                 task_id: task1.task_id,
+                artifact_kind: crate::proto::DtltoOutputArtifactKind::Obj as i32,
             })
             .await
             .unwrap()
@@ -34976,5 +36763,3293 @@ mod tests {
                 .is_err(),
             "expected no extra AssignJob for coalesced followers"
         );
+    }
+
+    #[test]
+    fn should_record_prewarmed_rlib_for_request_matches_worker_prewarmer_gate() {
+        let base_req = ExecuteRequest {
+            protocol_version: PROTOCOL_VERSION,
+            driver_kind: DriverKind::Rustc as i32,
+            llvm_version: "23.0".to_string(),
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            normalized_args: vec![
+                "--crate-name".to_string(),
+                "huge_rlib".to_string(),
+                "--crate-type".to_string(),
+                "rlib".to_string(),
+                "-C".to_string(),
+                "linker-plugin-lto".to_string(),
+                "src/lib.rs".to_string(),
+            ],
+            omit_output_blobs: true,
+            ..Default::default()
+        };
+        assert!(
+            should_record_prewarmed_rlib_for_request(&base_req),
+            "expected true for LLVM 23 rustc -C linker-plugin-lto with omit_output_blobs=true"
+        );
+
+        let default_release_req = ExecuteRequest {
+            normalized_args: vec![
+                "--crate-name".to_string(),
+                "huge_rlib".to_string(),
+                "--crate-type".to_string(),
+                "rlib".to_string(),
+                "src/lib.rs".to_string(),
+            ],
+            omit_output_blobs: false,
+            ..base_req.clone()
+        };
+        assert!(
+            should_record_prewarmed_rlib_for_request(&default_release_req),
+            "expected true for default release .rlib (implicit -C embed-bitcode=yes)"
+        );
+
+        let embed_no_req = ExecuteRequest {
+            normalized_args: vec![
+                "--crate-name".to_string(),
+                "huge_rlib".to_string(),
+                "--crate-type".to_string(),
+                "rlib".to_string(),
+                "-C".to_string(),
+                "embed-bitcode=no".to_string(),
+                "src/lib.rs".to_string(),
+            ],
+            ..base_req.clone()
+        };
+        assert!(!should_record_prewarmed_rlib_for_request(&embed_no_req));
+
+        let rustdoc_req = ExecuteRequest {
+            driver_kind: DriverKind::RustdocTest as i32,
+            ..base_req.clone()
+        };
+        assert!(!should_record_prewarmed_rlib_for_request(&rustdoc_req));
+
+        let clippy_req = ExecuteRequest {
+            driver_kind: DriverKind::Clippy as i32,
+            ..base_req.clone()
+        };
+        assert!(!should_record_prewarmed_rlib_for_request(&clippy_req));
+
+        let darwin_req = ExecuteRequest {
+            target_triple: "aarch64-apple-darwin".to_string(),
+            ..base_req.clone()
+        };
+        assert!(!should_record_prewarmed_rlib_for_request(&darwin_req));
+
+        let old_llvm_req = ExecuteRequest {
+            llvm_version: format!("{}.0", crate::worker::clang::MIN_DTLTO_CLANG_MAJOR - 1),
+            ..base_req
+        };
+        assert!(!should_record_prewarmed_rlib_for_request(&old_llvm_req));
+    }
+
+    #[tokio::test]
+    async fn binary_cache_policy_and_dwo_visibility_guards() {
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.multi_tenant = true;
+            cfg.coordinator.require_sandboxed_workers = Some(false);
+        })
+        .await;
+        let vis = coord.state.cas_visibility.as_ref().unwrap();
+        let ns = "tenant-a";
+
+        // 1. evaluate_completion_cache_policy excludes .dwo sizes from max_cached_binary_bytes.
+        let mut req = sample_execute_request(vec![], None);
+        req.link_mode = LinkMode::SelfContained as i32;
+        req.normalized_args = vec![
+            "--crate-type".to_string(),
+            "bin".to_string(),
+            "/__shardc__/src/main.rs".to_string(),
+        ];
+        assert!(request_is_linked_binary(&req));
+
+        let bin_digest = blake3::hash(b"binary-50").to_hex().to_string();
+        let dwo_digest = blake3::hash(b"dwo-500").to_hex().to_string();
+        let outputs_under_cap = vec![
+            OutputFile {
+                rel_path: "deps/app_bin".to_string(),
+                digest: bin_digest.clone(),
+                size_bytes: 50,
+                is_executable: true,
+            },
+            OutputFile {
+                rel_path: "deps/app_bin.a.dwo".to_string(),
+                digest: dwo_digest.clone(),
+                size_bytes: 500,
+                is_executable: false,
+            },
+        ];
+        assert_eq!(
+            evaluate_completion_cache_policy(&req, true, 100, &outputs_under_cap),
+            (false, true)
+        );
+        let outputs_over_cap = vec![
+            OutputFile {
+                rel_path: "deps/app_bin".to_string(),
+                digest: bin_digest.clone(),
+                size_bytes: 101,
+                is_executable: true,
+            },
+            OutputFile {
+                rel_path: "deps/app_bin.a.dwo".to_string(),
+                digest: dwo_digest.clone(),
+                size_bytes: 500,
+                is_executable: false,
+            },
+        ];
+        assert_eq!(
+            evaluate_completion_cache_policy(&req, true, 100, &outputs_over_cap),
+            (true, false)
+        );
+
+        // 2. record_output_visibility_for_job records binary as is_linked_binary=true and .dwo-only as false.
+        let committed = vec![(bin_digest.clone(), 50u64), (dwo_digest.clone(), 500u64)];
+        record_output_visibility_for_job(
+            &coord.state,
+            ns,
+            &outputs_under_cap,
+            &committed,
+            true,
+        )
+        .unwrap();
+        assert!(vis.is_visible(ns, &bin_digest));
+        assert!(vis.is_visible(ns, &dwo_digest));
+        assert!(
+            vis.remove_namespace_digest_if_linked_binary(ns, &dwo_digest)
+                .unwrap()
+                .is_none(),
+            ".dwo-only digest must have is_linked_binary = false"
+        );
+        assert!(
+            vis.remove_namespace_digest_if_linked_binary(ns, &bin_digest)
+                .unwrap()
+                .is_some(),
+            "linked binary digest must have is_linked_binary = true"
+        );
+
+        // 3. record_ingested_inline_output_blobs records binary as is_linked_binary=true and .dwo-only as false.
+        let inline_bin_bytes = b"inline-bin".to_vec();
+        let inline_dwo_bytes = b"inline-dwo".to_vec();
+        let inline_bin_digest = blake3::hash(&inline_bin_bytes).to_hex().to_string();
+        let inline_dwo_digest = blake3::hash(&inline_dwo_bytes).to_hex().to_string();
+        let inline_outputs_meta = vec![
+            OutputFile {
+                rel_path: "deps/inline_bin".to_string(),
+                digest: inline_bin_digest.clone(),
+                size_bytes: inline_bin_bytes.len() as u64,
+                is_executable: true,
+            },
+            OutputFile {
+                rel_path: "deps/inline_bin.0.dwo".to_string(),
+                digest: inline_dwo_digest.clone(),
+                size_bytes: inline_dwo_bytes.len() as u64,
+                is_executable: false,
+            },
+        ];
+        let mut verified_bytes = HashMap::new();
+        verified_bytes.insert(inline_bin_digest.clone(), inline_bin_bytes.clone());
+        verified_bytes.insert(inline_dwo_digest.clone(), inline_dwo_bytes.clone());
+        record_ingested_inline_output_blobs(
+            &coord.state,
+            ns,
+            None,
+            &inline_outputs_meta,
+            &verified_bytes,
+            true,
+        )
+        .unwrap();
+        assert!(vis.is_visible(ns, &inline_bin_digest));
+        assert!(vis.is_visible(ns, &inline_dwo_digest));
+        assert!(
+            vis.remove_namespace_digest_if_linked_binary(ns, &inline_dwo_digest)
+                .unwrap()
+                .is_none(),
+            "inline .dwo-only digest must have is_linked_binary = false"
+        );
+        assert!(
+            vis.remove_namespace_digest_if_linked_binary(ns, &inline_bin_digest)
+                .unwrap()
+                .is_some(),
+            "inline linked binary digest must have is_linked_binary = true"
+        );
+
+        // 4. collect_inline_outputs_blocking never inlines .dwo outputs even when small.
+        coord
+            .state
+            .cas
+            .put_bytes(Some(&inline_bin_digest), false, &inline_bin_bytes, CAS_PIN_GRACE)
+            .unwrap();
+        coord
+            .state
+            .cas
+            .put_bytes(Some(&inline_dwo_digest), false, &inline_dwo_bytes, CAS_PIN_GRACE)
+            .unwrap();
+        let inlined = collect_inline_outputs_blocking(
+            Arc::clone(&coord.state.cas),
+            Arc::clone(&coord.state.hot_cache),
+            &inline_outputs_meta,
+            HashMap::new(),
+            &HashSet::new(),
+            false,
+        );
+        assert_eq!(inlined.len(), 1);
+        assert_eq!(inlined[0].digest, inline_bin_digest);
+
+        // 5. verify_and_pin_outputs_or_live authorizes live .dwo uploads with is_linked_binary = false.
+        let live_bin_bytes = b"live-bin-payload".to_vec();
+        let live_dwo_bytes = b"live-dwo-payload".to_vec();
+        let live_bin_digest = blake3::hash(&live_bin_bytes).to_hex().to_string();
+        let live_dwo_digest = blake3::hash(&live_dwo_bytes).to_hex().to_string();
+        let live_bin_chunk = encode_blob_chunks(&live_bin_digest, &live_bin_bytes)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let live_dwo_chunk = encode_blob_chunks(&live_dwo_digest, &live_dwo_bytes)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let live_bin_entry = coord.state.live_uploads.register_for_worker(
+            live_bin_digest.clone(),
+            live_bin_bytes.len() as u64,
+            PathBuf::from("/tmp/live-bin.tmp"),
+            live_bin_chunk,
+            Some("worker-1".to_string()),
+            None,
+        );
+        let live_dwo_entry = coord.state.live_uploads.register_for_worker(
+            live_dwo_digest.clone(),
+            live_dwo_bytes.len() as u64,
+            PathBuf::from("/tmp/live-dwo.tmp"),
+            live_dwo_chunk,
+            Some("worker-1".to_string()),
+            None,
+        );
+        let live_outputs = vec![
+            OutputFile {
+                rel_path: "deps/live_bin".to_string(),
+                digest: live_bin_digest,
+                size_bytes: live_bin_bytes.len() as u64,
+                is_executable: true,
+            },
+            OutputFile {
+                rel_path: "deps/live_bin.0.dwo".to_string(),
+                digest: live_dwo_digest,
+                size_bytes: live_dwo_bytes.len() as u64,
+                is_executable: false,
+            },
+        ];
+        verify_and_pin_outputs_or_live(
+            &coord.state,
+            ns,
+            &["worker-1"],
+            &live_outputs,
+            true,
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            live_bin_entry.begin_commit_namespaces(),
+            vec![(ns.to_string(), true)]
+        );
+        assert_eq!(
+            live_dwo_entry.begin_commit_namespaces(),
+            vec![(ns.to_string(), false)]
+        );
+    }
+
+    #[tokio::test]
+    async fn dtlto_dwo_output_upload_persistent_only_and_collision_grpc_fallback() {
+        use crate::proto::dtlto_service_client::DtltoServiceClient;
+        use crate::proto::{
+            ConfirmDtltoOutputUploadRequest, DtltoClangBackend, DtltoInputSize,
+            DtltoOutputArtifactKind, RequestDtltoOutputUploadUrlRequest, ThinLtoBatchInputsReady,
+            ThinLtoBatchSubmit, ThinLtoJobSpec,
+        };
+        use crate::transport::BearerAuthInterceptor;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tonic::service::interceptor::InterceptedService;
+
+        let objects: Arc<std::sync::Mutex<HashMap<String, Vec<u8>>>> =
+            Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let objects_srv = Arc::clone(&objects);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let objects_conn = Arc::clone(&objects_srv);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 8192];
+                    let header_end = loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let header_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let mut parts = header_str.lines().next().unwrap_or("").split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let raw_path = parts.next().unwrap_or("");
+                    let key_path = raw_path.split('?').next().unwrap_or(raw_path).to_string();
+                    let content_length = header_str
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if method == "PUT" {
+                        while buf.len() < header_end + content_length {
+                            let n = sock.read(&mut tmp).await.unwrap_or(0);
+                            if n == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
+                        }
+                        let body = buf[header_end..header_end + content_length].to_vec();
+                        objects_conn.lock().unwrap().insert(key_path, body);
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else if method == "HEAD" {
+                        let len_opt = objects_conn.lock().unwrap().get(&key_path).map(Vec::len);
+                        if let Some(len) = len_opt {
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        } else {
+                            let _ = sock
+                                .write_all(
+                                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                )
+                                .await;
+                        }
+                    } else {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.multi_tenant = true;
+            cfg.coordinator.require_sandboxed_workers = Some(false);
+            cfg.coordinator.dtlto_transient_cas_max_bytes = 64 * 1024 * 1024;
+            cfg.coordinator.s3_bucket = Some("test-bucket".to_string());
+            cfg.coordinator.s3_region = "us-east-1".to_string();
+            cfg.coordinator.s3_endpoint_url = Some(format!("http://{addr}"));
+            cfg.coordinator.s3_prefix = "cas".to_string();
+            cfg.coordinator.s3_tier_threshold_bytes = 1024 * 1024;
+            cfg.coordinator.s3_access_key_id = Some("AKIAIOSFODNN7EXAMPLE".to_string());
+            cfg.coordinator.s3_secret_access_key = Some(
+                crate::transport::AuthTokenSecret::new(
+                    "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
+                )
+                .unwrap(),
+            );
+        })
+        .await;
+
+        let store = coord.state.auth_store.as_ref().unwrap();
+        let make_token = |role: AuthRole, tenant_id: Option<&str>, label: &str| {
+            let c = store
+                .create_token(CreateTokenParams {
+                    role,
+                    tenant_id: tenant_id.map(str::to_string),
+                    allowed_pools: vec!["default".to_string()],
+                    worker_id_prefix: None,
+                    quotas: tenant_id.map(|_| TenantQuotas::pro()),
+                    expires_at_unix_secs: None,
+                    label: label.to_string(),
+                })
+                .unwrap();
+            (c.record.token_id, c.plaintext_token)
+        };
+        let (_, tenant_b) = make_token(AuthRole::Tenant, Some("tenant-b"), "b");
+        let (_, leader_secret) = make_token(AuthRole::Worker, None, "leader");
+        let (peer_tok_id, peer_secret) = make_token(AuthRole::Worker, None, "peer");
+        let ic_for = |secret: &crate::transport::AuthTokenSecret| {
+            BearerAuthInterceptor::from_optional_token(Some(secret)).unwrap()
+        };
+
+        let mut tc_leader = sample_toolchain();
+        tc_leader.supports_dtlto_leader = true;
+        let connect_worker = |id: &str,
+                              secret: &crate::transport::AuthTokenSecret,
+                              speed_score: f64,
+                              tc: ToolchainInfo,
+                              backends: Vec<DtltoClangBackend>,
+                              supports_split: bool| {
+            let ch = coord.channel.clone();
+            let ic = ic_for(secret);
+            let id = id.to_string();
+            async move {
+                let mut wc = WorkerServiceClient::new(InterceptedService::new(ch, ic));
+                let (tx, rx) = mpsc::channel(32);
+                tx.send(WorkerToCoordinator {
+                    msg: Some(worker_to_coordinator::Msg::Register(WorkerRegister {
+                        worker_id: id,
+                        cpu_cores: 4,
+                        max_concurrent_jobs: 4,
+                        toolchains: vec![tc],
+                        speed_score,
+                        sandbox_mode: crate::config::SANDBOX_MODE_LINUX_NS.to_string(),
+                        tenant_pool: "default".to_string(),
+                        dtlto_clang_backends: backends,
+                        supports_dtlto_split_debuginfo: supports_split,
+                        ..Default::default()
+                    })),
+                })
+                .await
+                .unwrap();
+                let mut stream = wc
+                    .worker_session(ReceiverStream::new(rx))
+                    .await
+                    .unwrap()
+                    .into_inner();
+                assert!(matches!(
+                    stream.message().await.unwrap().unwrap().msg,
+                    Some(coordinator_to_worker::Msg::Registered(_))
+                ));
+                (tx, stream)
+            }
+        };
+
+        let (leader_tx, mut leader_rx) = connect_worker(
+            "w-dwo-leader",
+            &leader_secret,
+            100.0,
+            tc_leader,
+            Vec::new(),
+            false,
+        )
+        .await;
+        let (_peer_tx, mut peer_rx) = connect_worker(
+            "w-dwo-peer",
+            &peer_secret,
+            1.0,
+            sample_toolchain(),
+            vec![DtltoClangBackend {
+                llvm_major: 22,
+                supported_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
+            }],
+            true,
+        )
+        .await;
+
+        let mut exec_b = ExecutionServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&tenant_b),
+        ));
+        let _stream_b = exec_b
+            .execute(sample_execute_request(Vec::new(), None))
+            .await
+            .unwrap()
+            .into_inner();
+        let parent_b = match tokio::time::timeout(Duration::from_secs(3), leader_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
+            other => panic!("expected AssignJob b, got {other:?}"),
+        };
+
+        let bc = vec![b'B'; 512];
+        let idx = vec![b'I'; 256];
+        let bc_d = blake3::hash(&bc).to_hex().to_string();
+        let idx_d = blake3::hash(&idx).to_hex().to_string();
+        leader_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::ThinLtoBatchSubmit(
+                    ThinLtoBatchSubmit {
+                        batch_id: "batch-dwo-rpc".to_string(),
+                        parent_job_id: parent_b.clone(),
+                        llvm_major: 22,
+                        target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                        common_backend_args: vec!["-O2".to_string()],
+                        jobs: vec![
+                            ThinLtoJobSpec {
+                                job_index: 0,
+                                primary_bc_name: format!("{bc_d}.0.bc"),
+                                primary_bc_digest: bc_d.clone(),
+                                index_bc_name: format!("{idx_d}.0.thinlto.bc"),
+                                index_bc_digest: idx_d.clone(),
+                                imports: Vec::new(),
+                                primary_bc_raw_size: 512,
+                                cluster_affinity_digest: String::new(),
+                                dwo_file_name: "/abs/out/dwo/app/mod0.dwo".to_string(),
+                                canonical_index_digest: String::new(),
+                            },
+                            ThinLtoJobSpec {
+                                job_index: 1,
+                                primary_bc_name: format!("{bc_d}.1.bc"),
+                                primary_bc_digest: bc_d.clone(),
+                                index_bc_name: format!("{idx_d}.1.thinlto.bc"),
+                                index_bc_digest: idx_d.clone(),
+                                imports: Vec::new(),
+                                primary_bc_raw_size: 512,
+                                cluster_affinity_digest: String::new(),
+                                dwo_file_name: String::new(),
+                                canonical_index_digest: String::new(),
+                            },
+                        ],
+                        input_sizes: vec![
+                            DtltoInputSize {
+                                digest: bc_d,
+                                raw_size: 512,
+                            },
+                            DtltoInputSize {
+                                digest: idx_d,
+                                raw_size: 256,
+                            },
+                        ],
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+        let req_blobs = match tokio::time::timeout(Duration::from_secs(3), leader_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::ThinLtoRequestBlobs(r)) => r,
+            other => panic!("expected ThinLtoRequestBlobs, got {other:?}"),
+        };
+        reqwest::Client::new()
+            .put(&req_blobs.s3_upload_plans[0].presigned_put_url)
+            .body(b"pack".to_vec())
+            .send()
+            .await
+            .unwrap();
+        leader_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::ThinLtoBatchInputsReady(
+                    ThinLtoBatchInputsReady {
+                        batch_id: "batch-dwo-rpc".to_string(),
+                        parent_job_id: parent_b.clone(),
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+
+        let task0 = match tokio::time::timeout(Duration::from_secs(3), peer_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::ThinLtoBackendTask(t)) => t,
+            other => panic!("expected ThinLtoBackendTask 0, got {other:?}"),
+        };
+        let task1 = match tokio::time::timeout(Duration::from_secs(3), peer_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::ThinLtoBackendTask(t)) => t,
+            other => panic!("expected ThinLtoBackendTask 1, got {other:?}"),
+        };
+        let (split_task, nonsplit_task) = if task0.job_index == 0 {
+            (task0, task1)
+        } else {
+            (task1, task0)
+        };
+
+        let mut peer_dtlto = DtltoServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&peer_secret),
+        ));
+
+        // 1. Non-split task rejects Dwo upload URL request.
+        let non_split_raw = vec![0x11; 64 * 1024];
+        let non_split_d = blake3::hash(&non_split_raw).to_hex().to_string();
+        let err_nonsplit = peer_dtlto
+            .request_dtlto_output_upload_url(RequestDtltoOutputUploadUrlRequest {
+                batch_id: "batch-dwo-rpc".to_string(),
+                parent_job_id: parent_b.clone(),
+                job_index: nonsplit_task.job_index,
+                obj_digest: non_split_d,
+                obj_raw_size: non_split_raw.len() as u64,
+                task_id: nonsplit_task.task_id.clone(),
+                artifact_kind: DtltoOutputArtifactKind::Dwo as i32,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err_nonsplit.code(), Code::InvalidArgument);
+
+        // 2. Independent (task_id, Obj) and (task_id, Dwo) tickets coexist for the same task_id.
+        let obj_raw = vec![0x22; 64 * 1024];
+        let obj_digest = blake3::hash(&obj_raw).to_hex().to_string();
+        let obj_zst = zstd::bulk::compress(&obj_raw, crate::cas::ZSTD_LEVEL_DEFAULT).unwrap();
+
+        let dwo_raw = vec![0x33; 64 * 1024];
+        let dwo_digest = blake3::hash(&dwo_raw).to_hex().to_string();
+        let dwo_zst = zstd::bulk::compress(&dwo_raw, crate::cas::ZSTD_LEVEL_DEFAULT).unwrap();
+
+        let obj_url = peer_dtlto
+            .request_dtlto_output_upload_url(RequestDtltoOutputUploadUrlRequest {
+                batch_id: "batch-dwo-rpc".to_string(),
+                parent_job_id: parent_b.clone(),
+                job_index: split_task.job_index,
+                obj_digest: obj_digest.clone(),
+                obj_raw_size: obj_raw.len() as u64,
+                task_id: split_task.task_id.clone(),
+                artifact_kind: DtltoOutputArtifactKind::Obj as i32,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!obj_url.already_present && !obj_url.is_transient_fallback);
+
+        let dwo_url = peer_dtlto
+            .request_dtlto_output_upload_url(RequestDtltoOutputUploadUrlRequest {
+                batch_id: "batch-dwo-rpc".to_string(),
+                parent_job_id: parent_b.clone(),
+                job_index: split_task.job_index,
+                obj_digest: dwo_digest.clone(),
+                obj_raw_size: dwo_raw.len() as u64,
+                task_id: split_task.task_id.clone(),
+                artifact_kind: DtltoOutputArtifactKind::Dwo as i32,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!dwo_url.already_present && !dwo_url.is_transient_fallback);
+
+        reqwest::Client::new()
+            .put(&obj_url.presigned_put_url)
+            .body(obj_zst)
+            .send()
+            .await
+            .unwrap();
+        reqwest::Client::new()
+            .put(&dwo_url.presigned_put_url)
+            .body(dwo_zst)
+            .send()
+            .await
+            .unwrap();
+
+        let conf_obj = peer_dtlto
+            .confirm_dtlto_output_upload(ConfirmDtltoOutputUploadRequest {
+                batch_id: "batch-dwo-rpc".to_string(),
+                parent_job_id: parent_b.clone(),
+                job_index: split_task.job_index,
+                obj_digest: obj_digest.clone(),
+                obj_raw_size: obj_raw.len() as u64,
+                is_transient_fallback: false,
+                task_id: split_task.task_id.clone(),
+                artifact_kind: DtltoOutputArtifactKind::Obj as i32,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(conf_obj.confirmed, "conf_obj failed: {}", conf_obj.error);
+
+        let conf_dwo = peer_dtlto
+            .confirm_dtlto_output_upload(ConfirmDtltoOutputUploadRequest {
+                batch_id: "batch-dwo-rpc".to_string(),
+                parent_job_id: parent_b.clone(),
+                job_index: split_task.job_index,
+                obj_digest: dwo_digest.clone(),
+                obj_raw_size: dwo_raw.len() as u64,
+                is_transient_fallback: false,
+                task_id: split_task.task_id.clone(),
+                artifact_kind: DtltoOutputArtifactKind::Dwo as i32,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(conf_dwo.confirmed, "conf_dwo failed: {}", conf_dwo.error);
+        assert!(
+            coord
+                .state
+                .verify_worker_output_provenance(&[&peer_tok_id], "tenant-b", &dwo_digest)
+        );
+
+        // 3. Cross-tenant S3 collision on .dwo returns FailedPrecondition (NEVER is_transient_fallback = true).
+        let col_raw = vec![0x44; 64 * 1024];
+        let col_digest = blake3::hash(&col_raw).to_hex().to_string();
+        let col_zst = zstd::bulk::compress(&col_raw, crate::cas::ZSTD_LEVEL_DEFAULT).unwrap();
+        coord
+            .state
+            .s3_cas
+            .as_ref()
+            .unwrap()
+            .record_uploaded(&col_digest, col_raw.len() as u64, col_zst.len() as u64)
+            .unwrap();
+        coord
+            .state
+            .cas_visibility
+            .as_ref()
+            .unwrap()
+            .record_dtlto_blob("tenant-a", &col_digest, col_raw.len() as u64)
+            .unwrap();
+
+        let dwo_col_err = peer_dtlto
+            .request_dtlto_output_upload_url(RequestDtltoOutputUploadUrlRequest {
+                batch_id: "batch-dwo-rpc".to_string(),
+                parent_job_id: parent_b.clone(),
+                job_index: split_task.job_index,
+                obj_digest: col_digest.clone(),
+                obj_raw_size: col_raw.len() as u64,
+                task_id: split_task.task_id.clone(),
+                artifact_kind: DtltoOutputArtifactKind::Dwo as i32,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(dwo_col_err.code(), Code::FailedPrecondition);
+
+        // Contrast: Obj collision on the same digest uses transient S3 fallback.
+        let obj_col_resp = peer_dtlto
+            .request_dtlto_output_upload_url(RequestDtltoOutputUploadUrlRequest {
+                batch_id: "batch-dwo-rpc".to_string(),
+                parent_job_id: parent_b.clone(),
+                job_index: nonsplit_task.job_index,
+                obj_digest: col_digest.clone(),
+                obj_raw_size: col_raw.len() as u64,
+                task_id: nonsplit_task.task_id.clone(),
+                artifact_kind: DtltoOutputArtifactKind::Obj as i32,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(obj_col_resp.is_transient_fallback);
+
+        // 4. ConfirmDtltoOutputUpload rejects Dwo with is_transient_fallback = true.
+        let err_confirm_tr_dwo = peer_dtlto
+            .confirm_dtlto_output_upload(ConfirmDtltoOutputUploadRequest {
+                batch_id: "batch-dwo-rpc".to_string(),
+                parent_job_id: parent_b,
+                job_index: split_task.job_index,
+                obj_digest: col_digest,
+                obj_raw_size: col_raw.len() as u64,
+                is_transient_fallback: true,
+                task_id: split_task.task_id,
+                artifact_kind: DtltoOutputArtifactKind::Dwo as i32,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err_confirm_tr_dwo.code(), Code::InvalidArgument);
+
+        // 5. verify_and_pin_outputs_or_live accepts allowlisted .dwo (recording is_linked_binary = false)
+        //    and rejects forged/unallowlisted .dwo, size-mismatched .dwo, and .o-only digests.
+        let allowlisted_dwo = b"allowlisted-dwo-payload".to_vec();
+        let allowlisted_dwo_digest = blake3::hash(&allowlisted_dwo).to_hex().to_string();
+        let _allow_pin = coord
+            .state
+            .cas
+            .put_bytes_and_pin(
+                Some(&allowlisted_dwo_digest),
+                false,
+                &allowlisted_dwo,
+                Duration::from_secs(60),
+            )
+            .unwrap();
+
+        let forged_dwo = b"forged-dwo-payload".to_vec();
+        let forged_dwo_digest = blake3::hash(&forged_dwo).to_hex().to_string();
+        let _forged_pin = coord
+            .state
+            .cas
+            .put_bytes_and_pin(
+                Some(&forged_dwo_digest),
+                false,
+                &forged_dwo,
+                Duration::from_secs(60),
+            )
+            .unwrap();
+
+        let obj_only = b"obj-only-payload".to_vec();
+        let obj_only_digest = blake3::hash(&obj_only).to_hex().to_string();
+        let _obj_only_pin = coord
+            .state
+            .cas
+            .put_bytes_and_pin(
+                Some(&obj_only_digest),
+                false,
+                &obj_only,
+                Duration::from_secs(60),
+            )
+            .unwrap();
+
+        let authorized_dwos = HashMap::from([(
+            allowlisted_dwo_digest.clone(),
+            allowlisted_dwo.len() as u64,
+        )]);
+
+        // .o-only rel_path cannot leverage authorized_dwos allowlist (checked before recording visibility).
+        assert!(matches!(
+            verify_and_pin_outputs_or_live(
+                &coord.state,
+                "tenant-b",
+                &[],
+                &[OutputFile {
+                    rel_path: "deps/foo.o".to_string(),
+                    digest: allowlisted_dwo_digest.clone(),
+                    size_bytes: allowlisted_dwo.len() as u64,
+                    is_executable: false,
+                }],
+                false,
+                true,
+                Some(&authorized_dwos),
+            ),
+            Err(CasError::NotFound(_))
+        ));
+
+        let valid_dwo_out = vec![OutputFile {
+            rel_path: "deps/app.0.dwo".to_string(),
+            digest: allowlisted_dwo_digest.clone(),
+            size_bytes: allowlisted_dwo.len() as u64,
+            is_executable: false,
+        }];
+        let (_pins, committed) = verify_and_pin_outputs_or_live(
+            &coord.state,
+            "tenant-b",
+            &[],
+            &valid_dwo_out,
+            false,
+            true,
+            Some(&authorized_dwos),
+        )
+        .expect("allowlisted .dwo must pass verify_and_pin_outputs_or_live without worker provenance");
+        assert_eq!(
+            committed,
+            vec![(allowlisted_dwo_digest.clone(), allowlisted_dwo.len() as u64)]
+        );
+        record_output_visibility_for_job(&coord.state, "tenant-b", &valid_dwo_out, &committed, true)
+            .unwrap();
+        let vis = coord.state.cas_visibility.as_ref().unwrap();
+        assert!(vis.is_visible("tenant-b", &allowlisted_dwo_digest));
+        assert!(
+            vis.remove_namespace_digest_if_linked_binary("tenant-b", &allowlisted_dwo_digest)
+                .unwrap()
+                .is_none(),
+            "allowlisted .dwo must be recorded with is_linked_binary = false"
+        );
+
+        // Forged / unallowlisted .dwo rejected.
+        assert!(matches!(
+            verify_and_pin_outputs_or_live(
+                &coord.state,
+                "tenant-b",
+                &[],
+                &[OutputFile {
+                    rel_path: "deps/forged.0.dwo".to_string(),
+                    digest: forged_dwo_digest,
+                    size_bytes: forged_dwo.len() as u64,
+                    is_executable: false,
+                }],
+                false,
+                true,
+                Some(&authorized_dwos),
+            ),
+            Err(CasError::NotFound(_))
+        ));
+
+        // Size-mismatched .dwo rejected even though tenant-b now has cas_visibility for allowlisted_dwo_digest.
+        assert!(matches!(
+            verify_and_pin_outputs_or_live(
+                &coord.state,
+                "tenant-b",
+                &[],
+                &[OutputFile {
+                    rel_path: "deps/app.0.dwo".to_string(),
+                    digest: allowlisted_dwo_digest,
+                    size_bytes: (allowlisted_dwo.len() as u64) + 1,
+                    is_executable: false,
+                }],
+                false,
+                true,
+                Some(&authorized_dwos),
+            ),
+            Err(CasError::NotFound(_))
+        ));
+
+        // .o-only digest not in authorized_dwos rejected even with .dwo rel_path.
+        assert!(matches!(
+            verify_and_pin_outputs_or_live(
+                &coord.state,
+                "tenant-b",
+                &[],
+                &[OutputFile {
+                    rel_path: "deps/spoof.0.dwo".to_string(),
+                    digest: obj_only_digest,
+                    size_bytes: obj_only.len() as u64,
+                    is_executable: false,
+                }],
+                false,
+                true,
+                Some(&authorized_dwos),
+            ),
+            Err(CasError::NotFound(_))
+        ));
+
+        srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn job_completed_rejects_excess_outputs_duplicate_rel_paths_and_excludes_zero_touch_dwos_from_direct_hints() {
+        use crate::direct_fetch::{current_unix_secs, verify_direct_fetch_token};
+        use crate::proto::{
+            DtltoClangBackend, DtltoTransientChunk, ThinLtoBackendDone, ThinLtoBatchInputsReady,
+            ThinLtoBatchSubmit, ThinLtoJobSpec,
+        };
+
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.require_sandboxed_workers = Some(false);
+        })
+        .await;
+        let mut exec = exec_client(coord.channel.clone());
+
+        // 1. verify_and_pin_outputs_or_live rejects > MAX_JOB_COMPLETED_OUTPUTS and duplicate rel_paths.
+        let sample_bytes = b"sample-cas-output".to_vec();
+        let sample_digest = coord
+            .state
+            .cas
+            .put_bytes(None, false, &sample_bytes, CAS_PIN_GRACE)
+            .unwrap();
+        let excess_outputs: Vec<OutputFile> = (0..=crate::proto::MAX_JOB_COMPLETED_OUTPUTS)
+            .map(|i| OutputFile {
+                rel_path: format!("deps/out_{i}.dwo"),
+                digest: sample_digest.clone(),
+                size_bytes: sample_bytes.len() as u64,
+                is_executable: false,
+            })
+            .collect();
+        match verify_and_pin_outputs_or_live(
+            &coord.state,
+            LEGACY_NAMESPACE,
+            &[],
+            &excess_outputs,
+            false,
+            false,
+            None,
+        ) {
+            Err(CasError::NotFound(msg)) => assert!(
+                msg.contains("exceeds max"),
+                "expected exceeds max error, got: {msg}"
+            ),
+            other => panic!("expected CasError::NotFound for excess outputs, got {other:?}"),
+        }
+
+        let dup_outputs = vec![
+            OutputFile {
+                rel_path: "deps/dup.dwo".to_string(),
+                digest: sample_digest.clone(),
+                size_bytes: sample_bytes.len() as u64,
+                is_executable: false,
+            },
+            OutputFile {
+                rel_path: "deps/dup.dwo".to_string(),
+                digest: sample_digest.clone(),
+                size_bytes: sample_bytes.len() as u64,
+                is_executable: false,
+            },
+        ];
+        match verify_and_pin_outputs_or_live(
+            &coord.state,
+            LEGACY_NAMESPACE,
+            &[],
+            &dup_outputs,
+            false,
+            false,
+            None,
+        ) {
+            Err(CasError::NotFound(msg)) => assert!(
+                msg.contains("duplicate output rel_path"),
+                "expected duplicate rel_path error, got: {msg}"
+            ),
+            other => panic!("expected CasError::NotFound for duplicate rel_path, got {other:?}"),
+        }
+
+        // 2. Connect leader (with cas_advertise_url for direct hints) and peer worker.
+        let mut tc_leader = sample_toolchain();
+        tc_leader.llvm_version = "22.1.0".to_string();
+        tc_leader.supports_sysroot_lld_linking = true;
+        tc_leader.supports_bundled_rust_lld = true;
+        tc_leader.supports_dtlto_leader = true;
+
+        let mut w_cli = worker_client(coord.channel.clone());
+        let (leader_tx, leader_rx_init) = mpsc::channel(32);
+        leader_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::Register(WorkerRegister {
+                    worker_id: "w-cap-leader".to_string(),
+                    cpu_cores: 2,
+                    max_concurrent_jobs: 2,
+                    toolchains: vec![tc_leader],
+                    glibc_version: Some(GlibcVersion {
+                        major: 2,
+                        minor: 35,
+                    }),
+                    auto_install_toolchains: false,
+                    speed_score: 100.0,
+                    rtt_ms: 0.0,
+                    supports_tree_bundles: true,
+                    supports_native_linking: false,
+                    cas_advertise_url: "http://192.168.10.20:9900/".to_string(),
+                    supports_conditional_overlapped_upload: true,
+                    sandbox_mode: "linux-ns".to_string(),
+                    ..Default::default()
+                })),
+            })
+            .await
+            .unwrap();
+        let mut leader_rx = w_cli
+            .worker_session(ReceiverStream::new(leader_rx_init))
+            .await
+            .unwrap()
+            .into_inner();
+        let leader_secret_bytes: [u8; 32] = match leader_rx.message().await.unwrap().unwrap().msg {
+            Some(coordinator_to_worker::Msg::Registered(reg)) => reg
+                .direct_fetch_hmac_secret
+                .try_into()
+                .expect("expected 32-byte direct_fetch_hmac_secret"),
+            other => panic!("expected Registered for leader, got {other:?}"),
+        };
+
+        let mut w_cli2 = worker_client(coord.channel.clone());
+        let (peer_tx, peer_rx_init) = mpsc::channel(32);
+        peer_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::Register(WorkerRegister {
+                    worker_id: "w-cap-peer".to_string(),
+                    cpu_cores: 2,
+                    max_concurrent_jobs: 2,
+                    toolchains: Vec::new(),
+                    auto_install_toolchains: false,
+                    speed_score: 1.0,
+                    sandbox_mode: "linux-ns".to_string(),
+                    dtlto_clang_backends: vec![DtltoClangBackend {
+                        llvm_major: 22,
+                        supported_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
+                    }],
+                    supports_dtlto_split_debuginfo: true,
+                    ..Default::default()
+                })),
+            })
+            .await
+            .unwrap();
+        let mut peer_rx = w_cli2
+            .worker_session(ReceiverStream::new(peer_rx_init))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(matches!(
+            peer_rx.message().await.unwrap().unwrap().msg,
+            Some(coordinator_to_worker::Msg::Registered(_))
+        ));
+
+        // 3. JobCompleted with MAX_JOB_COMPLETED_OUTPUTS + 1 outputs fails cleanly (JobEvent::Failed).
+        let mut req_excess = make_rs_request(&coord, b"pub fn excess_outputs_test() {}", true);
+        req_excess.llvm_version = "22.1.0".to_string();
+        let mut excess_stream = exec.execute(req_excess).await.unwrap().into_inner();
+        let aj_excess = match tokio::time::timeout(Duration::from_secs(3), leader_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj,
+            other => panic!("expected AssignJob for excess test, got {other:?}"),
+        };
+        leader_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                    job_id: aj_excess.job_id,
+                    result: Some(ActionResult {
+                        exit_code: 0,
+                        outputs: excess_outputs,
+                        ..Default::default()
+                    }),
+                    duration_ms: 5,
+                    inline_outputs: Vec::new(),
+                    dtlto_telemetry: None,
+                    dtlto_fallback: false,
+                    binary_delta: None,
+                })),
+            })
+            .await
+            .unwrap();
+        let excess_terminal = recv_terminal_event(&mut excess_stream).await;
+        assert!(
+            matches!(excess_terminal, execute_event::Event::UnavailableReason(_)),
+            "expected UnavailableReason after JobCompleted output cap failure, got {excess_terminal:?}"
+        );
+        let (events, _) = coord.state.admin_events.list(None, None, 20);
+        assert!(
+            events.iter().any(|e| e.message.contains("exceeding max")),
+            "expected admin_event recording excess outputs: {events:?}"
+        );
+
+        // 4. Zero-touch .dwo digests in dwo_output_lease are excluded from mint_direct_blob_hints,
+        //    while leader-uploaded linked binary outputs still receive direct-fetch hints.
+        let sysroot_digest = coord
+            .state
+            .cas
+            .put_bytes(None, false, b"cap-sysroot-bundle", CAS_PIN_GRACE)
+            .unwrap();
+        let bin_bytes = vec![0x7fu8; MAX_INLINE_OUTPUT_FILE_BYTES + 1024];
+        let bin_digest = coord
+            .state
+            .cas
+            .put_bytes(None, true, &bin_bytes, CAS_PIN_GRACE)
+            .unwrap();
+        let dwo_bytes = vec![0x55u8; MAX_INLINE_OUTPUT_FILE_BYTES + 2048];
+        let dwo_digest = coord
+            .state
+            .cas
+            .put_bytes(None, false, &dwo_bytes, CAS_PIN_GRACE)
+            .unwrap();
+
+        let mut req_dtlto = sample_execute_request(
+            vec![InputFile {
+                canonical_path: "sysroot".to_string(),
+                kind: InputKind::TreeBundle as i32,
+                is_executable: false,
+                digest: sysroot_digest,
+                symlink_target: String::new(),
+            }],
+            None,
+        );
+        req_dtlto.llvm_version = "22.1.0".to_string();
+        req_dtlto.link_mode = LinkMode::ClientVirtualSysroot as i32;
+        req_dtlto.thinlto_mode = crate::proto::ThinLtoMode::TransparentDtlto as i32;
+        req_dtlto.normalized_args = vec![
+            "--crate-name".to_string(),
+            "app_hints".to_string(),
+            "--crate-type".to_string(),
+            "bin".to_string(),
+            "--out-dir".to_string(),
+            "/__shardc__/emit".to_string(),
+            "-C".to_string(),
+            "debuginfo=2".to_string(),
+            "-C".to_string(),
+            "split-debuginfo=unpacked".to_string(),
+            "-C".to_string(),
+            "lto=thin".to_string(),
+            "/__shardc__/src/main.rs".to_string(),
+        ];
+
+        let mut dtlto_stream = exec.execute(req_dtlto).await.unwrap().into_inner();
+        let aj_dtlto = match tokio::time::timeout(Duration::from_secs(3), leader_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj,
+            other => panic!("expected AssignJob for DTLTO direct hints test, got {other:?}"),
+        };
+
+        let bc_bytes = b"hints-primary-bc".to_vec();
+        let idx_bytes = b"hints-index-bc".to_vec();
+        let bc_digest = blake3::hash(&bc_bytes).to_hex().to_string();
+        let idx_digest = blake3::hash(&idx_bytes).to_hex().to_string();
+        leader_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::ThinLtoBatchSubmit(
+                    ThinLtoBatchSubmit {
+                        batch_id: "batch-hints".to_string(),
+                        parent_job_id: aj_dtlto.job_id.clone(),
+                        llvm_major: 22,
+                        target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                        common_backend_args: vec!["-O2".to_string()],
+                        jobs: vec![ThinLtoJobSpec {
+                            job_index: 0,
+                            primary_bc_name: format!("{bc_digest}.0.bc"),
+                            primary_bc_digest: bc_digest.clone(),
+                            index_bc_name: format!("{idx_digest}.0.thinlto.bc"),
+                            index_bc_digest: idx_digest.clone(),
+                            imports: Vec::new(),
+                            primary_bc_raw_size: bc_bytes.len() as u64,
+                            cluster_affinity_digest: String::new(),
+                            dwo_file_name: "/ws/target/debug/deps/dwo/app_hints/0.dwo".to_string(),
+                            canonical_index_digest: String::new(),
+                        }],
+                        input_sizes: Vec::new(),
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(3), leader_rx.message())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .msg,
+            Some(coordinator_to_worker::Msg::ThinLtoRequestBlobs(_))
+        ));
+
+        let mut chunks = Vec::new();
+        for (i, (digest, data)) in [(&bc_digest, &bc_bytes), (&idx_digest, &idx_bytes)]
+            .into_iter()
+            .enumerate()
+        {
+            let c = encode_blob_chunks(digest, data).unwrap().pop().unwrap();
+            chunks.push(DtltoTransientChunk {
+                batch_id: if i == 0 {
+                    "batch-hints".to_string()
+                } else {
+                    String::new()
+                },
+                digest: digest.clone(),
+                total_size: data.len() as u64,
+                offset: 0,
+                zstd_data: c.zstd_data,
+                raw_len: u64::from(c.raw_len),
+            });
+        }
+        let mut dtlto_cli = crate::proto::dtlto_service_client::DtltoServiceClient::new(
+            coord.channel.clone(),
+        );
+        let up = dtlto_cli
+            .upload_transient_blobs(tokio_stream::iter(chunks))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(up.blobs_uploaded, 2);
+
+        leader_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::ThinLtoBatchInputsReady(
+                    ThinLtoBatchInputsReady {
+                        batch_id: "batch-hints".to_string(),
+                        parent_job_id: aj_dtlto.job_id.clone(),
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+        let task = match tokio::time::timeout(Duration::from_secs(3), peer_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::ThinLtoBackendTask(t)) => t,
+            other => panic!("expected ThinLtoBackendTask, got {other:?}"),
+        };
+
+        let obj_bytes = b"\x7fELF-hints-obj".to_vec();
+        let obj_digest = blake3::hash(&obj_bytes).to_hex().to_string();
+        let obj_inline = zstd::bulk::compress(&obj_bytes, ZSTD_LEVEL_DEFAULT).unwrap();
+        peer_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::ThinLtoBackendDone(
+                    ThinLtoBackendDone {
+                        task_id: task.task_id,
+                        batch_id: task.batch_id,
+                        parent_job_id: task.parent_job_id,
+                        job_index: 0,
+                        ok: true,
+                        obj_digest,
+                        obj_raw_size: obj_bytes.len() as u64,
+                        obj_zstd_inline: obj_inline,
+                        error: String::new(),
+                        duration_ms: 4,
+                        oom_killed: false,
+                        oom_limit_bytes: 0,
+                        obj_is_transient_s3: false,
+                        dwo_digest: dwo_digest.clone(),
+                        dwo_raw_size: dwo_bytes.len() as u64,
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(3), leader_rx.message())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .msg,
+            Some(coordinator_to_worker::Msg::ThinLtoJobResult(_))
+        ));
+
+        leader_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                    job_id: aj_dtlto.job_id,
+                    result: Some(ActionResult {
+                        exit_code: 0,
+                        outputs: vec![
+                            OutputFile {
+                                rel_path: "app_hints".to_string(),
+                                digest: bin_digest.clone(),
+                                size_bytes: bin_bytes.len() as u64,
+                                is_executable: true,
+                            },
+                            OutputFile {
+                                rel_path: "dwo/app_hints/0.dwo".to_string(),
+                                digest: dwo_digest.clone(),
+                                size_bytes: dwo_bytes.len() as u64,
+                                is_executable: false,
+                            },
+                        ],
+                        ..Default::default()
+                    }),
+                    duration_ms: 25,
+                    inline_outputs: Vec::new(),
+                    dtlto_telemetry: None,
+                    dtlto_fallback: false,
+                    binary_delta: None,
+                })),
+            })
+            .await
+            .unwrap();
+
+        let completed_ev = loop {
+            let msg = tokio::time::timeout(Duration::from_secs(5), dtlto_stream.message())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            match msg.event {
+                Some(
+                    execute_event::Event::AcceptedJobId(_)
+                    | execute_event::Event::InstallingToolchain(_),
+                ) => continue,
+                Some(execute_event::Event::Completed(_)) => break msg,
+                other => panic!("expected Completed, got {other:?}"),
+            }
+        };
+        assert_eq!(
+            completed_ev.direct_blob_hints.len(),
+            1,
+            "zero-touch .dwo must be excluded from direct_blob_hints, keeping only binary output: {:?}",
+            completed_ev.direct_blob_hints
+        );
+        assert_eq!(completed_ev.direct_blob_hints[0].digest, bin_digest);
+        assert!(verify_direct_fetch_token(
+            &leader_secret_bytes,
+            "w-cap-leader",
+            &bin_digest,
+            &completed_ev.direct_blob_hints[0].token,
+            current_unix_secs(),
+        ));
+    }
+
+    #[tokio::test]
+    async fn dtlto_verify_and_pin_job_dwo_outputs_rpc_auth_and_pinning() {
+        use crate::proto::dtlto_service_client::DtltoServiceClient;
+        use crate::proto::{JobDwoOutputSpec, VerifyAndPinJobDwoOutputsRequest};
+        use crate::transport::BearerAuthInterceptor;
+        use tonic::service::interceptor::InterceptedService;
+
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.multi_tenant = true;
+            cfg.coordinator.require_sandboxed_workers = Some(false);
+        })
+        .await;
+
+        let store = coord.state.auth_store.as_ref().unwrap();
+        let make_token = |role: AuthRole, tenant_id: Option<&str>, label: &str| {
+            let c = store
+                .create_token(CreateTokenParams {
+                    role,
+                    tenant_id: tenant_id.map(str::to_string),
+                    allowed_pools: vec!["default".to_string()],
+                    worker_id_prefix: None,
+                    quotas: tenant_id.map(|_| TenantQuotas::pro()),
+                    expires_at_unix_secs: None,
+                    label: label.to_string(),
+                })
+                .unwrap();
+            (c.record.token_id, c.plaintext_token)
+        };
+        let (_, tenant_tok) = make_token(AuthRole::Tenant, Some("acme"), "acme");
+        let (_, leader_tok) = make_token(AuthRole::Worker, None, "leader");
+        let (_, other_tok) = make_token(AuthRole::Worker, None, "other");
+        let ic_for = |secret: &crate::transport::AuthTokenSecret| {
+            BearerAuthInterceptor::from_optional_token(Some(secret)).unwrap()
+        };
+
+        let mut wc = WorkerServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&leader_tok),
+        ));
+        let (tx, rx) = mpsc::channel(16);
+        let mut tc = sample_toolchain();
+        tc.supports_dtlto_leader = true;
+        tx.send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::Register(WorkerRegister {
+                worker_id: "w-rpc-leader".to_string(),
+                cpu_cores: 4,
+                max_concurrent_jobs: 4,
+                toolchains: vec![tc],
+                sandbox_mode: crate::config::SANDBOX_MODE_LINUX_NS.to_string(),
+                tenant_pool: "default".to_string(),
+                ..Default::default()
+            })),
+        })
+        .await
+        .unwrap();
+        let mut leader_rx = wc
+            .worker_session(ReceiverStream::new(rx))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(matches!(
+            leader_rx.message().await.unwrap().unwrap().msg,
+            Some(coordinator_to_worker::Msg::Registered(_))
+        ));
+
+        let mut exec = ExecutionServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&tenant_tok),
+        ));
+        let _stream = exec
+            .execute(sample_execute_request(Vec::new(), None))
+            .await
+            .unwrap()
+            .into_inner();
+        let parent_job_id = match tokio::time::timeout(Duration::from_secs(3), leader_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
+            other => panic!("expected AssignJob, got {other:?}"),
+        };
+
+        let dwo_bytes = b"rpc-dwo-blob-bytes";
+        let dwo_digest = blake3::hash(dwo_bytes).to_hex().to_string();
+        coord
+            .state
+            .cas
+            .put_bytes(Some(&dwo_digest), false, dwo_bytes, Duration::from_secs(60))
+            .unwrap();
+        coord
+            .state
+            .cas_visibility
+            .as_ref()
+            .unwrap()
+            .record_blob("acme", &dwo_digest, dwo_bytes.len() as u64)
+            .unwrap();
+
+        let specs = vec![JobDwoOutputSpec {
+            dwo_digest: dwo_digest.clone(),
+            dwo_raw_size: dwo_bytes.len() as u64,
+        }];
+
+        // Tenant role cannot call VerifyAndPinJobDwoOutputs.
+        let mut tenant_dtlto = DtltoServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&tenant_tok),
+        ));
+        assert_eq!(
+            tenant_dtlto
+                .verify_and_pin_job_dwo_outputs(VerifyAndPinJobDwoOutputsRequest {
+                    parent_job_id: parent_job_id.clone(),
+                    dwos: specs.clone(),
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            Code::PermissionDenied
+        );
+
+        // Non-leader worker token is rejected.
+        let mut other_dtlto = DtltoServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&other_tok),
+        ));
+        assert_eq!(
+            other_dtlto
+                .verify_and_pin_job_dwo_outputs(VerifyAndPinJobDwoOutputsRequest {
+                    parent_job_id: parent_job_id.clone(),
+                    dwos: specs.clone(),
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            Code::PermissionDenied
+        );
+
+        // Leader worker succeeds and pins .dwo onto the job's lease.
+        let mut leader_dtlto = DtltoServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&leader_tok),
+        ));
+        let ok_resp = leader_dtlto
+            .verify_and_pin_job_dwo_outputs(VerifyAndPinJobDwoOutputsRequest {
+                parent_job_id: parent_job_id.clone(),
+                dwos: specs,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(ok_resp.ok);
+        assert!(ok_resp.missing_digests.is_empty());
+
+        // Missing digest returns ok=false with missing_digests populated.
+        let missing_d = blake3::hash(b"missing-dwo").to_hex().to_string();
+        let miss_resp = leader_dtlto
+            .verify_and_pin_job_dwo_outputs(VerifyAndPinJobDwoOutputsRequest {
+                parent_job_id,
+                dwos: vec![JobDwoOutputSpec {
+                    dwo_digest: missing_d.clone(),
+                    dwo_raw_size: 42,
+                }],
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!miss_resp.ok);
+        assert_eq!(miss_resp.missing_digests, vec![missing_d]);
+    }
+
+    #[tokio::test]
+    async fn dtlto_verify_and_pin_job_dwo_outputs_rpc_rbac_and_end_to_end_completion() {
+        use crate::proto::dtlto_service_client::DtltoServiceClient;
+        use crate::proto::{JobDwoOutputSpec, VerifyAndPinJobDwoOutputsRequest};
+        use crate::transport::BearerAuthInterceptor;
+        use tonic::service::interceptor::InterceptedService;
+
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.multi_tenant = true;
+            cfg.coordinator.require_sandboxed_workers = Some(false);
+        })
+        .await;
+
+        let store = coord.state.auth_store.as_ref().unwrap();
+        let make_token = |role: AuthRole, tenant_id: Option<&str>, label: &str| {
+            let c = store
+                .create_token(CreateTokenParams {
+                    role,
+                    tenant_id: tenant_id.map(str::to_string),
+                    allowed_pools: vec!["default".to_string()],
+                    worker_id_prefix: None,
+                    quotas: tenant_id.map(|_| TenantQuotas::pro()),
+                    expires_at_unix_secs: None,
+                    label: label.to_string(),
+                })
+                .unwrap();
+            (c.record.token_id, c.plaintext_token)
+        };
+        let (_, tenant_tok) = make_token(AuthRole::Tenant, Some("acme"), "acme-client");
+        let (_, leader_tok) = make_token(AuthRole::Worker, None, "leader-worker");
+        let ic_for = |secret: &crate::transport::AuthTokenSecret| {
+            BearerAuthInterceptor::from_optional_token(Some(secret)).unwrap()
+        };
+
+        let mut wc = WorkerServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&leader_tok),
+        ));
+        let (tx, rx) = mpsc::channel(16);
+        let mut tc = sample_toolchain();
+        tc.supports_dtlto_leader = true;
+        tx.send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::Register(WorkerRegister {
+                worker_id: "w-rpc-e2e-leader".to_string(),
+                cpu_cores: 4,
+                max_concurrent_jobs: 4,
+                toolchains: vec![tc],
+                sandbox_mode: crate::config::SANDBOX_MODE_LINUX_NS.to_string(),
+                tenant_pool: "default".to_string(),
+                ..Default::default()
+            })),
+        })
+        .await
+        .unwrap();
+        let mut leader_rx = wc
+            .worker_session(ReceiverStream::new(rx))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(matches!(
+            leader_rx.message().await.unwrap().unwrap().msg,
+            Some(coordinator_to_worker::Msg::Registered(_))
+        ));
+
+        let mut exec = ExecutionServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&tenant_tok),
+        ));
+        let mut exec_req = sample_execute_request(Vec::new(), None);
+        exec_req.normalized_args = vec![
+            "--crate-name".to_string(),
+            "app_vpin".to_string(),
+            "--crate-type".to_string(),
+            "bin".to_string(),
+            "--out-dir".to_string(),
+            "/__shardc__/emit".to_string(),
+            "-C".to_string(),
+            "debuginfo=2".to_string(),
+            "-C".to_string(),
+            "split-debuginfo=unpacked".to_string(),
+            "/__shardc__/src/main.rs".to_string(),
+        ];
+        let mut exec_stream = exec.execute(exec_req).await.unwrap().into_inner();
+        let parent_job_id = match tokio::time::timeout(Duration::from_secs(3), leader_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
+            other => panic!("expected AssignJob, got {other:?}"),
+        };
+
+        // Seed a .dwo authorized only via dtlto_cas_visibility + dtlto_object_cache.dwo_digest
+        // so that cas_visibility does NOT have it yet before JobCompleted runs
+        // verify_and_pin_outputs_or_live + record_output_visibility_for_job.
+        let dwo_bytes = b"rpc-e2e-dtlto-dwo-payload";
+        let dwo_digest = blake3::hash(dwo_bytes).to_hex().to_string();
+        coord
+            .state
+            .cas
+            .put_bytes(Some(&dwo_digest), false, dwo_bytes, Duration::from_secs(60))
+            .unwrap();
+        let vis = coord.state.cas_visibility.as_ref().unwrap();
+        vis.record_dtlto_blob("acme", &dwo_digest, dwo_bytes.len() as u64)
+            .unwrap();
+        coord
+            .state
+            .action_cache
+            .put_dtlto_object(
+                "acme",
+                "k-rpc-e2e",
+                &blake3::hash(b"obj-rpc-e2e").to_hex(),
+                16,
+                Some((&dwo_digest, dwo_bytes.len() as u64)),
+                100,
+                1024 * 1024,
+            )
+            .unwrap();
+        assert!(!vis.is_visible("acme", &dwo_digest));
+
+        let specs = vec![JobDwoOutputSpec {
+            dwo_digest: dwo_digest.clone(),
+            dwo_raw_size: dwo_bytes.len() as u64,
+        }];
+
+        // Client/tenant token is rejected (PermissionDenied).
+        let mut tenant_dtlto = DtltoServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&tenant_tok),
+        ));
+        assert_eq!(
+            tenant_dtlto
+                .verify_and_pin_job_dwo_outputs(VerifyAndPinJobDwoOutputsRequest {
+                    parent_job_id: parent_job_id.clone(),
+                    dwos: specs.clone(),
+                })
+                .await
+                .unwrap_err()
+                .code(),
+            Code::PermissionDenied
+        );
+
+        // Leader worker token succeeds and populates job.dwo_output_lease.
+        let mut leader_dtlto = DtltoServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&leader_tok),
+        ));
+        let ok_resp = leader_dtlto
+            .verify_and_pin_job_dwo_outputs(VerifyAndPinJobDwoOutputsRequest {
+                parent_job_id: parent_job_id.clone(),
+                dwos: specs,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(ok_resp.ok);
+        assert!(ok_resp.missing_digests.is_empty());
+
+        // Complete the job with the zero-touch .dwo output (no worker provenance on .dwo):
+        // ExecutionService::execute invokes verify_and_pin_outputs_or_live with
+        // Some(&dwo_output_lease.authorized_dwos) and records cas_visibility with
+        // is_linked_binary = false.
+        tx.send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                job_id: parent_job_id,
+                result: Some(ActionResult {
+                    exit_code: 0,
+                    outputs: vec![OutputFile {
+                        rel_path: "deps/dwo/app_vpin-1234/mod0.dwo".to_string(),
+                        digest: dwo_digest.clone(),
+                        size_bytes: dwo_bytes.len() as u64,
+                        is_executable: false,
+                    }],
+                    ..Default::default()
+                }),
+                duration_ms: 12,
+                inline_outputs: Vec::new(),
+                dtlto_telemetry: None,
+                dtlto_fallback: false,
+                binary_delta: None,
+            })),
+        })
+        .await
+        .unwrap();
+
+        let completed_ev = loop {
+            let msg = tokio::time::timeout(Duration::from_secs(5), exec_stream.message())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            match msg.event {
+                Some(
+                    execute_event::Event::AcceptedJobId(_)
+                    | execute_event::Event::InstallingToolchain(_),
+                ) => continue,
+                Some(execute_event::Event::Completed(res)) => break res,
+                other => panic!("expected Completed, got {other:?}"),
+            }
+        };
+        assert_eq!(completed_ev.exit_code, 0);
+        assert_eq!(completed_ev.outputs.len(), 1);
+        assert_eq!(completed_ev.outputs[0].digest, dwo_digest);
+        assert!(vis.is_visible("acme", &dwo_digest));
+        assert!(
+            vis.remove_namespace_digest_if_linked_binary("acme", &dwo_digest)
+                .unwrap()
+                .is_none(),
+            "pinned .dwo must record visibility with is_linked_binary = false"
+        );
+    }
+
+    fn make_test_rlib_split_manifest(
+        seed: u8,
+        slice_size: u64,
+    ) -> (crate::proto::RlibSplitManifestProto, Vec<(String, Vec<u8>)>) {
+        let ways = crate::dtlto_validate::RLIB_SPLIT_WAYS_DEFAULT;
+        let mut slices = Vec::with_capacity(ways);
+        let mut blobs = Vec::with_capacity(ways);
+        for p in 0..ways {
+            let mut data = vec![seed.wrapping_add(p as u8); slice_size as usize];
+            let tag = format!("slice-{seed}-{p}");
+            let copy_len = tag.len().min(data.len());
+            data[..copy_len].copy_from_slice(&tag.as_bytes()[..copy_len]);
+            let digest = blake3::hash(&data).to_hex().to_string();
+            slices.push(crate::proto::RlibSplitSliceSpec {
+                file_name: format!("m0_p{p}.bc"),
+                digest: digest.clone(),
+                raw_size: data.len() as u64,
+            });
+            blobs.push((digest, data));
+        }
+        let manifest = crate::proto::RlibSplitManifestProto {
+            members: vec![crate::proto::RlibSplitMemberSpec {
+                member_idx: 0,
+                orig_bitcode_size: crate::dtlto_validate::RLIB_SPLIT_LARGE_MEMBER_BYTES,
+                slices,
+            }],
+        };
+        (manifest, blobs)
+    }
+
+    fn stage_test_blob(state: &CoordinatorState, ns: Option<&str>, bytes: &[u8]) -> String {
+        let digest = state
+            .cas
+            .put_bytes(None, false, bytes, Duration::from_secs(60))
+            .unwrap();
+        if let (Some(vis), Some(ns)) = (&state.cas_visibility, ns) {
+            vis.record_blob(ns, &digest, bytes.len() as u64).unwrap();
+        }
+        digest
+    }
+
+    fn make_test_dtlto_link_request(
+        state: &CoordinatorState,
+        ns: Option<&str>,
+        rlib_digest: &str,
+    ) -> ExecuteRequest {
+        let sysroot_digest = stage_test_blob(state, ns, b"test-sysroot-tree-bundle");
+        ExecuteRequest {
+            normalized_args: vec![
+                "--crate-name".to_string(),
+                "my_bin".to_string(),
+                "--crate-type".to_string(),
+                "bin".to_string(),
+                "src/main.rs".to_string(),
+            ],
+            input_manifest: vec![
+                InputFile {
+                    canonical_path: "deps/libhuge.rlib".to_string(),
+                    kind: InputKind::Regular as i32,
+                    digest: rlib_digest.to_string(),
+                    is_executable: false,
+                    symlink_target: String::new(),
+                },
+                InputFile {
+                    canonical_path: "sysroot".to_string(),
+                    kind: InputKind::TreeBundle as i32,
+                    digest: sysroot_digest,
+                    is_executable: false,
+                    symlink_target: String::new(),
+                },
+            ],
+            llvm_version: "22.0".to_string(),
+            link_mode: LinkMode::ClientVirtualSysroot as i32,
+            thinlto_mode: crate::proto::ThinLtoMode::ScopedRlibDtlto as i32,
+            ..sample_execute_request(Vec::new(), None)
+        }
+    }
+
+    #[tokio::test]
+    async fn rlib_split_cache_rpc_full_roundtrip_local_cas_and_legacy_mode() {
+        use crate::proto::dtlto_service_client::DtltoServiceClient;
+        use crate::transport::BearerAuthInterceptor;
+        use tonic::service::interceptor::InterceptedService;
+
+        // Part A: Multi-tenant local-CAS roundtrip via real JobCompleted publish grant.
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.multi_tenant = true;
+            cfg.coordinator.require_sandboxed_workers = Some(false);
+        })
+        .await;
+        let store = coord.state.auth_store.as_ref().unwrap();
+        let make_tok = |role: AuthRole, tenant_id: Option<&str>, label: &str| {
+            let c = store
+                .create_token(CreateTokenParams {
+                    role,
+                    tenant_id: tenant_id.map(str::to_string),
+                    allowed_pools: vec!["default".to_string()],
+                    worker_id_prefix: None,
+                    quotas: tenant_id.map(|_| TenantQuotas::pro()),
+                    expires_at_unix_secs: None,
+                    label: label.to_string(),
+                })
+                .unwrap();
+            (c.record.token_id, c.plaintext_token)
+        };
+        let (_, tenant_a) = make_tok(AuthRole::Tenant, Some("tenant-a"), "ta");
+        let (tok_a, secret_a) = make_tok(AuthRole::Worker, None, "wa");
+        let (tok_b, secret_b) = make_tok(AuthRole::Worker, None, "wb");
+        let ic_for = |secret: &crate::transport::AuthTokenSecret| {
+            BearerAuthInterceptor::from_optional_token(Some(secret)).unwrap()
+        };
+
+        let mut tc_a = sample_toolchain();
+        tc_a.llvm_version = "22.0".to_string();
+        let (wa_tx, mut wa_rx) = {
+            let mut wc = WorkerServiceClient::new(InterceptedService::new(
+                coord.channel.clone(),
+                ic_for(&secret_a),
+            ));
+            let (tx, rx) = mpsc::channel(32);
+            tx.send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::Register(WorkerRegister {
+                    worker_id: "w-split-a".to_string(),
+                    cpu_cores: 4,
+                    max_concurrent_jobs: 4,
+                    toolchains: vec![tc_a],
+                    speed_score: 10.0,
+                    sandbox_mode: crate::config::SANDBOX_MODE_LINUX_NS.to_string(),
+                    tenant_pool: "default".to_string(),
+                    ..Default::default()
+                })),
+            })
+            .await
+            .unwrap();
+            let mut stream = wc
+                .worker_session(ReceiverStream::new(rx))
+                .await
+                .unwrap()
+                .into_inner();
+            assert!(matches!(
+                stream.message().await.unwrap().unwrap().msg,
+                Some(coordinator_to_worker::Msg::Registered(_))
+            ));
+            (tx, stream)
+        };
+
+        // Compile a giant .rlib on Worker A so JobCompleted records the publish grant.
+        let mut exec_a = ExecutionServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&tenant_a),
+        ));
+        let mut rlib_compile_req = sample_execute_request(Vec::new(), None);
+        rlib_compile_req.llvm_version = "22.0".to_string();
+        rlib_compile_req.normalized_args = vec![
+            "--crate-name".to_string(),
+            "huge_rlib".to_string(),
+            "--crate-type".to_string(),
+            "rlib".to_string(),
+            "-C".to_string(),
+            "linker-plugin-lto".to_string(),
+            "src/lib.rs".to_string(),
+        ];
+        rlib_compile_req.omit_output_blobs = true;
+        let _compile_stream = exec_a
+            .execute(rlib_compile_req)
+            .await
+            .unwrap()
+            .into_inner();
+        let compile_job_id = match tokio::time::timeout(Duration::from_secs(3), wa_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
+            other => panic!("expected AssignJob for rlib compile, got {other:?}"),
+        };
+
+        let rlib_bytes = vec![
+            0x5Au8;
+            crate::worker::rlib_unpack::PROACTIVE_RLIB_PREWARM_MIN_BYTES as usize
+        ];
+        let rlib_digest = blake3::hash(&rlib_bytes).to_hex().to_string();
+        let mut cas_wa = CasServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&secret_a),
+        ));
+        cas_wa
+            .upload_blob(tokio_stream::iter(
+                encode_blob_chunks(&rlib_digest, &rlib_bytes).unwrap(),
+            ))
+            .await
+            .unwrap();
+        wa_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                    job_id: compile_job_id.clone(),
+                    result: Some(ActionResult {
+                        exit_code: 0,
+                        outputs: vec![OutputFile {
+                            rel_path: "libhuge.rlib".to_string(),
+                            digest: rlib_digest.clone(),
+                            size_bytes: rlib_bytes.len() as u64,
+                            is_executable: false,
+                        }],
+                        ..Default::default()
+                    }),
+                    inline_outputs: Vec::new(),
+                    duration_ms: 25,
+                    dtlto_fallback: false,
+                    dtlto_telemetry: None,
+                    binary_delta: None,
+                })),
+            })
+            .await
+            .unwrap();
+
+        // Wait briefly for the async JobCompleted handler to record the publish grant.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if coord
+                    .state
+                    .verify_rlib_split_publish_grant(&compile_job_id, &rlib_digest, Some(&tok_a))
+                    .is_some()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("JobCompleted should record rlib split publish grant");
+
+        // Worker A plans, uploads slices via UploadBlob, and confirms.
+        let (manifest, blobs) = make_test_rlib_split_manifest(1, 64);
+        let mut dtlto_wa = DtltoServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&secret_a),
+        ));
+        let plan_resp = dtlto_wa
+            .request_rlib_split_upload_plan(RequestRlibSplitUploadPlanRequest {
+                job_id: compile_job_id.clone(),
+                rlib_digest: rlib_digest.clone(),
+                extract_embedded_llvmbc: true,
+                split_llvm_major: 22,
+                split_uniquified: true,
+                split_manifest_version: crate::dtlto_validate::RLIB_SPLIT_MANIFEST_SCHEMA_VERSION,
+                manifest: Some(manifest.clone()),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(plan_resp.accepted, "rejected: {}", plan_resp.rejected_reason);
+        assert!(!plan_resp.ticket_id.is_empty());
+        assert_eq!(plan_resp.planned_slices.len(), 8);
+        for ps in &plan_resp.planned_slices {
+            assert_eq!(ps.disposition, RlibSplitSliceDisposition::GrpcUpload as i32);
+        }
+
+        for (digest, bytes) in &blobs {
+            cas_wa
+                .upload_blob(tokio_stream::iter(
+                    encode_blob_chunks(digest, bytes).unwrap(),
+                ))
+                .await
+                .unwrap();
+        }
+        let conf_resp = dtlto_wa
+            .confirm_rlib_split_upload(ConfirmRlibSplitUploadRequest {
+                ticket_id: plan_resp.ticket_id,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(conf_resp.confirmed, "confirm failed: {}", conf_resp.error);
+
+        // Connect Worker B (DTLTO leader with high speed score so it gets the link job).
+        let mut tc_b = sample_toolchain();
+        tc_b.llvm_version = "22.0".to_string();
+        tc_b.supports_sysroot_lld_linking = true;
+        tc_b.supports_dtlto_leader = true;
+        tc_b.supports_bundled_rust_lld = true;
+        let (wb_tx, mut wb_rx) = connect_binary_delta_sysroot_worker(
+            coord.channel.clone(),
+            "w-split-b",
+            4,
+            200.0,
+            vec![tc_b],
+            false,
+            Some(&secret_b),
+        )
+        .await;
+
+        let _link_stream = exec_a
+            .execute(make_test_dtlto_link_request(
+                &coord.state,
+                Some("tenant-a"),
+                &rlib_digest,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        let link_job_id = match tokio::time::timeout(Duration::from_secs(3), wb_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
+            other => panic!("expected AssignJob on Worker B, got {other:?}"),
+        };
+
+        let mut dtlto_wb = DtltoServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&secret_b),
+        ));
+        let lookup_resp = dtlto_wb
+            .lookup_rlib_split_cache(LookupRlibSplitCacheRequest {
+                link_job_id: link_job_id.clone(),
+                rlib_digest: rlib_digest.clone(),
+                extract_embedded_llvmbc: true,
+                split_llvm_major: 22,
+                split_uniquified: true,
+                split_manifest_version: crate::dtlto_validate::RLIB_SPLIT_MANIFEST_SCHEMA_VERSION,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(lookup_resp.hit);
+        assert_eq!(lookup_resp.manifest, Some(manifest.clone()));
+        assert_eq!(lookup_resp.downloads.len(), 8);
+        for dl in &lookup_resp.downloads {
+            assert!(dl.presigned_get_url.is_empty());
+            assert!(coord.state.cas.is_pinned(&dl.digest));
+            assert!(coord.state.can_worker_download_digest(&tok_b, &dl.digest));
+        }
+        let snap = coord.state.metrics_snapshot();
+        assert_eq!(
+            (snap.dtlto_cache_hits_total, snap.dtlto_cache_misses_total),
+            (0, 0)
+        );
+
+        // Finishing the link job drains the pinned split slices & worker digest auth.
+        wb_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                    job_id: link_job_id,
+                    result: Some(ActionResult {
+                        exit_code: 0,
+                        ..Default::default()
+                    }),
+                    inline_outputs: Vec::new(),
+                    duration_ms: 10,
+                    dtlto_fallback: false,
+                    dtlto_telemetry: None,
+                    binary_delta: None,
+                })),
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if !coord.state.cas.is_pinned(&blobs[0].0)
+                    && !coord.state.can_worker_download_digest(&tok_b, &blobs[0].0)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("finishing link job should release split slice pins and digest auth");
+
+        // Part B: Single-tenant legacy mode roundtrip + split_llvm_major == 0 skip.
+        let leg = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.multi_tenant = false;
+            cfg.coordinator.require_sandboxed_workers = Some(false);
+        })
+        .await;
+        let mut tc_leg = sample_toolchain();
+        tc_leg.llvm_version = "22.0".to_string();
+        tc_leg.supports_sysroot_lld_linking = true;
+        tc_leg.supports_dtlto_leader = true;
+        tc_leg.supports_bundled_rust_lld = true;
+        let (_leg_tx, mut leg_rx) = connect_binary_delta_sysroot_worker(
+            leg.channel.clone(),
+            "w-leg",
+            4,
+            10.0,
+            vec![tc_leg],
+            false,
+            None,
+        )
+        .await;
+        let leg_rlib_digest = stage_test_blob(&leg.state, None, b"legacy-rlib");
+        leg.state
+            .record_rlib_split_publish_grant("leg-compile-1", &leg_rlib_digest, None, "");
+        let (leg_manifest, leg_blobs) = make_test_rlib_split_manifest(2, 48);
+        let mut leg_dtlto = DtltoServiceClient::new(leg.channel.clone());
+        let leg_plan = leg_dtlto
+            .request_rlib_split_upload_plan(RequestRlibSplitUploadPlanRequest {
+                job_id: "leg-compile-1".to_string(),
+                rlib_digest: leg_rlib_digest.clone(),
+                extract_embedded_llvmbc: false,
+                split_llvm_major: 22,
+                split_uniquified: false,
+                split_manifest_version: crate::dtlto_validate::RLIB_SPLIT_MANIFEST_SCHEMA_VERSION,
+                manifest: Some(leg_manifest.clone()),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(leg_plan.accepted, "{}", leg_plan.rejected_reason);
+        let mut leg_cas = cas_client(leg.channel.clone());
+        for (d, b) in &leg_blobs {
+            leg_cas
+                .upload_blob(tokio_stream::iter(encode_blob_chunks(d, b).unwrap()))
+                .await
+                .unwrap();
+        }
+        let leg_conf = leg_dtlto
+            .confirm_rlib_split_upload(ConfirmRlibSplitUploadRequest {
+                ticket_id: leg_plan.ticket_id,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(leg_conf.confirmed, "{}", leg_conf.error);
+
+        let mut leg_exec = exec_client(leg.channel.clone());
+        let _leg_stream = leg_exec
+            .execute(make_test_dtlto_link_request(&leg.state, None, &leg_rlib_digest))
+            .await
+            .unwrap()
+            .into_inner();
+        let leg_link_id = match tokio::time::timeout(Duration::from_secs(3), leg_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
+            other => panic!("expected legacy AssignJob, got {other:?}"),
+        };
+
+        let zero_llvm = leg_dtlto
+            .lookup_rlib_split_cache(LookupRlibSplitCacheRequest {
+                link_job_id: leg_link_id.clone(),
+                rlib_digest: leg_rlib_digest.clone(),
+                extract_embedded_llvmbc: false,
+                split_llvm_major: 0,
+                split_uniquified: false,
+                split_manifest_version: crate::dtlto_validate::RLIB_SPLIT_MANIFEST_SCHEMA_VERSION,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!zero_llvm.hit);
+
+        let leg_hit = leg_dtlto
+            .lookup_rlib_split_cache(LookupRlibSplitCacheRequest {
+                link_job_id: leg_link_id,
+                rlib_digest: leg_rlib_digest,
+                extract_embedded_llvmbc: false,
+                split_llvm_major: 22,
+                split_uniquified: false,
+                split_manifest_version: crate::dtlto_validate::RLIB_SPLIT_MANIFEST_SCHEMA_VERSION,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(leg_hit.hit);
+        assert_eq!(leg_hit.manifest, Some(leg_manifest));
+    }
+
+    #[tokio::test]
+    async fn rlib_split_cache_rpc_miss_records_link_job_publish_grant() {
+        use crate::proto::dtlto_service_client::DtltoServiceClient;
+        use crate::transport::BearerAuthInterceptor;
+        use tonic::service::interceptor::InterceptedService;
+
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.multi_tenant = true;
+            cfg.coordinator.require_sandboxed_workers = Some(false);
+        })
+        .await;
+        let store = coord.state.auth_store.as_ref().unwrap();
+        let tenant_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Tenant,
+                tenant_id: Some("tenant-a".to_string()),
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: Some(TenantQuotas::pro()),
+                expires_at_unix_secs: None,
+                label: "ta".to_string(),
+            })
+            .unwrap()
+            .plaintext_token;
+        let worker_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Worker,
+                tenant_id: None,
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "wb".to_string(),
+            })
+            .unwrap()
+            .plaintext_token;
+        let ic_for = |secret: &crate::transport::AuthTokenSecret| {
+            BearerAuthInterceptor::from_optional_token(Some(secret)).unwrap()
+        };
+
+        let mut tc = sample_toolchain();
+        tc.llvm_version = "22.0".to_string();
+        tc.supports_sysroot_lld_linking = true;
+        tc.supports_dtlto_leader = true;
+        tc.supports_bundled_rust_lld = true;
+        let (wb_tx, mut wb_rx) = connect_binary_delta_sysroot_worker(
+            coord.channel.clone(),
+            "w-miss-b",
+            4,
+            50.0,
+            vec![tc],
+            false,
+            Some(&worker_tok),
+        )
+        .await;
+
+        let rlib_digest = stage_test_blob(&coord.state, Some("tenant-a"), b"uncached-rlib");
+        let mut exec_a = ExecutionServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&tenant_tok),
+        ));
+        let _stream = exec_a
+            .execute(make_test_dtlto_link_request(
+                &coord.state,
+                Some("tenant-a"),
+                &rlib_digest,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        let link_job_id = match tokio::time::timeout(Duration::from_secs(3), wb_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
+            other => panic!("expected AssignJob, got {other:?}"),
+        };
+
+        let mut dtlto_wb = DtltoServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&worker_tok),
+        ));
+        let miss = dtlto_wb
+            .lookup_rlib_split_cache(LookupRlibSplitCacheRequest {
+                link_job_id: link_job_id.clone(),
+                rlib_digest: rlib_digest.clone(),
+                extract_embedded_llvmbc: true,
+                split_llvm_major: 22,
+                split_uniquified: true,
+                split_manifest_version: crate::dtlto_validate::RLIB_SPLIT_MANIFEST_SCHEMA_VERSION,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!miss.hit);
+
+        // Link finishes; Worker B can still publish asynchronously using the grant from the miss.
+        wb_tx
+            .send(WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                    job_id: link_job_id.clone(),
+                    result: Some(ActionResult {
+                        exit_code: 0,
+                        ..Default::default()
+                    }),
+                    inline_outputs: Vec::new(),
+                    duration_ms: 15,
+                    dtlto_fallback: false,
+                    dtlto_telemetry: None,
+                    binary_delta: None,
+                })),
+            })
+            .await
+            .unwrap();
+
+        let (manifest, blobs) = make_test_rlib_split_manifest(3, 64);
+        let plan = dtlto_wb
+            .request_rlib_split_upload_plan(RequestRlibSplitUploadPlanRequest {
+                job_id: link_job_id,
+                rlib_digest: rlib_digest.clone(),
+                extract_embedded_llvmbc: true,
+                split_llvm_major: 22,
+                split_uniquified: true,
+                split_manifest_version: crate::dtlto_validate::RLIB_SPLIT_MANIFEST_SCHEMA_VERSION,
+                manifest: Some(manifest.clone()),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(plan.accepted, "{}", plan.rejected_reason);
+        let mut cas_wb = CasServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&worker_tok),
+        ));
+        for (d, b) in &blobs {
+            cas_wb
+                .upload_blob(tokio_stream::iter(encode_blob_chunks(d, b).unwrap()))
+                .await
+                .unwrap();
+        }
+        let conf = dtlto_wb
+            .confirm_rlib_split_upload(ConfirmRlibSplitUploadRequest {
+                ticket_id: plan.ticket_id,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(conf.confirmed, "{}", conf.error);
+
+        let key = crate::dtlto_validate::compute_rlib_split_cache_key(
+            "tenant-a",
+            &rlib_digest,
+            true,
+            22,
+            true,
+            crate::dtlto_validate::RLIB_SPLIT_MANIFEST_SCHEMA_VERSION,
+        )
+        .unwrap();
+        assert_eq!(
+            coord
+                .state
+                .action_cache
+                .get_rlib_split_manifest("tenant-a", &key)
+                .unwrap(),
+            Some(manifest)
+        );
+    }
+
+    #[tokio::test]
+    async fn rlib_split_cache_rpc_multi_tenant_isolation_and_cross_tenant_oracle_defense() {
+        use crate::proto::dtlto_service_client::DtltoServiceClient;
+        use crate::transport::BearerAuthInterceptor;
+        use tonic::service::interceptor::InterceptedService;
+
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.multi_tenant = true;
+            cfg.coordinator.require_sandboxed_workers = Some(false);
+        })
+        .await;
+        let store = coord.state.auth_store.as_ref().unwrap();
+        let make_tok = |role: AuthRole, tenant_id: Option<&str>, label: &str| {
+            let c = store
+                .create_token(CreateTokenParams {
+                    role,
+                    tenant_id: tenant_id.map(str::to_string),
+                    allowed_pools: if role == AuthRole::Admin {
+                        Vec::new()
+                    } else {
+                        vec!["default".to_string()]
+                    },
+                    worker_id_prefix: None,
+                    quotas: tenant_id.map(|_| TenantQuotas::pro()),
+                    expires_at_unix_secs: None,
+                    label: label.to_string(),
+                })
+                .unwrap();
+            (c.record.token_id, c.plaintext_token)
+        };
+        let (_, tenant_a_sec) = make_tok(AuthRole::Tenant, Some("tenant-a"), "ta");
+        let (_, tenant_b_sec) = make_tok(AuthRole::Tenant, Some("tenant-b"), "tb");
+        let (_, admin_sec) = make_tok(AuthRole::Admin, None, "adm");
+        let (tok_a, sec_a) = make_tok(AuthRole::Worker, None, "wa");
+        let (_tok_b, sec_b) = make_tok(AuthRole::Worker, None, "wb");
+        let (_, sec_other) = make_tok(AuthRole::Worker, None, "wo");
+        let ic_for = |secret: &crate::transport::AuthTokenSecret| {
+            BearerAuthInterceptor::from_optional_token(Some(secret)).unwrap()
+        };
+
+        let rlib_digest = stage_test_blob(&coord.state, Some("tenant-b"), b"shared-rlib-oracle");
+        let other_rlib_digest = blake3::hash(b"unlisted-rlib").to_hex().to_string();
+        let (manifest, blobs) = make_test_rlib_split_manifest(4, 64);
+
+        // Tenant A publishes slices.
+        coord
+            .state
+            .record_rlib_split_publish_grant("job-a", &rlib_digest, Some(&tok_a), "tenant-a");
+        let mut dtlto_a = DtltoServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&sec_a),
+        ));
+        let mut cas_a = CasServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&sec_a),
+        ));
+        let plan_a = dtlto_a
+            .request_rlib_split_upload_plan(RequestRlibSplitUploadPlanRequest {
+                job_id: "job-a".to_string(),
+                rlib_digest: rlib_digest.clone(),
+                extract_embedded_llvmbc: true,
+                split_llvm_major: 22,
+                split_uniquified: true,
+                split_manifest_version: crate::dtlto_validate::RLIB_SPLIT_MANIFEST_SCHEMA_VERSION,
+                manifest: Some(manifest.clone()),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(plan_a.accepted);
+        for (d, b) in &blobs {
+            cas_a
+                .upload_blob(tokio_stream::iter(encode_blob_chunks(d, b).unwrap()))
+                .await
+                .unwrap();
+        }
+        assert!(
+            dtlto_a
+                .confirm_rlib_split_upload(ConfirmRlibSplitUploadRequest {
+                    ticket_id: plan_a.ticket_id,
+                })
+                .await
+                .unwrap()
+                .into_inner()
+                .confirmed
+        );
+
+        // Tenant B worker with active link job cannot look up Tenant A's split.
+        let mut tc_b = sample_toolchain();
+        tc_b.llvm_version = "22.0".to_string();
+        tc_b.supports_sysroot_lld_linking = true;
+        tc_b.supports_dtlto_leader = true;
+        tc_b.supports_bundled_rust_lld = true;
+        let (_wb_tx, mut wb_rx) = connect_binary_delta_sysroot_worker(
+            coord.channel.clone(),
+            "w-iso-b",
+            4,
+            50.0,
+            vec![tc_b],
+            false,
+            Some(&sec_b),
+        )
+        .await;
+        let mut exec_b = ExecutionServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&tenant_b_sec),
+        ));
+        let _stream_b = exec_b
+            .execute(make_test_dtlto_link_request(
+                &coord.state,
+                Some("tenant-b"),
+                &rlib_digest,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        let link_job_b = match tokio::time::timeout(Duration::from_secs(3), wb_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
+            other => panic!("expected AssignJob, got {other:?}"),
+        };
+
+        let mut dtlto_b = DtltoServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&sec_b),
+        ));
+        let lookup_b = dtlto_b
+            .lookup_rlib_split_cache(LookupRlibSplitCacheRequest {
+                link_job_id: link_job_b.clone(),
+                rlib_digest: rlib_digest.clone(),
+                extract_embedded_llvmbc: true,
+                split_llvm_major: 22,
+                split_uniquified: true,
+                split_manifest_version: crate::dtlto_validate::RLIB_SPLIT_MANIFEST_SCHEMA_VERSION,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!lookup_b.hit, "tenant-b must not read tenant-a's cached split");
+
+        // Wrong worker token & unlisted rlib_digest both return PermissionDenied.
+        let mut dtlto_other = DtltoServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&sec_other),
+        ));
+        let wrong_tok_err = dtlto_other
+            .lookup_rlib_split_cache(LookupRlibSplitCacheRequest {
+                link_job_id: link_job_b.clone(),
+                rlib_digest: rlib_digest.clone(),
+                extract_embedded_llvmbc: true,
+                split_llvm_major: 22,
+                split_uniquified: true,
+                split_manifest_version: crate::dtlto_validate::RLIB_SPLIT_MANIFEST_SCHEMA_VERSION,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(wrong_tok_err.code(), tonic::Code::PermissionDenied);
+
+        let unlisted_err = dtlto_b
+            .lookup_rlib_split_cache(LookupRlibSplitCacheRequest {
+                link_job_id: link_job_b.clone(),
+                rlib_digest: other_rlib_digest,
+                extract_embedded_llvmbc: true,
+                split_llvm_major: 22,
+                split_uniquified: true,
+                split_manifest_version: crate::dtlto_validate::RLIB_SPLIT_MANIFEST_SCHEMA_VERSION,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(unlisted_err.code(), tonic::Code::PermissionDenied);
+
+        // Tenant B now uses its publish grant from the miss to request a plan for the SAME slices:
+        // must get GrpcUpload (NO AlreadyPresent oracle) and CANNOT confirm without UploadBlob PoP!
+        let plan_b = dtlto_b
+            .request_rlib_split_upload_plan(RequestRlibSplitUploadPlanRequest {
+                job_id: link_job_b.clone(),
+                rlib_digest: rlib_digest.clone(),
+                extract_embedded_llvmbc: true,
+                split_llvm_major: 22,
+                split_uniquified: true,
+                split_manifest_version: crate::dtlto_validate::RLIB_SPLIT_MANIFEST_SCHEMA_VERSION,
+                manifest: Some(manifest.clone()),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(plan_b.accepted);
+        for ps in &plan_b.planned_slices {
+            assert_eq!(
+                ps.disposition,
+                RlibSplitSliceDisposition::GrpcUpload as i32,
+                "cross-tenant slice must NOT return AlreadyPresent"
+            );
+        }
+        let unauthed_conf = dtlto_b
+            .confirm_rlib_split_upload(ConfirmRlibSplitUploadRequest {
+                ticket_id: plan_b.ticket_id,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!unauthed_conf.confirmed);
+
+        // After Tenant B uploads its own PoP via UploadBlob, it can plan & confirm.
+        let mut cas_b = CasServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&sec_b),
+        ));
+        for (d, b) in &blobs {
+            cas_b
+                .upload_blob(tokio_stream::iter(encode_blob_chunks(d, b).unwrap()))
+                .await
+                .unwrap();
+        }
+        let plan_b2 = dtlto_b
+            .request_rlib_split_upload_plan(RequestRlibSplitUploadPlanRequest {
+                job_id: link_job_b,
+                rlib_digest,
+                extract_embedded_llvmbc: true,
+                split_llvm_major: 22,
+                split_uniquified: true,
+                split_manifest_version: crate::dtlto_validate::RLIB_SPLIT_MANIFEST_SCHEMA_VERSION,
+                manifest: Some(manifest),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(
+            dtlto_b
+                .confirm_rlib_split_upload(ConfirmRlibSplitUploadRequest {
+                    ticket_id: plan_b2.ticket_id,
+                })
+                .await
+                .unwrap()
+                .into_inner()
+                .confirmed
+        );
+
+        // Tenant & Admin principals are rejected on all 3 RPCs.
+        for bad_sec in [&tenant_a_sec, &admin_sec] {
+            let mut cli = DtltoServiceClient::new(InterceptedService::new(
+                coord.channel.clone(),
+                ic_for(bad_sec),
+            ));
+            assert_eq!(
+                cli.request_rlib_split_upload_plan(RequestRlibSplitUploadPlanRequest::default())
+                    .await
+                    .unwrap_err()
+                    .code(),
+                tonic::Code::PermissionDenied
+            );
+            assert_eq!(
+                cli.confirm_rlib_split_upload(ConfirmRlibSplitUploadRequest::default())
+                    .await
+                    .unwrap_err()
+                    .code(),
+                tonic::Code::PermissionDenied
+            );
+            assert_eq!(
+                cli.lookup_rlib_split_cache(LookupRlibSplitCacheRequest::default())
+                    .await
+                    .unwrap_err()
+                    .code(),
+                tonic::Code::PermissionDenied
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rlib_split_cache_rpc_s3_presigned_put_get_and_cross_tenant_collision() {
+        use crate::proto::dtlto_service_client::DtltoServiceClient;
+        use crate::transport::BearerAuthInterceptor;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tonic::service::interceptor::InterceptedService;
+
+        // Stateful mock S3 following service.rs:32039-32120 (PUT/HEAD/GET/DELETE).
+        let objects: Arc<std::sync::Mutex<HashMap<String, Vec<u8>>>> =
+            Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let objects_srv = Arc::clone(&objects);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let objects_conn = Arc::clone(&objects_srv);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 8192];
+                    let header_end = loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let header_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let mut parts = header_str.lines().next().unwrap_or("").split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let raw_path = parts.next().unwrap_or("");
+                    let key_path = raw_path.split('?').next().unwrap_or(raw_path).to_string();
+                    let content_length = header_str
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if method == "PUT" {
+                        while buf.len() < header_end + content_length {
+                            let n = sock.read(&mut tmp).await.unwrap_or(0);
+                            if n == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
+                        }
+                        let body = buf[header_end..header_end + content_length].to_vec();
+                        objects_conn.lock().unwrap().insert(key_path, body);
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else if method == "HEAD" {
+                        let len_opt = objects_conn.lock().unwrap().get(&key_path).map(Vec::len);
+                        if let Some(len) = len_opt {
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        } else {
+                            let _ = sock
+                                .write_all(
+                                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                )
+                                .await;
+                        }
+                    } else if method == "GET" {
+                        let data_opt = objects_conn.lock().unwrap().get(&key_path).cloned();
+                        if let Some(data) = data_opt {
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                data.len()
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                            let _ = sock.write_all(&data).await;
+                        } else {
+                            let _ = sock
+                                .write_all(
+                                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                )
+                                .await;
+                        }
+                    } else if method == "DELETE" {
+                        objects_conn.lock().unwrap().remove(&key_path);
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.multi_tenant = true;
+            cfg.coordinator.require_sandboxed_workers = Some(false);
+            cfg.coordinator.s3_bucket = Some("test-bucket".to_string());
+            cfg.coordinator.s3_region = "us-east-1".to_string();
+            cfg.coordinator.s3_endpoint_url = Some(format!("http://{addr}"));
+            cfg.coordinator.s3_prefix = "cas".to_string();
+            cfg.coordinator.s3_tier_threshold_bytes = 32;
+            cfg.coordinator.s3_access_key_id = Some("AKIAIOSFODNN7EXAMPLE".to_string());
+            cfg.coordinator.s3_secret_access_key = Some(
+                crate::transport::AuthTokenSecret::new(
+                    "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
+                )
+                .unwrap(),
+            );
+        })
+        .await;
+
+        let store = coord.state.auth_store.as_ref().unwrap();
+        let make_tok = |role: AuthRole, tenant_id: Option<&str>, label: &str| {
+            let c = store
+                .create_token(CreateTokenParams {
+                    role,
+                    tenant_id: tenant_id.map(str::to_string),
+                    allowed_pools: vec!["default".to_string()],
+                    worker_id_prefix: None,
+                    quotas: tenant_id.map(|_| TenantQuotas::pro()),
+                    expires_at_unix_secs: None,
+                    label: label.to_string(),
+                })
+                .unwrap();
+            (c.record.token_id, c.plaintext_token)
+        };
+        let (_, tenant_a_sec) = make_tok(AuthRole::Tenant, Some("tenant-a"), "ta");
+        let (tok_a, sec_a) = make_tok(AuthRole::Worker, None, "wa");
+        let (tok_b, sec_b) = make_tok(AuthRole::Worker, None, "wb");
+        let ic_for = |secret: &crate::transport::AuthTokenSecret| {
+            BearerAuthInterceptor::from_optional_token(Some(secret)).unwrap()
+        };
+
+        let rlib_digest = stage_test_blob(&coord.state, Some("tenant-a"), b"s3-giant-rlib");
+        let (manifest, blobs) = make_test_rlib_split_manifest(5, 64);
+
+        coord
+            .state
+            .record_rlib_split_publish_grant("s3-job-a", &rlib_digest, Some(&tok_a), "tenant-a");
+        let mut dtlto_a = DtltoServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&sec_a),
+        ));
+        let plan_a = dtlto_a
+            .request_rlib_split_upload_plan(RequestRlibSplitUploadPlanRequest {
+                job_id: "s3-job-a".to_string(),
+                rlib_digest: rlib_digest.clone(),
+                extract_embedded_llvmbc: true,
+                split_llvm_major: 22,
+                split_uniquified: true,
+                split_manifest_version: crate::dtlto_validate::RLIB_SPLIT_MANIFEST_SCHEMA_VERSION,
+                manifest: Some(manifest.clone()),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(plan_a.accepted);
+        for ps in &plan_a.planned_slices {
+            assert_eq!(ps.disposition, RlibSplitSliceDisposition::PresignedPut as i32);
+            assert!(!ps.presigned_put_url.is_empty());
+        }
+
+        // Missing S3 object on HEAD must fail confirmation without consuming the ticket.
+        let missing_conf = dtlto_a
+            .confirm_rlib_split_upload(ConfirmRlibSplitUploadRequest {
+                ticket_id: plan_a.ticket_id.clone(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!missing_conf.confirmed);
+
+        // PUT slices to mock S3, then confirm succeeds and records S3 index metadata.
+        let http = reqwest::Client::new();
+        for (ps, (_, bytes)) in plan_a.planned_slices.iter().zip(blobs.iter()) {
+            let resp = http
+                .put(&ps.presigned_put_url)
+                .body(bytes.clone())
+                .send()
+                .await
+                .unwrap();
+            assert!(resp.status().is_success());
+        }
+        let ok_conf = dtlto_a
+            .confirm_rlib_split_upload(ConfirmRlibSplitUploadRequest {
+                ticket_id: plan_a.ticket_id,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(ok_conf.confirmed, "{}", ok_conf.error);
+
+        // Tenant A lookup returns non-empty presigned_get_urls and pins S3-only slices in dtlto_s3_pins.
+        let mut tc_a = sample_toolchain();
+        tc_a.llvm_version = "22.0".to_string();
+        tc_a.supports_sysroot_lld_linking = true;
+        tc_a.supports_dtlto_leader = true;
+        tc_a.supports_bundled_rust_lld = true;
+        let (_wa_tx, mut wa_rx) = connect_binary_delta_sysroot_worker(
+            coord.channel.clone(),
+            "w-s3-a",
+            4,
+            50.0,
+            vec![tc_a],
+            false,
+            Some(&sec_a),
+        )
+        .await;
+        let mut exec_a = ExecutionServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&tenant_a_sec),
+        ));
+        let _stream_a = exec_a
+            .execute(make_test_dtlto_link_request(
+                &coord.state,
+                Some("tenant-a"),
+                &rlib_digest,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        let link_job_a = match tokio::time::timeout(Duration::from_secs(3), wa_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
+            other => panic!("expected AssignJob, got {other:?}"),
+        };
+
+        let hit_a = dtlto_a
+            .lookup_rlib_split_cache(LookupRlibSplitCacheRequest {
+                link_job_id: link_job_a,
+                rlib_digest: rlib_digest.clone(),
+                extract_embedded_llvmbc: true,
+                split_llvm_major: 22,
+                split_uniquified: true,
+                split_manifest_version: crate::dtlto_validate::RLIB_SPLIT_MANIFEST_SCHEMA_VERSION,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(hit_a.hit);
+        assert_eq!(hit_a.downloads.len(), 8);
+        for dl in &hit_a.downloads {
+            assert!(!dl.presigned_get_url.is_empty());
+            assert!(coord.state.is_dtlto_s3_pinned(&dl.digest));
+            let get_resp = http.get(&dl.presigned_get_url).send().await.unwrap();
+            assert!(get_resp.status().is_success());
+        }
+
+        // Tenant B requesting upload plan for the SAME S3-resident slices gets GrpcUpload
+        // (neither AlreadyPresent nor PresignedPut — preventing oracle and blind S3 overwrite).
+        coord
+            .state
+            .record_rlib_split_publish_grant("s3-job-b", &rlib_digest, Some(&tok_b), "tenant-b");
+        let mut dtlto_b = DtltoServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&sec_b),
+        ));
+        let plan_b = dtlto_b
+            .request_rlib_split_upload_plan(RequestRlibSplitUploadPlanRequest {
+                job_id: "s3-job-b".to_string(),
+                rlib_digest,
+                extract_embedded_llvmbc: true,
+                split_llvm_major: 22,
+                split_uniquified: true,
+                split_manifest_version: crate::dtlto_validate::RLIB_SPLIT_MANIFEST_SCHEMA_VERSION,
+                manifest: Some(manifest),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(plan_b.accepted);
+        for ps in &plan_b.planned_slices {
+            assert_eq!(ps.disposition, RlibSplitSliceDisposition::GrpcUpload as i32);
+            assert!(ps.presigned_put_url.is_empty());
+        }
+
+        srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn rlib_split_cache_rpc_stale_row_self_heal_reclaims_sibling_slices() {
+        use crate::proto::dtlto_service_client::DtltoServiceClient;
+        use crate::transport::BearerAuthInterceptor;
+        use tonic::service::interceptor::InterceptedService;
+
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.multi_tenant = true;
+            cfg.coordinator.require_sandboxed_workers = Some(false);
+        })
+        .await;
+        let store = coord.state.auth_store.as_ref().unwrap();
+        let tenant_a_sec = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Tenant,
+                tenant_id: Some("tenant-a".to_string()),
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: Some(TenantQuotas::pro()),
+                expires_at_unix_secs: None,
+                label: "ta".to_string(),
+            })
+            .unwrap()
+            .plaintext_token;
+        let created_w = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Worker,
+                tenant_id: None,
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "wa".to_string(),
+            })
+            .unwrap();
+        let (tok_a, sec_a) = (created_w.record.token_id, created_w.plaintext_token);
+        let ic_for = |secret: &crate::transport::AuthTokenSecret| {
+            BearerAuthInterceptor::from_optional_token(Some(secret)).unwrap()
+        };
+
+        let rlib_digest = stage_test_blob(&coord.state, Some("tenant-a"), b"stale-heal-rlib");
+        let (manifest, blobs) = make_test_rlib_split_manifest(6, 64);
+
+        coord
+            .state
+            .record_rlib_split_publish_grant("heal-job", &rlib_digest, Some(&tok_a), "tenant-a");
+        let mut dtlto = DtltoServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&sec_a),
+        ));
+        let mut cas = CasServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&sec_a),
+        ));
+        let plan = dtlto
+            .request_rlib_split_upload_plan(RequestRlibSplitUploadPlanRequest {
+                job_id: "heal-job".to_string(),
+                rlib_digest: rlib_digest.clone(),
+                extract_embedded_llvmbc: true,
+                split_llvm_major: 22,
+                split_uniquified: true,
+                split_manifest_version: crate::dtlto_validate::RLIB_SPLIT_MANIFEST_SCHEMA_VERSION,
+                manifest: Some(manifest),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        for (d, b) in &blobs {
+            cas.upload_blob(tokio_stream::iter(encode_blob_chunks(d, b).unwrap()))
+                .await
+                .unwrap();
+        }
+        assert!(
+            dtlto
+                .confirm_rlib_split_upload(ConfirmRlibSplitUploadRequest {
+                    ticket_id: plan.ticket_id,
+                })
+                .await
+                .unwrap()
+                .into_inner()
+                .confirmed
+        );
+
+        // Delete slice 0 directly from local CAS to simulate CAS eviction.
+        assert!(
+            coord
+                .state
+                .cas
+                .delete_if_unpinned_if(&blobs[0].0, || true)
+        );
+
+        let mut tc = sample_toolchain();
+        tc.llvm_version = "22.0".to_string();
+        tc.supports_sysroot_lld_linking = true;
+        tc.supports_dtlto_leader = true;
+        tc.supports_bundled_rust_lld = true;
+        let (_w_tx, mut w_rx) = connect_binary_delta_sysroot_worker(
+            coord.channel.clone(),
+            "w-heal",
+            4,
+            50.0,
+            vec![tc],
+            false,
+            Some(&sec_a),
+        )
+        .await;
+        let mut exec = ExecutionServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            ic_for(&tenant_a_sec),
+        ));
+        let _stream = exec
+            .execute(make_test_dtlto_link_request(
+                &coord.state,
+                Some("tenant-a"),
+                &rlib_digest,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        let link_job_id = match tokio::time::timeout(Duration::from_secs(3), w_rx.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .msg
+        {
+            Some(coordinator_to_worker::Msg::AssignJob(aj)) => aj.job_id,
+            other => panic!("expected AssignJob, got {other:?}"),
+        };
+
+        let lookup = dtlto
+            .lookup_rlib_split_cache(LookupRlibSplitCacheRequest {
+                link_job_id,
+                rlib_digest: rlib_digest.clone(),
+                extract_embedded_llvmbc: true,
+                split_llvm_major: 22,
+                split_uniquified: true,
+                split_manifest_version: crate::dtlto_validate::RLIB_SPLIT_MANIFEST_SCHEMA_VERSION,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!lookup.hit);
+
+        let key = crate::dtlto_validate::compute_rlib_split_cache_key(
+            "tenant-a",
+            &rlib_digest,
+            true,
+            22,
+            true,
+            crate::dtlto_validate::RLIB_SPLIT_MANIFEST_SCHEMA_VERSION,
+        )
+        .unwrap();
+        assert!(
+            coord
+                .state
+                .action_cache
+                .get_rlib_split_manifest("tenant-a", &key)
+                .unwrap()
+                .is_none()
+        );
+        let vis = coord.state.cas_visibility.as_ref().unwrap();
+        for (d, _) in &blobs {
+            assert!(
+                !vis.has_dtlto_blob("tenant-a", d),
+                "sibling slice {d} should be reclaimed from dtlto_cas_visibility"
+            );
+            assert!(
+                coord
+                    .state
+                    .cas
+                    .pin_with_size(&CasBlobKey::new(d, false), Duration::ZERO)
+                    .is_err(),
+                "sibling slice {d} should be deleted from local CAS"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rlib_split_cache_rpc_purge_tenant_revokes_pending_upload_ticket_and_grant() {
+        use crate::proto::dtlto_service_client::DtltoServiceClient;
+        use crate::transport::BearerAuthInterceptor;
+        use tonic::service::interceptor::InterceptedService;
+
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.multi_tenant = true;
+            cfg.coordinator.require_sandboxed_workers = Some(false);
+        })
+        .await;
+        let store = coord.state.auth_store.as_ref().unwrap();
+        let created_w = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Worker,
+                tenant_id: None,
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "wa".to_string(),
+            })
+            .unwrap();
+        let (tok_a, sec_a) = (created_w.record.token_id, created_w.plaintext_token);
+        let ic = BearerAuthInterceptor::from_optional_token(Some(&sec_a)).unwrap();
+
+        let rlib_digest = blake3::hash(b"purge-race-rlib").to_hex().to_string();
+        let (manifest, blobs) = make_test_rlib_split_manifest(7, 64);
+
+        coord
+            .state
+            .record_rlib_split_publish_grant("purge-job", &rlib_digest, Some(&tok_a), "acme");
+        let mut dtlto =
+            DtltoServiceClient::new(InterceptedService::new(coord.channel.clone(), ic.clone()));
+        let mut cas = CasServiceClient::new(InterceptedService::new(coord.channel.clone(), ic));
+
+        let plan = dtlto
+            .request_rlib_split_upload_plan(RequestRlibSplitUploadPlanRequest {
+                job_id: "purge-job".to_string(),
+                rlib_digest: rlib_digest.clone(),
+                extract_embedded_llvmbc: true,
+                split_llvm_major: 22,
+                split_uniquified: true,
+                split_manifest_version: crate::dtlto_validate::RLIB_SPLIT_MANIFEST_SCHEMA_VERSION,
+                manifest: Some(manifest.clone()),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(plan.accepted);
+        for (d, b) in &blobs {
+            cas.upload_blob(tokio_stream::iter(encode_blob_chunks(d, b).unwrap()))
+                .await
+                .unwrap();
+        }
+
+        // Purge tenant "acme" BEFORE ConfirmRlibSplitUpload!
+        let _ = coord.state.purge_tenant_cache("acme").unwrap();
+
+        let conf = dtlto
+            .confirm_rlib_split_upload(ConfirmRlibSplitUploadRequest {
+                ticket_id: plan.ticket_id,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(
+            !conf.confirmed,
+            "confirm must fail after purge_tenant_cache revoked the pending ticket"
+        );
+
+        let key = crate::dtlto_validate::compute_rlib_split_cache_key(
+            "acme",
+            &rlib_digest,
+            true,
+            22,
+            true,
+            crate::dtlto_validate::RLIB_SPLIT_MANIFEST_SCHEMA_VERSION,
+        )
+        .unwrap();
+        assert!(
+            coord
+                .state
+                .action_cache
+                .get_rlib_split_manifest("acme", &key)
+                .unwrap()
+                .is_none(),
+            "post-purge resurrection must not occur"
+        );
+
+        // Publish grant was also revoked by purge_tenant_cache.
+        let plan_after_purge = dtlto
+            .request_rlib_split_upload_plan(RequestRlibSplitUploadPlanRequest {
+                job_id: "purge-job".to_string(),
+                rlib_digest,
+                extract_embedded_llvmbc: true,
+                split_llvm_major: 22,
+                split_uniquified: true,
+                split_manifest_version: crate::dtlto_validate::RLIB_SPLIT_MANIFEST_SCHEMA_VERSION,
+                manifest: Some(manifest),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!plan_after_purge.accepted);
     }
 }

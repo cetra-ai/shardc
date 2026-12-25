@@ -3,7 +3,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::client::classify::{ClassifiedRemote, DirectExtern, RemoteLinkKind, SearchDir};
+use crate::client::classify::{
+    ClassifiedRemote, DirectExtern, RemoteLinkKind, SearchDir, lexical_normalize,
+};
 use crate::client::collect::detect_crates_io_hint;
 use crate::client::daemon::{CachedBaseSysrootMeta, ClusterCapabilities, DaemonClient};
 use crate::client::dag::{
@@ -94,18 +96,46 @@ pub(crate) fn is_split_debuginfo_remote_supported(
     }
 }
 
+/// Validates and returns the client's canonical absolute `out_dir` string suitable for
+/// `--remap-path-prefix /__shardc__/emit=<abs_out_dir>` under Linux `-C split-debuginfo=unpacked`.
+/// Returns `None` if `client_out_dir` is not absolute (after lexical normalization against `cwd`),
+/// non-UTF-8, empty, or contains `'='`, NUL/ASCII control chars, or `"__shardc__"`.
+pub(crate) fn validated_linux_split_dwarf_emit_remap_target(
+    client_out_dir: &Path,
+    cwd: &Path,
+) -> Option<String> {
+    let abs = if client_out_dir.is_absolute() {
+        lexical_normalize(client_out_dir)
+    } else {
+        lexical_normalize(&cwd.join(client_out_dir))
+    };
+    if !abs.is_absolute() {
+        return None;
+    }
+    let s = abs.to_str()?;
+    if s.is_empty()
+        || s.contains('=')
+        || s.chars().any(|c| c.is_ascii_control())
+        || s.contains("__shardc__")
+    {
+        return None;
+    }
+    Some(s.to_string())
+}
+
 /// Computes the `-C split-debuginfo=<mode>` override to force on remote normalized args, if any.
 ///
 /// - Darwin remote-link builds with debuginfo enabled force `"packed"` (so `dsymutil` bundles).
-/// - Non-metadata Linux builds requesting `"unpacked"` or `"packed"` force `"off"` so remote
-///   compiles embed self-contained DWARF, keep bitcode CGU sharding eligible, and avoid broken
-///   worker-local `/__shardc__/emit/*.dwo` references.
+/// - Non-metadata Linux builds requesting `"packed"` force `"off"`.
+/// - Non-metadata Linux builds requesting `"unpacked"` pass through (`None`) when
+///   `debuginfo_enabled && allow_linux_unpacked`, otherwise force `"off"`.
 pub(crate) fn forced_remote_split_debuginfo_mode(
     split_debuginfo: Option<&str>,
     target_triple: &str,
     is_metadata_only: bool,
     is_remote_link: bool,
     debuginfo_enabled: bool,
+    allow_linux_unpacked: bool,
 ) -> Option<&'static str> {
     if is_remote_link
         && crate::toolchain::is_darwin_target(target_triple)
@@ -113,11 +143,16 @@ pub(crate) fn forced_remote_split_debuginfo_mode(
     {
         return Some("packed");
     }
-    if !is_metadata_only
-        && target_triple.contains("linux")
-        && matches!(split_debuginfo, Some("unpacked" | "packed"))
-    {
-        return Some("off");
+    if !is_metadata_only && target_triple.contains("linux") {
+        match split_debuginfo {
+            Some("packed") => return Some("off"),
+            Some("unpacked") => {
+                if !(debuginfo_enabled && allow_linux_unpacked) {
+                    return Some("off");
+                }
+            }
+            _ => {}
+        }
     }
     None
 }
@@ -684,26 +719,43 @@ pub(crate) async fn build_augmented_sysroot_direct(
     Ok(res)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn select_request_thinlto_mode(
     transparent_thinlto_enabled: bool,
     transparent_thinlto_eligible_args: bool,
+    stripped_linker_plugin_lto: bool,
+    scoped_bin_native: bool,
     selected_link_mode: Option<LinkMode>,
     target_triple: &str,
     llvm_version: &str,
     caps: Option<&ClusterCapabilities>,
 ) -> i32 {
-    if !transparent_thinlto_enabled
-        || !transparent_thinlto_eligible_args
-        || selected_link_mode != Some(LinkMode::ClientVirtualSysroot)
+    if selected_link_mode != Some(LinkMode::ClientVirtualSysroot)
         || !crate::dtlto_validate::SUPPORTED_DTLTO_TARGETS.contains(&target_triple)
     {
         return crate::proto::ThinLtoMode::Default as i32;
     }
     let llvm_major = crate::dtlto_validate::parse_llvm_major(llvm_version);
+    if stripped_linker_plugin_lto {
+        return if llvm_major >= 22
+            && caps.is_some_and(|c| c.supports_transparent_dtlto_for(llvm_major, target_triple))
+        {
+            crate::proto::ThinLtoMode::ScopedRlibDtlto as i32
+        } else {
+            crate::proto::ThinLtoMode::Default as i32
+        };
+    }
+    if !transparent_thinlto_enabled || !transparent_thinlto_eligible_args {
+        return crate::proto::ThinLtoMode::Default as i32;
+    }
     if llvm_major >= 22
         && caps.is_some_and(|c| c.supports_transparent_dtlto_for(llvm_major, target_triple))
     {
-        crate::proto::ThinLtoMode::TransparentDtlto as i32
+        if scoped_bin_native {
+            crate::proto::ThinLtoMode::ScopedRlibDtlto as i32
+        } else {
+            crate::proto::ThinLtoMode::TransparentDtlto as i32
+        }
     } else {
         crate::proto::ThinLtoMode::Default as i32
     }
@@ -722,6 +774,7 @@ pub(crate) fn decide_local_dtlto_leader(
     is_remote_link: bool,
     is_proc_macro: bool,
     linker_plugin_lto: bool,
+    linux_split_debuginfo_unpacked: bool,
     host_triple: &str,
     target_triple: &str,
     llvm_version: &str,
@@ -741,6 +794,9 @@ pub(crate) fn decide_local_dtlto_leader(
     }
     if !linker_plugin_lto {
         return LocalDtltoDecision::UseRemoteLeader("no_linker_plugin_lto");
+    }
+    if linux_split_debuginfo_unpacked {
+        return LocalDtltoDecision::UseRemoteLeader("linux_split_debuginfo_unpacked");
     }
     if target_triple != host_triple
         || !crate::dtlto_validate::SUPPORTED_DTLTO_TARGETS.contains(&target_triple)
@@ -1254,6 +1310,7 @@ mod tests {
                 true,
                 false,
                 true,
+                false,
                 linux_target,
                 linux_target,
                 "22.1.0",
@@ -1271,6 +1328,7 @@ mod tests {
                 true,
                 false,
                 true,
+                false,
                 "aarch64-apple-darwin",
                 "aarch64-apple-darwin",
                 "22.1.0",
@@ -1288,6 +1346,7 @@ mod tests {
                 false,
                 false,
                 true,
+                false,
                 linux_target,
                 linux_target,
                 "22.1.0",
@@ -1303,6 +1362,7 @@ mod tests {
                 true,
                 true,
                 true,
+                false,
                 linux_target,
                 linux_target,
                 "22.1.0",
@@ -1320,6 +1380,7 @@ mod tests {
                 true,
                 false,
                 false,
+                false,
                 linux_target,
                 linux_target,
                 "22.1.0",
@@ -1327,6 +1388,24 @@ mod tests {
                 Some(&ready_caps),
             ),
             LocalDtltoDecision::UseRemoteLeader("no_linker_plugin_lto")
+        );
+
+        // 4b. Linux split-debuginfo=unpacked selects remote leader.
+        assert_eq!(
+            decide_local_dtlto_leader(
+                ThinLtoLeaderMode::Local,
+                true,
+                true,
+                false,
+                true,
+                true,
+                linux_target,
+                linux_target,
+                "22.1.0",
+                false,
+                Some(&ready_caps),
+            ),
+            LocalDtltoDecision::UseRemoteLeader("linux_split_debuginfo_unpacked")
         );
 
         // 5. Unsupported target (mismatch or non-DTLTO target).
@@ -1337,6 +1416,7 @@ mod tests {
                 true,
                 false,
                 true,
+                false,
                 linux_target,
                 "aarch64-unknown-linux-gnu",
                 "22.1.0",
@@ -1352,6 +1432,7 @@ mod tests {
                 true,
                 false,
                 true,
+                false,
                 "x86_64-unknown-linux-musl",
                 "x86_64-unknown-linux-musl",
                 "22.1.0",
@@ -1369,6 +1450,7 @@ mod tests {
                 true,
                 false,
                 true,
+                false,
                 linux_target,
                 linux_target,
                 "21.1.8",
@@ -1386,6 +1468,7 @@ mod tests {
                 true,
                 false,
                 true,
+                false,
                 linux_target,
                 linux_target,
                 "22.1.0",
@@ -1406,6 +1489,7 @@ mod tests {
                 true,
                 false,
                 true,
+                false,
                 linux_target,
                 linux_target,
                 "22.1.0",
@@ -1431,6 +1515,7 @@ mod tests {
                 true,
                 false,
                 true,
+                false,
                 linux_target,
                 linux_target,
                 "22.1.0",
@@ -1448,6 +1533,7 @@ mod tests {
                 true,
                 false,
                 true,
+                false,
                 linux_target,
                 linux_target,
                 "22.1.0",
@@ -1465,6 +1551,7 @@ mod tests {
                 true,
                 false,
                 true,
+                false,
                 linux_target,
                 linux_target,
                 "22.1.0",
@@ -1484,6 +1571,7 @@ mod tests {
                 true,
                 false,
                 true,
+                false,
                 linux_target,
                 linux_target,
                 "22.1.0",
@@ -1503,6 +1591,7 @@ mod tests {
                 true,
                 false,
                 true,
+                false,
                 linux_target,
                 linux_target,
                 "22.1.0",
@@ -1512,6 +1601,47 @@ mod tests {
             LocalDtltoDecision::UseLocalLeader {
                 hydrate_stubs: false
             }
+        );
+    }
+
+    #[test]
+    fn validated_linux_split_dwarf_emit_remap_target_rejects_unsafe_and_resolves_relative() {
+        let cwd = Path::new("/work/repo");
+        assert_eq!(
+            validated_linux_split_dwarf_emit_remap_target(
+                Path::new("target/debug/../debug/deps"),
+                cwd,
+            ),
+            Some("/work/repo/target/debug/deps".to_string())
+        );
+        assert_eq!(
+            validated_linux_split_dwarf_emit_remap_target(
+                Path::new("/abs/out/deps"),
+                cwd,
+            ),
+            Some("/abs/out/deps".to_string())
+        );
+        assert_eq!(
+            validated_linux_split_dwarf_emit_remap_target(
+                Path::new("rel/deps"),
+                Path::new("relative_cwd"),
+            ),
+            None
+        );
+        assert_eq!(
+            validated_linux_split_dwarf_emit_remap_target(Path::new("/abs/a=b/deps"), cwd),
+            None
+        );
+        assert_eq!(
+            validated_linux_split_dwarf_emit_remap_target(Path::new("/abs/bad\ndir/deps"), cwd),
+            None
+        );
+        assert_eq!(
+            validated_linux_split_dwarf_emit_remap_target(
+                Path::new("/abs/__shardc__/deps"),
+                cwd,
+            ),
+            None
         );
     }
 }

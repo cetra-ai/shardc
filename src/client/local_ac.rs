@@ -80,6 +80,9 @@ CREATE TABLE IF NOT EXISTS local_ac_output_digests (
 CREATE INDEX IF NOT EXISTS idx_local_ac_digest_lookup
     ON local_ac_output_digests(coordinator_url, tenant_scope, digest);
 
+CREATE INDEX IF NOT EXISTS idx_local_ac_output_digests_action
+    ON local_ac_output_digests(coordinator_url, tenant_scope, action_key);
+
 CREATE TABLE IF NOT EXISTS local_bs_manifests (
     coordinator_url TEXT NOT NULL,
     tenant_scope TEXT NOT NULL,
@@ -300,7 +303,7 @@ impl LocalActionCache {
         let conn = Connection::open(path)?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
-             PRAGMA synchronous=NORMAL;
+             PRAGMA synchronous=OFF;
              PRAGMA busy_timeout=5000;
              PRAGMA foreign_keys=ON;",
         )?;
@@ -2660,5 +2663,36 @@ mod tests {
                 )
                 .is_err()
         );
+    }
+
+    #[test]
+    fn local_ac_output_digests_action_index_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("local_ac.db");
+        let cache = LocalActionCache::open(&db_path, 100, 10 * 1024 * 1024).unwrap();
+        let inner = cache.inner.lock().unwrap();
+        let count: i64 = inner
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'index' AND name = 'idx_local_ac_output_digests_action'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn synchronous_off_enabled_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("local_ac.db");
+        let cache = LocalActionCache::open(&db_path, 100, 10 * 1024 * 1024).unwrap();
+        let inner = cache.inner.lock().unwrap();
+        let sync_mode: i64 = inner
+            .conn
+            .query_row("PRAGMA synchronous;", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(sync_mode, 0);
     }
 }

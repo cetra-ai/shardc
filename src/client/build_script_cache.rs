@@ -30,7 +30,7 @@ use crate::tree_bundle::{
 
 pub const MAX_BUILD_SCRIPT_STDOUT_BYTES: usize = 1024 * 1024;
 pub const MAX_BUILD_SCRIPT_STDERR_BYTES: usize = 256 * 1024;
-pub const MAX_BUILD_SCRIPT_OUT_DIR_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_BUILD_SCRIPT_OUT_DIR_BYTES: u64 = 512 * 1024 * 1024;
 pub const MAX_BUILD_SCRIPT_WATCHED_ENV_VARS: usize = 64;
 pub const MAX_BUILD_SCRIPT_EMPTY_DIRS: usize = 4_096;
 pub const MAX_BUILD_SCRIPT_REWRITE_REL_PATHS: usize = 4_096;
@@ -38,6 +38,38 @@ pub const MAX_BUILD_SCRIPT_RESULT_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_BUILD_SCRIPT_VARIANT_COMPRESSED_BYTES: usize = 512 * 1024;
 pub const MAX_BUILD_SCRIPT_VARIANT_UNCOMPRESSED_BYTES: usize = 2 * 1024 * 1024;
 pub const MIN_MRTB0001_BYTES: u64 = 12;
+const BUILD_SCRIPT_TREE_ZSTD_LEVEL: i32 = 1;
+const BUILD_SCRIPT_MT_ZSTD_MIN_BYTES: usize = 1024 * 1024;
+#[cfg(unix)]
+const BUILD_SCRIPT_MT_ZSTD_MAX_THREADS: usize = 8;
+
+fn compress_build_script_tree_zstd(uncompressed: &[u8]) -> std::io::Result<Vec<u8>> {
+    #[cfg(unix)]
+    if uncompressed.len() >= BUILD_SCRIPT_MT_ZSTD_MIN_BYTES {
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(BUILD_SCRIPT_MT_ZSTD_MAX_THREADS) as u32;
+        if threads >= 2 {
+            let mut encoder =
+                zstd::stream::write::Encoder::new(Vec::new(), BUILD_SCRIPT_TREE_ZSTD_LEVEL)?;
+            encoder.multithread(threads)?;
+            encoder.write_all(uncompressed)?;
+            return encoder.finish();
+        }
+    }
+    zstd::encode_all(uncompressed, BUILD_SCRIPT_TREE_ZSTD_LEVEL)
+}
+
+fn hash_build_script_tree_blob(zstd_bytes: &[u8]) -> String {
+    if zstd_bytes.len() >= BUILD_SCRIPT_MT_ZSTD_MIN_BYTES {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update_rayon(zstd_bytes);
+        hasher.finalize().to_hex().to_string()
+    } else {
+        blake3::hash(zstd_bytes).to_hex().to_string()
+    }
+}
 
 const BUILD_SCRIPT_COMPILE_DIGEST_DOMAIN: &str = "shardc-build-script-compile-v1";
 const TIER1_MANIFEST_KEY_DOMAIN: &str = "shardc-build-script-t1-manifest-v1";
@@ -45,6 +77,97 @@ pub const TIER2_MANIFEST_KEY_DOMAIN: &str = "shardc-build-script-t2-manifest-v1"
 const TIER1_CONCRETE_KEY_DOMAIN: &str = "shardc-build-script-result-v1";
 pub const DIR_LISTING_DIGEST_DOMAIN: &str = "shardc-build-script-dir-listing-v1";
 const DEP_PLACEHOLDER_PREFIX: &[u8] = b"/__shardc__/dep/";
+const TMP_PLACEHOLDER: &str = "/__shardc__/tmp";
+
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub(crate) fn private_build_script_jobserver_tokens(remote_c_compiles: bool) -> usize {
+    if remote_c_compiles {
+        64
+    } else {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 64)
+    }
+}
+
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+const MIN_OBSERVER_TMPFS_FREE_BYTES: u128 = 256 * 1024 * 1024;
+
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn path_is_usable_exec_tmpfs(dir: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c_path) = CString::new(dir.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c_path` is a valid NUL-terminated path and `stat` is valid writable memory.
+    if unsafe { libc::statfs(c_path.as_ptr(), &mut stat) } != 0 {
+        return false;
+    }
+    // Cast both sides to `u64` for cross-libc compatibility (`f_type` is `i64` on glibc, `u64` on musl).
+    if (stat.f_type as u64) != (libc::TMPFS_MAGIC as u64) {
+        return false;
+    }
+    let mut vfs: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c_path` is a valid NUL-terminated path and `vfs` is valid writable memory.
+    if unsafe { libc::statvfs(c_path.as_ptr(), &mut vfs) } != 0 {
+        return false;
+    }
+    if (vfs.f_flag & (libc::ST_NOEXEC | libc::ST_RDONLY)) != 0 {
+        return false;
+    }
+    let free_bytes = u128::from(vfs.f_bavail).saturating_mul(u128::from(vfs.f_frsize));
+    free_bytes >= MIN_OBSERVER_TMPFS_FREE_BYTES
+}
+
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn try_prepare_secure_dir_in(base: &Path, uid: u32) -> Option<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    let candidate = base.join(format!("shardc-bs-tmp-{uid}"));
+    match std::fs::DirBuilder::new().mode(0o700).create(&candidate) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(_) => return None,
+    }
+    let meta = std::fs::symlink_metadata(&candidate).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != uid {
+        return None;
+    }
+    if (meta.permissions().mode() & 0o777) != 0o700 {
+        std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o700)).ok()?;
+        let recheck = std::fs::symlink_metadata(&candidate).ok()?;
+        if recheck.file_type().is_symlink()
+            || !recheck.is_dir()
+            || recheck.uid() != uid
+            || (recheck.permissions().mode() & 0o777) != 0o700
+        {
+            return None;
+        }
+    }
+    Some(candidate)
+}
+
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn try_prepare_secure_tmpfs_parent(base: &Path, uid: u32) -> Option<PathBuf> {
+    if !path_is_usable_exec_tmpfs(base) {
+        return None;
+    }
+    try_prepare_secure_dir_in(base, uid)
+}
+
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn resolve_observer_private_tmp_parent(data_dir: &Path) -> PathBuf {
+    // SAFETY: `geteuid` is always safe to call and has no failure modes.
+    let uid = unsafe { libc::geteuid() };
+    for base in [Path::new("/tmp"), Path::new("/dev/shm")] {
+        if let Some(dir) = try_prepare_secure_tmpfs_parent(base, uid) {
+            return dir;
+        }
+    }
+    data_dir.join("client").join("tmp")
+}
 
 /// Encodes `variant` as prost bytes and zstd-compresses at level 3 (matching
 /// `cas::ZSTD_LEVEL_DEFAULT` / `window_log_max(22)`), enforcing
@@ -3424,6 +3547,28 @@ pub fn capture_build_script_result(
         .map(|(f, t)| (f.as_slice(), t.as_slice()))
         .collect();
 
+    let mut out_dir_rules = rules.clone();
+    let mut seen_out_dir_rules = seen_rules.clone();
+    push_replacement_rule(
+        &mut out_dir_rules,
+        &mut seen_out_dir_rules,
+        private_tmp_dir,
+        TMP_PLACEHOLDER,
+    );
+    if let Some(canon_priv) = private_tmp_dir_canonical {
+        push_replacement_rule(
+            &mut out_dir_rules,
+            &mut seen_out_dir_rules,
+            canon_priv,
+            TMP_PLACEHOLDER,
+        );
+    }
+    out_dir_rules.sort_by(|a, b| (Reverse(a.0.len()), &a.1).cmp(&(Reverse(b.0.len()), &b.1)));
+    let out_dir_rule_refs: Vec<(&[u8], &[u8])> = out_dir_rules
+        .iter()
+        .map(|(f, t)| (f.as_slice(), t.as_slice()))
+        .collect();
+
     let canonical_stdout = rewrite_prefixes_with_attached_flags(stdout, &rule_refs);
     let canonical_stderr = rewrite_prefixes_with_attached_flags(stderr, &rule_refs);
     if canonical_stdout.len() > MAX_BUILD_SCRIPT_STDOUT_BYTES
@@ -3531,16 +3676,6 @@ pub fn capture_build_script_result(
             debug_assert!(allow_native);
             #[cfg(unix)]
             {
-                let scan = crate::path_leak::scan_file_for_canonical_path_leaks_with_raw_fallback(
-                    &file,
-                    file_meta.len(),
-                    &binary_needles,
-                );
-                if scan.leaks.any() {
-                    return Ok(CaptureBuildScriptOutcome::Disqualified(
-                        "native_artifact_path_leak",
-                    ));
-                }
                 let mut raw_bytes = Vec::with_capacity((file_meta.len() as usize).min(1024 * 1024));
                 file.take(remaining.saturating_add(1))
                     .read_to_end(&mut raw_bytes)?;
@@ -3550,6 +3685,15 @@ pub fn capture_build_script_result(
                 if raw_bytes.len() as u64 != file_meta.len() {
                     return Ok(CaptureBuildScriptOutcome::Disqualified(
                         "out_dir_toctou_size_mismatch",
+                    ));
+                }
+                let scan = crate::path_leak::scan_bytes_for_canonical_path_leaks_with_raw_fallback(
+                    &raw_bytes,
+                    &binary_needles,
+                );
+                if scan.leaks.any() {
+                    return Ok(CaptureBuildScriptOutcome::Disqualified(
+                        "native_artifact_path_leak",
                     ));
                 }
                 raw_bytes
@@ -3569,7 +3713,7 @@ pub fn capture_build_script_result(
             }
 
             if std::str::from_utf8(&raw_bytes).is_ok() {
-                let rewritten = rewrite_prefixes_with_attached_flags(&raw_bytes, &rule_refs);
+                let rewritten = rewrite_prefixes_with_attached_flags(&raw_bytes, &out_dir_rule_refs);
                 if contains_any_needle(&rewritten, &needles) {
                     return Ok(CaptureBuildScriptOutcome::Disqualified("out_dir_path_leak"));
                 }
@@ -3616,12 +3760,12 @@ pub fn capture_build_script_result(
         return Ok(CaptureBuildScriptOutcome::Disqualified("out_dir_too_large"));
     }
 
-    let zstd_bytes = zstd::encode_all(&uncompressed[..], crate::cas::ZSTD_LEVEL_DEFAULT)?;
+    let zstd_bytes = compress_build_script_tree_zstd(&uncompressed)?;
     let zstd_len = zstd_bytes.len() as u64;
     if zstd_len == 0 || zstd_len > MAX_BUILD_SCRIPT_OUT_DIR_BYTES {
         return Ok(CaptureBuildScriptOutcome::Disqualified("out_dir_too_large"));
     }
-    let out_dir_tree_digest = blake3::hash(&zstd_bytes).to_hex().to_string();
+    let out_dir_tree_digest = hash_build_script_tree_blob(&zstd_bytes);
 
     let result = crate::proto::BuildScriptResult {
         exit_code: 0,
@@ -3935,6 +4079,18 @@ pub fn replay_build_script_result_atomic(
         .map(|(f, t)| (f.as_slice(), t.as_slice()))
         .collect();
 
+    let mut rev_out_dir_rules = rev_rules.clone();
+    let tmp_norm = lexical_normalize(&std::env::temp_dir());
+    rev_out_dir_rules.push((
+        TMP_PLACEHOLDER.as_bytes().to_vec(),
+        tmp_norm.as_os_str().as_encoded_bytes().to_vec(),
+    ));
+    rev_out_dir_rules.sort_by(|a, b| (Reverse(a.0.len()), &a.1).cmp(&(Reverse(b.0.len()), &b.1)));
+    let rev_out_dir_refs: Vec<(&[u8], &[u8])> = rev_out_dir_rules
+        .iter()
+        .map(|(f, t)| (f.as_slice(), t.as_slice()))
+        .collect();
+
     for rel_path in &result.rewrite_rel_paths {
         let file_path = out_dir.join(rel_path);
         let mut opts = fs::OpenOptions::new();
@@ -3951,7 +4107,7 @@ pub fn replay_build_script_result_atomic(
         );
         let mut orig = Vec::new();
         file.read_to_end(&mut orig)?;
-        let rewritten = rewrite_prefixes_with_attached_flags(&orig, &rev_refs);
+        let rewritten = rewrite_prefixes_with_attached_flags(&orig, &rev_out_dir_refs);
         file.seek(SeekFrom::Start(0))?;
         file.set_len(0)?;
         file.write_all(&rewritten)?;
@@ -4952,6 +5108,7 @@ pub struct DaemonBuildScriptBackend<'a> {
     dc: &'a crate::client::daemon::DaemonClient,
     coordinator_url: String,
     staging_dir: PathBuf,
+    async_publish: bool,
 }
 
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -4965,7 +5122,13 @@ impl<'a> DaemonBuildScriptBackend<'a> {
             dc,
             coordinator_url,
             staging_dir,
+            async_publish: false,
         }
+    }
+
+    pub fn with_async_publish(mut self, enabled: bool) -> Self {
+        self.async_publish = enabled;
+        self
     }
 }
 
@@ -5085,7 +5248,7 @@ impl BuildScriptCacheBackend for DaemonBuildScriptBackend<'_> {
         .context("build-script publish staging task panicked")??;
 
         self.dc
-            .publish_build_script(
+            .publish_build_script_with_mode(
                 &self.coordinator_url,
                 cache_epoch,
                 manifest_key,
@@ -5095,6 +5258,7 @@ impl BuildScriptCacheBackend for DaemonBuildScriptBackend<'_> {
                 &out_dir_tree_digest,
                 out_dir_tree_size_bytes,
                 tmp.path(),
+                self.async_publish,
             )
             .await
     }
@@ -5450,7 +5614,7 @@ where
         let observer_cfg = crate::client::build_script_observer::ObserverConfig {
             manifest_dir: manifest_dir.clone(),
             out_dir: out_dir.clone(),
-            private_tmp_parent: data_dir.join("client").join("tmp"),
+            private_tmp_parent: resolve_observer_private_tmp_parent(&data_dir),
             real_binary_path: real_binary_path.clone(),
             rustc_sysroot: meta.rustc_sysroot.as_deref().map(PathBuf::from),
             cargo_host_target_lib_dirs: cargo_host_target_lib_dirs.clone(),
@@ -5462,12 +5626,19 @@ where
             daemon_socket_parent_dir,
             outer_path_entries,
             allow_tier2: false,
+            private_jobserver_tokens: Some(private_build_script_jobserver_tokens(
+                config.client.remote_c_compiles,
+            )),
         };
 
         let backend = DaemonBuildScriptBackend::new(
             &dc,
             config.client.coordinator_url.clone(),
             config.client_staging_dir(),
+        )
+        .with_async_publish(
+            config.client.async_c_cache_puts
+                && env.get("SHARDC_BUILD_ID").is_some_and(|v| !v.is_empty()),
         );
 
         rt.block_on(async {
@@ -6692,6 +6863,7 @@ mod tests {
             daemon_socket_parent_dir: None,
             outer_path_entries: Vec::new(),
             allow_tier2: false,
+            private_jobserver_tokens: None,
         };
 
         let client_bin_dir = tmp.path().join("bin");
@@ -6929,6 +7101,7 @@ mod tests {
             daemon_socket_parent_dir: None,
             outer_path_entries: Vec::new(),
             allow_tier2: false,
+            private_jobserver_tokens: None,
         };
 
         let mut results = HashMap::new();
@@ -7840,6 +8013,7 @@ fn main() {
             daemon_socket_parent_dir: None,
             outer_path_entries: Vec::new(),
             allow_tier2: false,
+            private_jobserver_tokens: None,
         };
 
         let client_bin_dir = tmp.path().join("bin");
@@ -7901,6 +8075,7 @@ fn main() {
             daemon_socket_parent_dir: None,
             outer_path_entries: Vec::new(),
             allow_tier2: false,
+            private_jobserver_tokens: None,
         };
 
         let code_bad = run_build_script_trampoline_with_backend(
@@ -9402,6 +9577,7 @@ fn main() {
             daemon_socket_parent_dir: None,
             outer_path_entries: Vec::new(),
             allow_tier2: false,
+            private_jobserver_tokens: None,
         };
 
         // 1. Tier 1 hits before Tier 2 is even checked (zero hash_files calls).
@@ -9635,6 +9811,7 @@ fn main() {
             daemon_socket_parent_dir: None,
             outer_path_entries: Vec::new(),
             allow_tier2: false,
+            private_jobserver_tokens: None,
         };
 
         let code1 = run_build_script_trampoline_with_backend(
@@ -9703,6 +9880,7 @@ fn main() {
             daemon_socket_parent_dir: None,
             outer_path_entries: Vec::new(),
             allow_tier2: false,
+            private_jobserver_tokens: None,
         };
         let code2 = run_build_script_trampoline_with_backend(
             &backend,
@@ -10219,6 +10397,7 @@ fn main() {
                 daemon_socket_parent_dir: None,
                 outer_path_entries: Vec::new(),
                 allow_tier2: false,
+                private_jobserver_tokens: None,
             }
         };
 
@@ -10569,6 +10748,7 @@ fn main() {
                 daemon_socket_parent_dir: None,
                 outer_path_entries: Vec::new(),
                 allow_tier2: false,
+                private_jobserver_tokens: None,
             }
         };
 
@@ -11069,6 +11249,7 @@ fn main() {
                 daemon_socket_parent_dir: None,
                 outer_path_entries: Vec::new(),
                 allow_tier2: false,
+                private_jobserver_tokens: None,
             }
         };
 
@@ -11257,5 +11438,268 @@ fn main() {
                 reason: "native_artifact_path_leak".to_string(),
             }]
         );
+    }
+
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[test]
+    fn private_build_script_jobserver_tokens_scales_with_remote_c_compiles() {
+        let remote_tokens = private_build_script_jobserver_tokens(true);
+        assert!(
+            (32..=64).contains(&remote_tokens),
+            "expected remote_c_compiles=true tokens in 32..=64, got {remote_tokens}"
+        );
+        let local_tokens = private_build_script_jobserver_tokens(false);
+        assert!(
+            (1..=64).contains(&local_tokens),
+            "expected remote_c_compiles=false tokens in 1..=64, got {local_tokens}"
+        );
+    }
+
+    #[test]
+    fn capture_and_replay_rewrites_private_tmp_dir_in_out_dir_text_files_while_rejecting_stdio_and_binary_leaks() {
+        let tmp = TempDir::new().unwrap();
+        let src_manifest = tmp.path().join("src/crate");
+        let src_out = tmp.path().join("src/out");
+        let dst_manifest = tmp.path().join("dst/crate");
+        let dst_out = tmp.path().join("dst/out");
+        let priv_dir = tmp.path().join("priv_tmp/run-1");
+        for d in [&src_manifest, &src_out, &dst_manifest, &dst_out, &priv_dir] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let priv_canon = canonicalize_clean(&priv_dir).ok();
+        let meta = sample_stub_meta("demo_tmp_rewrite", &"44".repeat(32));
+        let env = HashMap::new();
+
+        fs::create_dir_all(src_out.join("build")).unwrap();
+        fs::write(
+            src_out.join("build/config.log"),
+            format!(
+                "TMPDIR='{}'\nCARGO_MAKEFLAGS='-j --jobserver-auth=fifo:{}/.shardc-jobserver-fifo'\n",
+                priv_dir.display(),
+                priv_dir.display()
+            ),
+        )
+        .unwrap();
+
+        let literal_stdout = format!("cargo::rustc-env=LITERAL={TMP_PLACEHOLDER}\n");
+        let CaptureBuildScriptOutcome::Captured {
+            result,
+            zstd_tree_bytes: zstd_blob,
+            ..
+        } = capture_tier1_build_script_result(
+            &src_out,
+            &src_manifest,
+            &priv_dir,
+            priv_canon.as_deref(),
+            literal_stdout.as_bytes(),
+            b"",
+            &env,
+            &meta,
+        )
+        .unwrap()
+        else {
+            panic!("capture with private_tmp_dir in OUT_DIR UTF-8 text should succeed");
+        };
+
+        assert!(
+            result.rewrite_rel_paths.contains(&"build/config.log".to_string()),
+            "expected build/config.log in rewrite_rel_paths, got {:?}",
+            result.rewrite_rel_paths
+        );
+
+        let uncompressed = zstd::decode_all(zstd_blob.as_slice()).unwrap();
+        let entries = decode_tree_bundle(&uncompressed, MAX_BUILD_SCRIPT_OUT_DIR_BYTES).unwrap();
+        let config_log_data = entries
+            .iter()
+            .find_map(|e| match (&e.rel_path, &e.kind) {
+                (p, TreeEntryKind::Regular { data, .. }) if p == "build/config.log" => Some(data),
+                _ => None,
+            })
+            .expect("build/config.log must exist in canonical tree bundle");
+        let config_log_str = std::str::from_utf8(config_log_data).unwrap();
+        assert!(
+            config_log_str.contains(TMP_PLACEHOLDER),
+            "canonical config.log must contain {TMP_PLACEHOLDER}: {config_log_str}"
+        );
+        assert!(
+            !config_log_str.contains(priv_dir.to_string_lossy().as_ref()),
+            "canonical config.log must not contain raw priv_dir: {config_log_str}"
+        );
+
+        let (replayed_stdout, _replayed_stderr) =
+            replay_build_script_result_atomic(&result, &zstd_blob, &dst_out, &dst_manifest, &env)
+                .unwrap();
+        assert_eq!(
+            replayed_stdout,
+            literal_stdout.as_bytes(),
+            "literal {TMP_PLACEHOLDER} in canonical_stdout must NOT be rewritten on replay"
+        );
+        let replayed_log = fs::read_to_string(dst_out.join("build/config.log")).unwrap();
+        let expected_tmp = lexical_normalize(&std::env::temp_dir());
+        assert_eq!(
+            replayed_log,
+            format!(
+                "TMPDIR='{}'\nCARGO_MAKEFLAGS='-j --jobserver-auth=fifo:{}/.shardc-jobserver-fifo'\n",
+                expected_tmp.display(),
+                expected_tmp.display()
+            )
+        );
+        assert!(!replayed_log.contains(TMP_PLACEHOLDER));
+
+        // 1. priv_dir leak in stderr still disqualifies with stdio_path_leak.
+        assert!(matches!(
+            capture_tier1_build_script_result(
+                &src_out,
+                &src_manifest,
+                &priv_dir,
+                priv_canon.as_deref(),
+                b"",
+                format!("tmp={}\n", priv_dir.display()).as_bytes(),
+                &env,
+                &meta,
+            )
+            .unwrap(),
+            CaptureBuildScriptOutcome::Disqualified("stdio_path_leak")
+        ));
+
+        // 2. Unbounded prefix<priv_dir> in UTF-8 file still disqualifies with out_dir_path_leak.
+        fs::write(
+            src_out.join("leak.txt"),
+            format!("prefix{}\n", priv_dir.display()),
+        )
+        .unwrap();
+        assert!(matches!(
+            capture_tier1_build_script_result(
+                &src_out,
+                &src_manifest,
+                &priv_dir,
+                priv_canon.as_deref(),
+                b"",
+                b"",
+                &env,
+                &meta,
+            )
+            .unwrap(),
+            CaptureBuildScriptOutcome::Disqualified("out_dir_path_leak")
+        ));
+        fs::remove_file(src_out.join("leak.txt")).unwrap();
+
+        // 3. priv_dir in non-UTF-8 .bin still disqualifies with out_dir_path_leak.
+        let mut non_utf8 = vec![0xffu8; 64];
+        non_utf8.extend_from_slice(priv_dir.as_os_str().as_encoded_bytes());
+        non_utf8.push(0xfe);
+        fs::write(src_out.join("data.bin"), &non_utf8).unwrap();
+        assert!(matches!(
+            capture_tier1_build_script_result(
+                &src_out,
+                &src_manifest,
+                &priv_dir,
+                priv_canon.as_deref(),
+                b"",
+                b"",
+                &env,
+                &meta,
+            )
+            .unwrap(),
+            CaptureBuildScriptOutcome::Disqualified("out_dir_path_leak")
+        ));
+    }
+
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[test]
+    fn private_build_script_jobserver_tokens_and_secure_tmpfs_parent() {
+        assert_eq!(private_build_script_jobserver_tokens(true), 64);
+        assert!(private_build_script_jobserver_tokens(false) >= 1);
+
+        // SAFETY: `geteuid` is always safe to call and has no failure modes.
+        let uid = unsafe { libc::geteuid() };
+
+        // 1. Fresh creation produces existing dir with 0o700, and loosened permissions are repaired.
+        let tmp = TempDir::new().unwrap();
+        let base_ok = tmp.path().join("ok");
+        fs::create_dir_all(&base_ok).unwrap();
+        let created = try_prepare_secure_dir_in(&base_ok, uid).expect("fresh secure dir");
+        let meta = fs::symlink_metadata(&created).unwrap();
+        assert!(!meta.file_type().is_symlink() && meta.is_dir());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+
+        for loose_mode in [0o755, 0o500] {
+            fs::set_permissions(&created, fs::Permissions::from_mode(loose_mode)).unwrap();
+            let repaired =
+                try_prepare_secure_dir_in(&base_ok, uid).expect("repaired secure dir");
+            assert_eq!(repaired, created);
+            let recheck = fs::symlink_metadata(&repaired).unwrap();
+            assert_eq!(recheck.permissions().mode() & 0o777, 0o700);
+        }
+
+        // 2. Pre-placed symlink returns None.
+        let base_symlink = tmp.path().join("symlink_case");
+        fs::create_dir_all(&base_symlink).unwrap();
+        let symlink_target = tmp.path().join("target_dir");
+        fs::create_dir_all(&symlink_target).unwrap();
+        std::os::unix::fs::symlink(
+            &symlink_target,
+            base_symlink.join(format!("shardc-bs-tmp-{uid}")),
+        )
+        .unwrap();
+        assert_eq!(try_prepare_secure_dir_in(&base_symlink, uid), None);
+
+        // 3. Pre-placed regular file returns None.
+        let base_file = tmp.path().join("file_case");
+        fs::create_dir_all(&base_file).unwrap();
+        fs::write(base_file.join(format!("shardc-bs-tmp-{uid}")), b"not-a-dir").unwrap();
+        assert_eq!(try_prepare_secure_dir_in(&base_file, uid), None);
+
+        // 4. resolve_observer_private_tmp_parent returns either data_dir/client/tmp or a
+        //    non-symlink 0o700 directory under /tmp or /dev/shm.
+        let tmp_data_dir = tmp.path().join("data");
+        let resolved = resolve_observer_private_tmp_parent(&tmp_data_dir);
+        let fallback = tmp_data_dir.join("client").join("tmp");
+        if resolved != fallback {
+            assert!(
+                resolved.starts_with("/tmp") || resolved.starts_with("/dev/shm"),
+                "expected tmpfs parent under /tmp or /dev/shm, got {}",
+                resolved.display()
+            );
+            let rmeta = fs::symlink_metadata(&resolved).unwrap();
+            assert!(!rmeta.file_type().is_symlink() && rmeta.is_dir());
+            assert_eq!(rmeta.permissions().mode() & 0o777, 0o700);
+        }
+    }
+
+    #[test]
+    fn compress_and_hash_build_script_tree_mt_roundtrip_above_and_below_1mib() {
+        let small = vec![b'a'; 4096];
+
+        let mut large = Vec::with_capacity(1536 * 1024);
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        while large.len() < 1536 * 1024 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            large.extend_from_slice(&x.to_le_bytes());
+        }
+
+        for (idx, (input, expect_mt)) in [(&small, false), (&large, true)].into_iter().enumerate() {
+            let compressed = compress_build_script_tree_zstd(input).unwrap();
+            if expect_mt {
+                assert!(
+                    compressed.len() >= BUILD_SCRIPT_MT_ZSTD_MIN_BYTES,
+                    "expected incompressible 1.5 MiB buffer to produce compressed output >= 1 MiB, got {}",
+                    compressed.len()
+                );
+            }
+            assert_eq!(
+                hash_build_script_tree_blob(&compressed),
+                blake3::hash(&compressed).to_hex().to_string()
+            );
+
+            let mut decoder = zstd::stream::read::Decoder::new(&compressed[..]).unwrap();
+            decoder.window_log_max(22).unwrap();
+            let mut decompressed = Vec::new();
+            decoder.read_to_end(&mut decompressed).unwrap();
+            assert_eq!(decompressed.len(), input.len());
+            assert!(decompressed == *input, "roundtrip mismatch for case {idx}");
+        }
     }
 }

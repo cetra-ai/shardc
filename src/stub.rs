@@ -90,6 +90,23 @@ pub fn is_stub_eligible_output(rel_path: &str) -> bool {
     ) || is_rcgu_object_output(rel_path)
 }
 
+/// Returns `true` when `rel_path` has a `.dwo` extension (Linux Split DWARF sidecar).
+pub fn is_dwo_output(rel_path: &str) -> bool {
+    Path::new(rel_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext == "dwo")
+}
+
+/// Sums output sizes excluding `.dwo` sidecars for `max_cached_binary_bytes` policy checks
+/// consistently across worker, coordinator, and client daemon `local_ac`.
+pub fn binary_cache_policy_output_bytes(outputs: &[crate::proto::OutputFile]) -> u64 {
+    outputs
+        .iter()
+        .filter(|o| !is_dwo_output(&o.rel_path))
+        .fold(0u64, |acc, o| acc.saturating_add(o.size_bytes))
+}
+
 pub const EXEC_STUB_HEADER: &str = "# SHARDC_EXEC_STUB_V1";
 pub const MAX_EXEC_STUB_BYTES: usize = 512;
 pub const MAX_EXEC_STUB_SHEBANG_PATH_BYTES: usize = 120;
@@ -2128,5 +2145,45 @@ mod tests {
         fs::write(&plain_path, b"#!/bin/sh\necho hi\n").unwrap();
         assert!(!has_build_script_stub_header(&plain_path));
         assert_eq!(read_build_script_stub_file(&plain_path).unwrap(), None);
+    }
+
+    #[test]
+    fn dwo_output_and_binary_cache_policy_output_bytes() {
+        use crate::proto::OutputFile;
+
+        assert!(is_dwo_output("foo.dwo"));
+        assert!(is_dwo_output("dwo/bin/a.dwo"));
+        assert!(!is_dwo_output("foo.dwp"));
+        assert!(!is_dwo_output("foo.o"));
+        assert!(!is_dwo_output("dwo"));
+        assert!(!is_dwo_output("foo.dwo.tmp"));
+
+        let outputs = vec![
+            OutputFile {
+                rel_path: "deps/app_bin".to_string(),
+                digest: "a".repeat(64),
+                size_bytes: 50,
+                is_executable: true,
+            },
+            OutputFile {
+                rel_path: "deps/app_bin.a.dwo".to_string(),
+                digest: "b".repeat(64),
+                size_bytes: 500,
+                is_executable: false,
+            },
+            OutputFile {
+                rel_path: "deps/libfoo.dwo".to_string(),
+                digest: "c".repeat(64),
+                size_bytes: 250,
+                is_executable: false,
+            },
+            OutputFile {
+                rel_path: "deps/app_bin.d".to_string(),
+                digest: "d".repeat(64),
+                size_bytes: 12,
+                is_executable: false,
+            },
+        ];
+        assert_eq!(binary_cache_policy_output_bytes(&outputs), 62);
     }
 }

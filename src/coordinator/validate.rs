@@ -3,7 +3,8 @@ use std::path::Path;
 
 use crate::proto::{
     CANONICAL_PREFIX, DriverKind, EnvVar, ExecuteRequest, ExecuteShardsRequest, InlineBlob,
-    InputFile, InputKind, LinkMode, MAX_INLINE_INPUT_BLOBS, MAX_INLINE_INPUT_FILE_BYTES,
+    InputFile, InputKind, LinkMode, MAX_INLINE_C_PREPROCESSED_RAW_BYTES,
+    MAX_INLINE_C_PREPROCESSED_WIRE_BYTES, MAX_INLINE_INPUT_BLOBS, MAX_INLINE_INPUT_FILE_BYTES,
     MAX_INLINE_INPUT_TOTAL_BYTES, RemapOverride, RustdocMergeMode, ThinLtoMode,
 };
 
@@ -334,6 +335,36 @@ pub fn validate_execute_request_args_and_env_with_inline_limits(
         if !crate::action_key::args_have_effective_thin_lto_only(&req.normalized_args) {
             return Err(
                 "THIN_LTO_MODE_TRANSPARENT_DTLTO requires effective -C lto=thin without -C linker-plugin-lto, -C instrument-coverage, or Cranelift"
+                    .to_string(),
+            );
+        }
+    } else if thinlto_mode == ThinLtoMode::ScopedRlibDtlto {
+        if driver_kind != DriverKind::Rustc {
+            return Err(
+                "THIN_LTO_MODE_SCOPED_RLIB_DTLTO is only allowed for DRIVER_KIND_RUSTC"
+                    .to_string(),
+            );
+        }
+        if link_mode != LinkMode::ClientVirtualSysroot {
+            return Err(
+                "THIN_LTO_MODE_SCOPED_RLIB_DTLTO requires LINK_MODE_CLIENT_VIRTUAL_SYSROOT"
+                    .to_string(),
+            );
+        }
+        if !crate::dtlto_validate::SUPPORTED_DTLTO_TARGETS.contains(&req.target_triple.as_str()) {
+            return Err(format!(
+                "THIN_LTO_MODE_SCOPED_RLIB_DTLTO is only supported for Linux DTLTO targets, got {:?}",
+                req.target_triple
+            ));
+        }
+        if crate::action_key::request_is_proc_macro(req) {
+            return Err(
+                "THIN_LTO_MODE_SCOPED_RLIB_DTLTO is not allowed for proc-macro crates".to_string(),
+            );
+        }
+        if crate::action_key::args_have_linker_plugin_lto(&req.normalized_args) {
+            return Err(
+                "THIN_LTO_MODE_SCOPED_RLIB_DTLTO requires -C linker-plugin-lto to be stripped from final link args"
                     .to_string(),
             );
         }
@@ -2757,15 +2788,15 @@ pub fn validate_execute_c_request(req: &crate::proto::ExecuteCRequest) -> Result
                 "inline_preprocessed digest does not match preprocessed_digest".to_string(),
             );
         }
-        if req.preprocessed_size_bytes > MAX_INLINE_INPUT_FILE_BYTES as u64 {
+        if req.preprocessed_size_bytes > MAX_INLINE_C_PREPROCESSED_RAW_BYTES as u64 {
             return Err(format!(
-                "inline_preprocessed size {} exceeds MAX_INLINE_INPUT_FILE_BYTES ({MAX_INLINE_INPUT_FILE_BYTES})",
+                "inline_preprocessed size {} exceeds MAX_INLINE_C_PREPROCESSED_RAW_BYTES ({MAX_INLINE_C_PREPROCESSED_RAW_BYTES})",
                 req.preprocessed_size_bytes
             ));
         }
-        if inline.data.len() > MAX_INLINE_INPUT_FILE_BYTES {
+        if inline.data.len() > MAX_INLINE_C_PREPROCESSED_WIRE_BYTES {
             return Err(format!(
-                "inline_preprocessed wire size {} exceeds MAX_INLINE_INPUT_FILE_BYTES ({MAX_INLINE_INPUT_FILE_BYTES})",
+                "inline_preprocessed wire size {} exceeds MAX_INLINE_C_PREPROCESSED_WIRE_BYTES ({MAX_INLINE_C_PREPROCESSED_WIRE_BYTES})",
                 inline.data.len()
             ));
         }
@@ -2788,6 +2819,106 @@ pub fn validate_execute_c_request(req: &crate::proto::ExecuteCRequest) -> Result
         }
     }
     Ok(())
+}
+
+/// Prefix of the single-line marker emitted by the client requesting trusted worker-side
+/// pre-expansion and splicing of allowlisted Clang x86 SIMD intrinsic headers into a
+/// pure `-x cpp-output` / `-x c++-cpp-output` translation unit.
+pub const X86_INTRIN_SPLICE_PREFIX: &[u8] = b"/* shardc:splice-x86-intrin:v1 ";
+pub const X86_INTRIN_SPLICE_SUFFIX: &[u8] = b" */";
+
+/// Strictly allowlisted x86 SIMD intrinsic headers that the worker may pre-expand from
+/// its own Clang resource include directory (`-nostdinc -isystem <resource_dir>/include`).
+pub const ALLOWED_DEFERRED_X86_INTRIN_HEADERS: &[&str] = &[
+    "mmintrin.h",
+    "xmmintrin.h",
+    "emmintrin.h",
+    "pmmintrin.h",
+    "tmmintrin.h",
+    "smmintrin.h",
+    "nmmintrin.h",
+    "immintrin.h",
+    "x86intrin.h",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustedX86IntrinSplice {
+    /// Byte range `[byte_start..byte_end)` of the exact directive line (excluding trailing `\n`).
+    pub byte_start: usize,
+    pub byte_end: usize,
+    /// Deduplicated, allowlisted header names in request order (1..=9).
+    pub headers: Vec<&'static str>,
+}
+
+/// Scans `preprocessed_bytes` line-by-line for `/* shardc:splice-x86-intrin:v1 <h1[,h2,...]> */`.
+///
+/// - Returns `Ok(None)` if no line starts with `X86_INTRIN_SPLICE_PREFIX` (fast path).
+/// - Returns `Ok(Some(splice))` iff `target_triple == "x86_64-unknown-linux-gnu"`, `language` is
+///   `"c"` or `"c++"`, exactly ONE directive line exists, and every comma-separated header name
+///   is in `ALLOWED_DEFERRED_X86_INTRIN_HEADERS` (no duplicates, non-empty).
+/// - Returns `Err(...)` on malformed directive, disallowed header, duplicate directive, or
+///   unsupported target/language.
+pub fn find_trusted_x86_intrin_splice_directive(
+    target_triple: &str,
+    language: &str,
+    preprocessed_bytes: &[u8],
+) -> Result<Option<TrustedX86IntrinSplice>, String> {
+    let mut found: Option<TrustedX86IntrinSplice> = None;
+    let mut offset = 0usize;
+    while offset < preprocessed_bytes.len() {
+        let line_start = offset;
+        let line_end = preprocessed_bytes[offset..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|rel| offset + rel)
+            .unwrap_or(preprocessed_bytes.len());
+        offset = (line_end + 1).min(preprocessed_bytes.len());
+        let raw_line = &preprocessed_bytes[line_start..line_end];
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if !line.starts_with(X86_INTRIN_SPLICE_PREFIX) {
+            continue;
+        }
+        if target_triple != "x86_64-unknown-linux-gnu" || !matches!(language, "c" | "c++") {
+            return Err(format!(
+                "x86 intrinsic splice directive is only supported for x86_64-unknown-linux-gnu c/c++ (got target={target_triple:?} lang={language:?})"
+            ));
+        }
+        if found.is_some() {
+            return Err("duplicate x86 intrinsic splice directive".to_string());
+        }
+        let body = line
+            .strip_prefix(X86_INTRIN_SPLICE_PREFIX)
+            .and_then(|s| s.strip_suffix(X86_INTRIN_SPLICE_SUFFIX))
+            .ok_or_else(|| "malformed x86 intrinsic splice directive".to_string())?;
+        let body_str = std::str::from_utf8(body)
+            .map_err(|_| "non-UTF-8 x86 intrinsic splice directive".to_string())?;
+        if body_str.is_empty() {
+            return Err("empty header list in x86 intrinsic splice directive".to_string());
+        }
+        let mut headers: Vec<&'static str> = Vec::new();
+        for part in body_str.split(',') {
+            let Some(&canon) = ALLOWED_DEFERRED_X86_INTRIN_HEADERS
+                .iter()
+                .find(|&&h| h == part)
+            else {
+                return Err(format!(
+                    "disallowed header {part:?} in x86 intrinsic splice directive"
+                ));
+            };
+            if headers.contains(&canon) {
+                return Err(format!(
+                    "duplicate header {canon:?} in x86 intrinsic splice directive"
+                ));
+            }
+            headers.push(canon);
+        }
+        found = Some(TrustedX86IntrinSplice {
+            byte_start: line_start,
+            byte_end: line_end,
+            headers,
+        });
+    }
+    Ok(found)
 }
 
 #[cfg(test)]
@@ -4496,7 +4627,8 @@ mod tests {
         let err_wire_total = validate_execute_request_args_and_env(&req_wire_total).unwrap_err();
         assert!(err_wire_total.contains("total wire bytes"), "{err_wire_total}");
 
-        // 11. ExecuteCRequest rejects zstd wire bloat on inline_preprocessed before cloning.
+        // 11. ExecuteCRequest rejects zstd wire bloat on inline_preprocessed before cloning,
+        //     accepts 512 KiB compressible zstd (wire <= 256 KiB), and rejects raw > 1 MiB.
         let c_req = crate::proto::ExecuteCRequest {
             protocol_version: crate::proto::PROTOCOL_VERSION,
             target_triple: "x86_64-unknown-linux-gnu".to_string(),
@@ -4507,15 +4639,48 @@ mod tests {
             output_rel_path: "foo.o".to_string(),
             deployment_target: String::new(),
             inline_preprocessed: Some(InlineBlob {
-                digest: small_digest,
-                data: vec![0u8; MAX_INLINE_INPUT_FILE_BYTES + 1],
+                digest: small_digest.clone(),
+                data: vec![0u8; MAX_INLINE_C_PREPROCESSED_WIRE_BYTES + 1],
                 is_zstd: true,
                 raw_len: 16,
             }),
             ..Default::default()
         };
         let err_c = validate_execute_c_request(&c_req).unwrap_err();
-        assert!(err_c.contains("wire size"), "{err_c}");
+        assert!(
+            err_c.contains("MAX_INLINE_C_PREPROCESSED_WIRE_BYTES"),
+            "{err_c}"
+        );
+
+        let compressible_512k = vec![b'A'; 512 * 1024];
+        let compressible_512k_digest = blake3::hash(&compressible_512k).to_hex().to_string();
+        let compressible_512k_blob =
+            encode_inline_blob(compressible_512k_digest.clone(), compressible_512k.clone());
+        assert!(compressible_512k_blob.is_zstd);
+        assert!(compressible_512k_blob.data.len() <= MAX_INLINE_C_PREPROCESSED_WIRE_BYTES);
+        let c_req_512k = crate::proto::ExecuteCRequest {
+            preprocessed_digest: compressible_512k_digest,
+            preprocessed_size_bytes: compressible_512k.len() as u64,
+            inline_preprocessed: Some(compressible_512k_blob),
+            ..c_req.clone()
+        };
+        validate_execute_c_request(&c_req_512k).unwrap();
+
+        let over_raw = vec![b'B'; MAX_INLINE_C_PREPROCESSED_RAW_BYTES + 1];
+        let over_raw_digest = blake3::hash(&over_raw).to_hex().to_string();
+        let over_raw_blob = encode_inline_blob(over_raw_digest.clone(), over_raw.clone());
+        assert!(over_raw_blob.data.len() <= MAX_INLINE_C_PREPROCESSED_WIRE_BYTES);
+        let c_req_over_raw = crate::proto::ExecuteCRequest {
+            preprocessed_digest: over_raw_digest,
+            preprocessed_size_bytes: over_raw.len() as u64,
+            inline_preprocessed: Some(over_raw_blob),
+            ..c_req
+        };
+        let err_over_raw_c = validate_execute_c_request(&c_req_over_raw).unwrap_err();
+        assert!(
+            err_over_raw_c.contains("MAX_INLINE_C_PREPROCESSED_RAW_BYTES"),
+            "{err_over_raw_c}"
+        );
     }
 
     #[test]
@@ -5432,6 +5597,36 @@ mod tests {
         );
         assert!(validate_execute_request_args_and_env(&native_req).is_err());
 
+        // ScopedRlibDtlto: accepts stripped -C embed-bitcode=no bin on ClientVirtualSysroot,
+        // rejects proc-macro or -C linker-plugin-lto still present.
+        let mut scoped_ok = make_dtlto_req(
+            &[
+                "--crate-name",
+                "app",
+                "--crate-type",
+                "bin",
+                "--out-dir",
+                "/__shardc__/emit",
+                "-C",
+                "embed-bitcode=no",
+                "/__shardc__/src/main.rs",
+            ],
+            LinkMode::ClientVirtualSysroot,
+        );
+        scoped_ok.thinlto_mode = ThinLtoMode::ScopedRlibDtlto as i32;
+        assert!(validate_execute_request_args_and_env(&scoped_ok).is_ok());
+
+        let mut scoped_lplto = scoped_ok.clone();
+        scoped_lplto.normalized_args.extend([
+            "-C".to_string(),
+            "linker-plugin-lto".to_string(),
+        ]);
+        assert!(validate_execute_request_args_and_env(&scoped_lplto).is_err());
+
+        let mut scoped_pm = scoped_ok.clone();
+        scoped_pm.normalized_args[3] = "proc-macro".to_string();
+        assert!(validate_execute_request_args_and_env(&scoped_pm).is_err());
+
         // Reject unsupported target triple.
         for bad_target in ["aarch64-apple-darwin", "x86_64-unknown-linux-musl"] {
             let mut bad_target_req = make_dtlto_req(
@@ -5459,5 +5654,70 @@ mod tests {
         let mut unknown_mode_req = base_valid_request();
         unknown_mode_req.thinlto_mode = 99;
         assert!(validate_execute_request_args_and_env(&unknown_mode_req).is_err());
+    }
+
+    #[test]
+    fn find_trusted_x86_intrin_splice_directive_validates_single_allowlisted_line() {
+        // (a) No directive -> Ok(None)
+        let plain = b"# 1 \"src/foo.c\"\nint main(void) { return 0; }\n";
+        assert_eq!(
+            find_trusted_x86_intrin_splice_directive("x86_64-unknown-linux-gnu", "c", plain),
+            Ok(None)
+        );
+
+        // (b) Single valid directive for x86_64 C and C++ -> Ok(Some(...)) with exact byte range
+        let prefix = b"# 1 \"src/simd.c\"\n";
+        let dir_line = b"/* shardc:splice-x86-intrin:v1 emmintrin.h,immintrin.h */";
+        let suffix = b"\nint f(void) { return 0; }\n";
+        let mut valid = Vec::new();
+        valid.extend_from_slice(prefix);
+        valid.extend_from_slice(dir_line);
+        valid.extend_from_slice(suffix);
+
+        for lang in ["c", "c++"] {
+            let parsed = find_trusted_x86_intrin_splice_directive(
+                "x86_64-unknown-linux-gnu",
+                lang,
+                &valid,
+            )
+            .expect("valid directive must parse")
+            .expect("directive must be detected");
+            assert_eq!(parsed.byte_start, prefix.len());
+            assert_eq!(parsed.byte_end, prefix.len() + dir_line.len());
+            assert_eq!(&valid[parsed.byte_start..parsed.byte_end], dir_line);
+            assert_eq!(parsed.headers, vec!["emmintrin.h", "immintrin.h"]);
+        }
+
+        // (c) Wrong target or language -> Err
+        for (target, lang) in [
+            ("aarch64-unknown-linux-gnu", "c"),
+            ("aarch64-apple-darwin", "c"),
+            ("x86_64-unknown-linux-gnu", "objective-c"),
+            ("x86_64-unknown-linux-gnu", "objective-c++"),
+        ] {
+            assert!(
+                find_trusted_x86_intrin_splice_directive(target, lang, &valid).is_err(),
+                "expected Err for target={target} lang={lang}"
+            );
+        }
+
+        // (d) Disallowed header, path traversal, empty list, duplicate header, duplicate directive, trailing tokens -> Err
+        let bad_inputs: &[&[u8]] = &[
+            b"/* shardc:splice-x86-intrin:v1 stdlib.h */\n",
+            b"/* shardc:splice-x86-intrin:v1 /etc/passwd */\n",
+            b"/* shardc:splice-x86-intrin:v1 */\n",
+            b"/* shardc:splice-x86-intrin:v1 emmintrin.h,emmintrin.h */\n",
+            b"/* shardc:splice-x86-intrin:v1 emmintrin.h */\nint x;\n/* shardc:splice-x86-intrin:v1 smmintrin.h */\n",
+            b"/* shardc:splice-x86-intrin:v1 emmintrin.h */ extra\n",
+            b"/* shardc:splice-x86-intrin:v1 emmintrin.h\n",
+        ];
+        for bad in bad_inputs {
+            assert!(
+                find_trusted_x86_intrin_splice_directive("x86_64-unknown-linux-gnu", "c", bad)
+                    .is_err(),
+                "expected Err for {:?}",
+                String::from_utf8_lossy(bad)
+            );
+        }
     }
 }

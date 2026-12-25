@@ -1,12 +1,16 @@
 #![cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
-use std::ffi::{OsStr, OsString};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::ffi::{CString, OsStr, OsString};
 use std::fs;
 use std::io::Read;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use super::bpf::OpenHow;
 
 use super::types::{
     DisqualificationReason, MAX_BINFMT_SCRIPT_RECURSION, MAX_EXTERNAL_DIR_LISTINGS,
@@ -226,6 +230,29 @@ enum PendingComp {
     Normal(OsString),
 }
 
+const MAX_PATH_META_CACHE_ENTRIES: usize = 16_384;
+const FAST_READ_NOFOLLOW: u8 = 1 << 0;
+const FAST_READ_FOLLOW: u8 = 1 << 1;
+
+#[derive(Debug, Clone)]
+enum CachedMetaEntry {
+    Dir,
+    NonDir,
+    Symlink(PathBuf),
+    /// `symlink_metadata` succeeded with `is_symlink() == true`, but `fs::read_link` failed.
+    /// Never cached in `immutable_meta_cache`; preserves exact `symlink_depth` &
+    /// unconditional `missing_intermediate = true` semantics.
+    UnreadableSymlink,
+    Missing,
+}
+
+#[derive(Debug, Clone)]
+struct CachedExecInfo {
+    is_regular_file: bool,
+    is_executable: bool,
+    shebang: Option<PathBuf>,
+}
+
 #[derive(Debug, Clone)]
 enum ResolveOutcome {
     Resolved {
@@ -233,6 +260,7 @@ enum ResolveOutcome {
         staged_symlinks: Vec<(PathBuf, PathBuf)>,
         /// True when traversal already hit a missing component or `..` on a non-dir.
         missing_intermediate: bool,
+        all_components_immutable: bool,
     },
     NonFilesystemPseudo,
     ProcLinkReadError(String),
@@ -274,7 +302,12 @@ pub(crate) struct ObserverState {
     live_existing_and_symlink_count: usize,
     live_missing_count: usize,
     live_dir_listing_count: usize,
-    notifications_handled: u64,
+    notifications_handled: AtomicU64,
+    immutable_meta_cache: HashMap<PathBuf, CachedMetaEntry>,
+    immutable_exec_cache: HashMap<PathBuf, CachedExecInfo>,
+    immutable_read_fast_map: HashMap<OsString, u8>,
+    out_dir_fd: Option<OwnedFd>,
+    private_tmp_dir_fd: Option<OwnedFd>,
 }
 
 impl ObserverState {
@@ -345,6 +378,32 @@ impl ObserverState {
             .collect::<Vec<_>>()
             .join(":");
         let outer_path_entries_empty = config.outer_path_entries.is_empty();
+        let out_dir_fd = out_dir
+            .lexical
+            .is_absolute()
+            .then(|| {
+                openat2_o_path(
+                    libc::AT_FDCWD,
+                    &out_dir.lexical,
+                    libc::O_DIRECTORY,
+                    libc::RESOLVE_NO_SYMLINKS,
+                )
+                .ok()
+            })
+            .flatten();
+        let private_tmp_dir_fd = private_tmp_pair
+            .lexical
+            .is_absolute()
+            .then(|| {
+                openat2_o_path(
+                    libc::AT_FDCWD,
+                    &private_tmp_pair.lexical,
+                    libc::O_DIRECTORY,
+                    libc::RESOLVE_NO_SYMLINKS,
+                )
+                .ok()
+            })
+            .flatten();
 
         Self {
             allow_tier2: config.allow_tier2,
@@ -375,7 +434,374 @@ impl ObserverState {
             live_existing_and_symlink_count: 0,
             live_missing_count: 0,
             live_dir_listing_count: 0,
-            notifications_handled: 0,
+            notifications_handled: AtomicU64::new(0),
+            immutable_meta_cache: HashMap::new(),
+            immutable_exec_cache: HashMap::new(),
+            immutable_read_fast_map: HashMap::new(),
+            out_dir_fd,
+            private_tmp_dir_fd,
+        }
+    }
+
+    fn invalidate_scratch_fds_for_path(&mut self, path: &Path) {
+        if self.out_dir.lexical.starts_with(path)
+            || self
+                .out_dir
+                .canonical
+                .as_deref()
+                .is_some_and(|c| c.starts_with(path))
+        {
+            self.out_dir_fd = None;
+        }
+        if self.private_tmp_dir.lexical.starts_with(path)
+            || self
+                .private_tmp_dir
+                .canonical
+                .as_deref()
+                .is_some_and(|c| c.starts_with(path))
+        {
+            self.private_tmp_dir_fd = None;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn maybe_cache_immutable_read(
+        &mut self,
+        raw_path: &Path,
+        lexical_abs: &Path,
+        resolved_path: &Path,
+        kind: AccessKind,
+        restricted_openat2_resolve: bool,
+        is_rustc: bool,
+        all_components_immutable: bool,
+    ) {
+        let AccessKind::ReadOrStat { follow_symlinks } = kind else {
+            return;
+        };
+        if self.is_disqualified()
+            || restricted_openat2_resolve
+            || is_rustc
+            || !all_components_immutable
+            || !raw_path.is_absolute()
+            || raw_path.as_os_str() != lexical_abs.as_os_str()
+        {
+            return;
+        }
+        if has_git_component(raw_path)
+            || has_git_component(resolved_path)
+            || resolved_path == Path::new("/dev/tty")
+            || resolved_path == Path::new("/etc/ld.so.preload")
+            || resolved_path == Path::new("/etc/malloc.conf")
+        {
+            return;
+        }
+        if !self.is_cacheable_immutable_path(resolved_path)
+            || self.match_outer_path_indices(raw_path).is_some()
+        {
+            return;
+        }
+        let bit = if follow_symlinks {
+            FAST_READ_FOLLOW
+        } else {
+            FAST_READ_NOFOLLOW
+        };
+        if self.immutable_read_fast_map.len() >= MAX_PATH_META_CACHE_ENTRIES
+            && !self.immutable_read_fast_map.contains_key(raw_path.as_os_str())
+        {
+            self.immutable_read_fast_map.clear();
+        }
+        *self
+            .immutable_read_fast_map
+            .entry(raw_path.as_os_str().to_os_string())
+            .or_insert(0) |= bit;
+    }
+
+    fn is_cacheable_immutable_path(&self, path: &Path) -> bool {
+        if self.out_dir.contains(path)
+            || self.private_tmp_dir.contains(path)
+            || self
+                .cargo_host_target_lib_dirs
+                .iter()
+                .any(|r| r.contains(path))
+            || self.shardc_rw_dirs.iter().any(|r| r.contains(path))
+            || self
+                .shardc_staging_dir
+                .as_ref()
+                .is_some_and(|r| r.contains(path))
+            || self
+                .daemon_socket_path
+                .as_ref()
+                .is_some_and(|r| r.contains(path))
+            || path.starts_with("/proc")
+            || path.starts_with("/sys")
+            || path.starts_with("/tmp")
+            || path.starts_with("/var/tmp")
+            || path.starts_with("/dev")
+            || path.starts_with("/run")
+        {
+            return false;
+        }
+        path == Path::new("/")
+            || path.starts_with("/usr")
+            || path.starts_with("/lib")
+            || path.starts_with("/lib64")
+            || path.starts_with("/bin")
+            || path.starts_with("/sbin")
+            || path.starts_with("/etc")
+            || self.strict_exempt_ancestors.contains(path)
+            || self.manifest_dir.contains(path)
+            || self.rustc_sysroot.as_ref().is_some_and(|r| r.contains(path))
+            || self
+                .relocatable_dep_roots
+                .iter()
+                .any(|e| e.root.contains(path))
+            || self.shardc_readonly_paths.iter().any(|r| r.contains(path))
+    }
+
+    fn is_in_unconditional_exempt_root(&self, path: &Path) -> bool {
+        self.manifest_dir.contains(path)
+            || self.out_dir.contains(path)
+            || self.private_tmp_dir.contains(path)
+            || self.real_binary_path.contains(path)
+            || self
+                .rustc_sysroot
+                .as_ref()
+                .is_some_and(|r| r.contains(path))
+            || self
+                .shardc_readonly_paths
+                .iter()
+                .any(|r| r.contains(path))
+            || self
+                .shardc_rw_dirs
+                .iter()
+                .any(|r| r.contains(path))
+    }
+
+    fn lookup_or_stat_immutable(&mut self, path: &Path) -> CachedMetaEntry {
+        let cacheable = self.is_cacheable_immutable_path(path);
+        if cacheable
+            && let Some(entry) = self.immutable_meta_cache.get(path)
+        {
+            return entry.clone();
+        }
+        let entry = match fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => match fs::read_link(path) {
+                Ok(target) => CachedMetaEntry::Symlink(target),
+                Err(_) => CachedMetaEntry::UnreadableSymlink,
+            },
+            Ok(meta) if meta.is_dir() => CachedMetaEntry::Dir,
+            Ok(_) => CachedMetaEntry::NonDir,
+            Err(_) => CachedMetaEntry::Missing,
+        };
+        if cacheable && !matches!(entry, CachedMetaEntry::UnreadableSymlink) {
+            if self.immutable_meta_cache.len() >= MAX_PATH_META_CACHE_ENTRIES {
+                self.immutable_meta_cache.clear();
+            }
+            self.immutable_meta_cache
+                .insert(path.to_path_buf(), entry.clone());
+        }
+        entry
+    }
+
+    fn lookup_exec_info(&mut self, path: &Path) -> CachedExecInfo {
+        let cacheable = self.is_cacheable_immutable_path(path);
+        if cacheable
+            && let Some(cached) = self.immutable_exec_cache.get(path)
+        {
+            return cached.clone();
+        }
+        let info = match fs::metadata(path) {
+            Ok(m) if m.is_file() => {
+                let is_executable = (m.permissions().mode() & 0o111) != 0;
+                let shebang = fs::File::open(path).ok().and_then(|mut file| {
+                    let mut head = [0u8; 256];
+                    let n = file.read(&mut head).ok()?;
+                    parse_shebang_interpreter(&head[..n])
+                });
+                CachedExecInfo {
+                    is_regular_file: true,
+                    is_executable,
+                    shebang,
+                }
+            }
+            _ => CachedExecInfo {
+                is_regular_file: false,
+                is_executable: false,
+                shebang: None,
+            },
+        };
+        if cacheable {
+            if self.immutable_exec_cache.len() >= MAX_PATH_META_CACHE_ENTRIES {
+                self.immutable_exec_cache.clear();
+            }
+            self.immutable_exec_cache
+                .insert(path.to_path_buf(), info.clone());
+        }
+        info
+    }
+
+    fn resolve_path_components(
+        &mut self,
+        tgid: u32,
+        tid: u32,
+        joined: &Path,
+        follow_final_symlinks: bool,
+    ) -> ResolveOutcome {
+        let mut pending: VecDeque<PendingComp> = VecDeque::new();
+        push_path_components_front(joined, &mut pending);
+
+        let mut current = PathBuf::new();
+        let mut symlink_depth = 0usize;
+        let mut staged_symlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut missing_intermediate = false;
+        let mut all_components_immutable = true;
+
+        while let Some(comp) = pending.pop_front() {
+            match comp {
+                PendingComp::Root => {
+                    current = PathBuf::from("/");
+                }
+                PendingComp::Cur => {}
+                PendingComp::Parent => {
+                    all_components_immutable = false;
+                    if missing_intermediate {
+                        return ResolveOutcome::Resolved {
+                            path: current,
+                            staged_symlinks,
+                            missing_intermediate: true,
+                            all_components_immutable,
+                        };
+                    }
+                    match self.lookup_or_stat_immutable(&current) {
+                        CachedMetaEntry::Dir => {
+                            current.pop();
+                        }
+                        CachedMetaEntry::NonDir
+                        | CachedMetaEntry::Symlink(_)
+                        | CachedMetaEntry::UnreadableSymlink => {
+                            // Current prefix is a non-directory (file/symlink not followed); cannot pop `..`.
+                            current.push("..");
+                            return ResolveOutcome::Resolved {
+                                path: current,
+                                staged_symlinks,
+                                missing_intermediate: true,
+                                all_components_immutable,
+                            };
+                        }
+                        CachedMetaEntry::Missing => {
+                            // Current prefix does not exist; stop without popping `..`.
+                            return ResolveOutcome::Resolved {
+                                path: current,
+                                staged_symlinks,
+                                missing_intermediate: true,
+                                all_components_immutable,
+                            };
+                        }
+                    }
+                }
+                PendingComp::Normal(name) => {
+                    // In-walker `/proc/self` & `/proc/thread-self` translation.
+                    if current == Path::new("/proc") {
+                        if name == OsStr::new("self") {
+                            all_components_immutable = false;
+                            pending.push_front(PendingComp::Normal(OsString::from(
+                                tgid.to_string(),
+                            )));
+                            continue;
+                        }
+                        if name == OsStr::new("thread-self") {
+                            all_components_immutable = false;
+                            pending.push_front(PendingComp::Normal(OsString::from(
+                                tid.to_string(),
+                            )));
+                            pending.push_front(PendingComp::Normal(OsString::from("task")));
+                            pending.push_front(PendingComp::Normal(OsString::from(
+                                tgid.to_string(),
+                            )));
+                            continue;
+                        }
+                    }
+
+                    current.push(&name);
+                    if !self.is_cacheable_immutable_path(&current) {
+                        all_components_immutable = false;
+                    }
+
+                    if missing_intermediate {
+                        continue;
+                    }
+
+                    if is_proc_magic_symlink_path(&current) {
+                        symlink_depth += 1;
+                        if symlink_depth > MAX_SYMLINK_DEPTH {
+                            return ResolveOutcome::SymlinkLoop;
+                        }
+                        match fs::read_link(&current) {
+                            Ok(target) => match classify_proc_fd_target(&target) {
+                                FdTargetKind::NonFilesystemPseudo => {
+                                    return ResolveOutcome::NonFilesystemPseudo;
+                                }
+                                FdTargetKind::FilesystemPath(real) => {
+                                    if real.is_absolute() {
+                                        current = PathBuf::new();
+                                    } else {
+                                        current.pop();
+                                    }
+                                    push_path_components_front(&real, &mut pending);
+                                    continue;
+                                }
+                            },
+                            Err(e) => {
+                                return ResolveOutcome::ProcLinkReadError(format!(
+                                    "failed to readlink {}: {e}",
+                                    current.display()
+                                ));
+                            }
+                        }
+                    }
+
+                    if pending.is_empty() && !follow_final_symlinks {
+                        break;
+                    }
+
+                    match self.lookup_or_stat_immutable(&current) {
+                        CachedMetaEntry::Symlink(target) => {
+                            symlink_depth += 1;
+                            if symlink_depth > MAX_SYMLINK_DEPTH {
+                                return ResolveOutcome::SymlinkLoop;
+                            }
+                            staged_symlinks.push((current.clone(), target.clone()));
+                            if target.is_absolute() {
+                                current = PathBuf::new();
+                            } else {
+                                current.pop();
+                            }
+                            push_path_components_front(&target, &mut pending);
+                        }
+                        CachedMetaEntry::UnreadableSymlink => {
+                            all_components_immutable = false;
+                            symlink_depth += 1;
+                            if symlink_depth > MAX_SYMLINK_DEPTH {
+                                return ResolveOutcome::SymlinkLoop;
+                            }
+                            missing_intermediate = true;
+                        }
+                        CachedMetaEntry::Dir => {}
+                        CachedMetaEntry::NonDir | CachedMetaEntry::Missing => {
+                            if !pending.is_empty() {
+                                missing_intermediate = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        ResolveOutcome::Resolved {
+            path: current,
+            staged_symlinks,
+            missing_intermediate,
+            all_components_immutable,
         }
     }
 
@@ -391,6 +817,10 @@ impl ObserverState {
         if self.disqualified.is_none() {
             self.disqualified = Some(reason);
         }
+        self.immutable_read_fast_map.clear();
+        self.immutable_exec_cache.clear();
+        self.out_dir_fd = None;
+        self.private_tmp_dir_fd = None;
     }
 
     pub(crate) fn note_process_is_rustc(&mut self, tgid: u32, is_rustc: bool) {
@@ -403,6 +833,84 @@ impl ObserverState {
 
     pub(crate) fn is_rustc_process(&self, tgid: u32) -> bool {
         self.rustc_tgids.contains(&tgid)
+    }
+
+    /// Lock-free (shared `&self`) fast-path check for hot path operations (`ReadOrStat` and
+    /// `DirListing`) that never mutate `ObserverState` (neither `immutable_read_fast_map` nor
+    /// scratch fd invalidation). Returns `Some(SyscallReply::Continue)` on hit, or `None`
+    /// when the caller must acquire a write lock and invoke `observe_path_op_with_tty_ctx`.
+    pub(crate) fn try_fast_observe_path_op(
+        &self,
+        tgid: u32,
+        base_dir: &Path,
+        raw_path: &Path,
+        kind: AccessKind,
+        restricted_openat2_resolve: bool,
+    ) -> Option<SyscallReply> {
+        if self.is_disqualified() {
+            return Some(SyscallReply::Continue);
+        }
+        if raw_path.as_os_str().is_empty() {
+            self.notifications_handled.fetch_add(1, Ordering::Relaxed);
+            return Some(SyscallReply::Continue);
+        }
+
+        if let AccessKind::ReadOrStat { follow_symlinks } = kind
+            && !restricted_openat2_resolve
+            && raw_path.is_absolute()
+            && !self.is_rustc_process(tgid)
+        {
+            let bit = if follow_symlinks {
+                FAST_READ_FOLLOW
+            } else {
+                FAST_READ_NOFOLLOW
+            };
+            if self
+                .immutable_read_fast_map
+                .get(raw_path.as_os_str())
+                .is_some_and(|&mask| (mask & bit) != 0)
+            {
+                self.notifications_handled.fetch_add(1, Ordering::Relaxed);
+                return Some(SyscallReply::Continue);
+            }
+        }
+
+        if !restricted_openat2_resolve
+            && matches!(kind, AccessKind::ReadOrStat { .. } | AccessKind::DirListing)
+            && (self.out_dir_fd.is_some() || self.private_tmp_dir_fd.is_some())
+        {
+            let joined = join_raw(base_dir, raw_path);
+            if !has_git_component(&joined) && !path_has_parent_dir(&joined) {
+                let lexical_abs = lexical_clean(&joined);
+                if lexical_abs != Path::new("/dev/tty")
+                    && lexical_abs != Path::new("/etc/ld.so.preload")
+                    && lexical_abs != Path::new("/etc/malloc.conf")
+                {
+                    let scratch_target = if let Some(ref fd) = self.out_dir_fd
+                        && let Ok(rel) = lexical_abs.strip_prefix(&self.out_dir.lexical)
+                        && !rel.as_os_str().is_empty()
+                    {
+                        Some((fd.as_raw_fd(), rel))
+                    } else if let Some(ref fd) = self.private_tmp_dir_fd
+                        && let Ok(rel) = lexical_abs.strip_prefix(&self.private_tmp_dir.lexical)
+                        && !rel.as_os_str().is_empty()
+                    {
+                        Some((fd.as_raw_fd(), rel))
+                    } else {
+                        None
+                    };
+                    if let Some((root_fd, rel)) = scratch_target
+                        && self.match_outer_path_indices(&lexical_abs).is_none()
+                        && verify_rel_beneath_no_symlinks(root_fd, rel)
+                    {
+                        self.notifications_handled.fetch_add(1, Ordering::Relaxed);
+                        return Some(SyscallReply::Continue);
+                    }
+                }
+            }
+        }
+
+        None
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -419,8 +927,8 @@ impl ObserverState {
         if self.is_disqualified() {
             return SyscallReply::Continue;
         }
-        self.notifications_handled += 1;
-        self.observe_path_op_inner(
+        self.notifications_handled.fetch_add(1, Ordering::Relaxed);
+        let reply = self.observe_path_op_inner(
             tgid,
             tid,
             base_dir,
@@ -429,7 +937,11 @@ impl ObserverState {
             tty_ctx,
             restricted_openat2_resolve,
             true,
-        )
+        );
+        if matches!(kind, AccessKind::Mutation { .. }) && self.is_disqualified() {
+            self.immutable_meta_cache.clear();
+        }
+        reply
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -475,6 +987,25 @@ impl ObserverState {
             return SyscallReply::Continue;
         }
 
+        if let AccessKind::ReadOrStat { follow_symlinks } = kind
+            && !restricted_openat2_resolve
+            && raw_path.is_absolute()
+            && !self.is_rustc_process(tgid)
+        {
+            let bit = if follow_symlinks {
+                FAST_READ_FOLLOW
+            } else {
+                FAST_READ_NOFOLLOW
+            };
+            if self
+                .immutable_read_fast_map
+                .get(raw_path.as_os_str())
+                .is_some_and(|&mask| (mask & bit) != 0)
+            {
+                return SyscallReply::Continue;
+            }
+        }
+
         let joined = join_raw(base_dir, raw_path);
         let lexical_abs = lexical_clean(&joined);
 
@@ -492,18 +1023,50 @@ impl ObserverState {
             return SyscallReply::Continue;
         }
 
+        if !restricted_openat2_resolve
+            && !matches!(kind, AccessKind::Exec)
+            && !has_git_component(&joined)
+            && !path_has_parent_dir(&joined)
+            && lexical_abs != Path::new("/dev/tty")
+            && lexical_abs != Path::new("/etc/ld.so.preload")
+            && lexical_abs != Path::new("/etc/malloc.conf")
+        {
+            let scratch_target = if let Some(ref fd) = self.out_dir_fd
+                && let Ok(rel) = lexical_abs.strip_prefix(&self.out_dir.lexical)
+                && !rel.as_os_str().is_empty()
+            {
+                Some((fd.as_raw_fd(), rel))
+            } else if let Some(ref fd) = self.private_tmp_dir_fd
+                && let Ok(rel) = lexical_abs.strip_prefix(&self.private_tmp_dir.lexical)
+                && !rel.as_os_str().is_empty()
+            {
+                Some((fd.as_raw_fd(), rel))
+            } else {
+                None
+            };
+            if let Some((root_fd, rel)) = scratch_target
+                && self.match_outer_path_indices(&lexical_abs).is_none()
+                && verify_rel_beneath_no_symlinks(root_fd, rel)
+            {
+                if matches!(kind, AccessKind::Mutation { .. }) {
+                    self.invalidate_scratch_fds_for_path(&lexical_abs);
+                }
+                return SyscallReply::Continue;
+            }
+        }
+
         let follow_symlinks = match kind {
             AccessKind::ReadOrStat { follow_symlinks } => follow_symlinks,
             AccessKind::DirListing | AccessKind::Exec => true,
             AccessKind::Mutation { follow_symlinks } => follow_symlinks,
         };
 
-        let resolved_outcome = resolve_path_components(tgid, tid, &joined, follow_symlinks);
+        let resolved_outcome = self.resolve_path_components(tgid, tid, &joined, follow_symlinks);
 
         // Rule B: `openat2` with `RESOLVE_IN_ROOT` or `RESOLVE_BENEATH` requires BOTH
         // resolved `base_dir` and resolved target to stay strictly within scratch roots.
         if restricted_openat2_resolve {
-            let base_ok = match resolve_path_components(tgid, tid, base_dir, true) {
+            let base_ok = match self.resolve_path_components(tgid, tid, base_dir, true) {
                 ResolveOutcome::Resolved { path, .. } => self.is_in_scratch_roots(&path),
                 _ => false,
             };
@@ -523,12 +1086,19 @@ impl ObserverState {
             }
         }
 
-        let (resolved_path, staged_symlinks, missing_intermediate) = match resolved_outcome {
-            ResolveOutcome::Resolved {
-                path,
-                staged_symlinks,
-                missing_intermediate,
-            } => (path, staged_symlinks, missing_intermediate),
+        let (resolved_path, staged_symlinks, missing_intermediate, all_components_immutable) =
+            match resolved_outcome {
+                ResolveOutcome::Resolved {
+                    path,
+                    staged_symlinks,
+                    missing_intermediate,
+                    all_components_immutable,
+                } => (
+                    path,
+                    staged_symlinks,
+                    missing_intermediate,
+                    all_components_immutable,
+                ),
             ResolveOutcome::NonFilesystemPseudo => {
                 if has_git_component(&joined) {
                     self.disqualify(DisqualificationReason::VcsOrNestedCargo(format!(
@@ -639,12 +1209,44 @@ impl ObserverState {
         // Rule C: Mutations.
         if matches!(kind, AccessKind::Mutation { .. }) {
             if self.is_allowed_single_mutation(&resolved_path, tgid, tid) {
+                self.invalidate_scratch_fds_for_path(&resolved_path);
                 return SyscallReply::Continue;
             }
             self.disqualify(DisqualificationReason::SideEffectOutsideOutDir(format!(
                 "mutation outside allowed roots: {}",
                 resolved_path.display()
             )));
+            return SyscallReply::Continue;
+        }
+
+        let outer_matches = if allow_outer_path_probe
+            && matches!(
+                kind,
+                AccessKind::Exec | AccessKind::ReadOrStat { follow_symlinks: true }
+            )
+            && !self.modified_path_tgids.contains(&tgid)
+        {
+            self.match_outer_path_indices(&lexical_abs)
+        } else {
+            None
+        };
+        let outer_matches_is_none = outer_matches.is_none();
+
+        if outer_matches_is_none
+            && resolved_path != Path::new("/etc/ld.so.preload")
+            && resolved_path != Path::new("/etc/malloc.conf")
+            && self.is_in_unconditional_exempt_root(&resolved_path)
+        {
+            let is_rustc = self.is_rustc_process(tgid);
+            self.maybe_cache_immutable_read(
+                raw_path,
+                &lexical_abs,
+                &resolved_path,
+                kind,
+                restricted_openat2_resolve,
+                is_rustc,
+                all_components_immutable,
+            );
             return SyscallReply::Continue;
         }
 
@@ -669,17 +1271,6 @@ impl ObserverState {
         }
 
         let is_rustc = self.is_rustc_process(tgid);
-        let outer_matches = if allow_outer_path_probe
-            && matches!(
-                kind,
-                AccessKind::Exec | AccessKind::ReadOrStat { follow_symlinks: true }
-            )
-            && !self.modified_path_tgids.contains(&tgid)
-        {
-            self.match_outer_path_indices(&lexical_abs)
-        } else {
-            None
-        };
 
         // Rule F: Exempted roots & empirical Linux ld.so/rustc exemptions.
         if self.is_exempt_by_rule_f(
@@ -697,6 +1288,17 @@ impl ObserverState {
                 && let Some((name, indices)) = outer_matches
             {
                 self.record_outer_path_probe(tgid, &name, &indices, PathProbeOutcome::ExemptMissing);
+            }
+            if outer_matches_is_none {
+                self.maybe_cache_immutable_read(
+                    raw_path,
+                    &lexical_abs,
+                    &resolved_path,
+                    kind,
+                    restricted_openat2_resolve,
+                    is_rustc,
+                    all_components_immutable,
+                );
             }
             return SyscallReply::Continue;
         }
@@ -827,6 +1429,15 @@ impl ObserverState {
             for obs in committed_obs {
                 self.direct_external_obs.insert(obs);
             }
+            self.maybe_cache_immutable_read(
+                raw_path,
+                &lexical_abs,
+                &resolved_path,
+                kind,
+                restricted_openat2_resolve,
+                is_rustc,
+                all_components_immutable,
+            );
         }
 
         SyscallReply::Continue
@@ -847,7 +1458,34 @@ impl ObserverState {
         if self.is_disqualified() {
             return;
         }
-        self.notifications_handled += 1;
+        self.notifications_handled.fetch_add(1, Ordering::Relaxed);
+        self.observe_dual_path_mutation_inner(
+            tgid,
+            tid,
+            old_base,
+            old_raw,
+            old_follow_symlinks,
+            new_base,
+            new_raw,
+            is_rename,
+        );
+        if self.is_disqualified() {
+            self.immutable_meta_cache.clear();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn observe_dual_path_mutation_inner(
+        &mut self,
+        tgid: u32,
+        tid: u32,
+        old_base: &Path,
+        old_raw: &Path,
+        old_follow_symlinks: bool,
+        new_base: &Path,
+        new_raw: &Path,
+        is_rename: bool,
+    ) {
         if old_raw.as_os_str().is_empty() || new_raw.as_os_str().is_empty() {
             return;
         }
@@ -863,20 +1501,20 @@ impl ObserverState {
             return;
         }
 
-        let old_resolved = match resolve_path_components(tgid, tid, &old_joined, old_follow_symlinks)
-        {
-            ResolveOutcome::Resolved { path, .. } => path,
-            ResolveOutcome::NonFilesystemPseudo
-            | ResolveOutcome::ProcLinkReadError(_)
-            | ResolveOutcome::SymlinkLoop => {
-                self.disqualify(DisqualificationReason::SideEffectOutsideOutDir(format!(
-                    "dual-path mutation failed resolution on old path: {}",
-                    old_joined.display()
-                )));
-                return;
-            }
-        };
-        let new_resolved = match resolve_path_components(tgid, tid, &new_joined, false) {
+        let old_resolved =
+            match self.resolve_path_components(tgid, tid, &old_joined, old_follow_symlinks) {
+                ResolveOutcome::Resolved { path, .. } => path,
+                ResolveOutcome::NonFilesystemPseudo
+                | ResolveOutcome::ProcLinkReadError(_)
+                | ResolveOutcome::SymlinkLoop => {
+                    self.disqualify(DisqualificationReason::SideEffectOutsideOutDir(format!(
+                        "dual-path mutation failed resolution on old path: {}",
+                        old_joined.display()
+                    )));
+                    return;
+                }
+            };
+        let new_resolved = match self.resolve_path_components(tgid, tid, &new_joined, false) {
             ResolveOutcome::Resolved { path, .. } => path,
             ResolveOutcome::NonFilesystemPseudo
             | ResolveOutcome::ProcLinkReadError(_)
@@ -915,7 +1553,10 @@ impl ObserverState {
                 old_resolved.display(),
                 new_resolved.display()
             )));
+            return;
         }
+        self.invalidate_scratch_fds_for_path(&old_resolved);
+        self.invalidate_scratch_fds_for_path(&new_resolved);
     }
 
     pub(crate) fn observe_exec(
@@ -930,7 +1571,7 @@ impl ObserverState {
         if self.is_disqualified() {
             return;
         }
-        self.notifications_handled += 1;
+        self.notifications_handled.fetch_add(1, Ordering::Relaxed);
 
         let path_modified = match child_path_env {
             Some(p) => p != self.raw_outer_path_joined,
@@ -953,34 +1594,37 @@ impl ObserverState {
         }
 
         let joined = join_raw(base_dir, raw_path);
-        let resolved_exec = match resolve_path_components(tgid, tid, &joined, true) {
-            ResolveOutcome::Resolved {
-                path,
-                missing_intermediate,
-                ..
-            } => {
-                if is_forbidden_tool_name(&path) {
-                    self.disqualify(DisqualificationReason::VcsOrNestedCargo(format!(
-                        "forbidden tool exec (resolved): {}",
-                        path.display()
-                    )));
-                    return;
-                }
-                if !missing_intermediate
-                    && let Ok(m) = fs::metadata(&path)
-                    && m.is_file()
-                {
-                    if (m.permissions().mode() & 0o111) != 0 {
-                        let is_rustc = self.is_under_rustc_sysroot(&path);
-                        self.note_process_is_rustc(tgid, is_rustc);
+        let initial_shebang: Option<PathBuf> =
+            match self.resolve_path_components(tgid, tid, &joined, true) {
+                ResolveOutcome::Resolved {
+                    path,
+                    missing_intermediate,
+                    ..
+                } => {
+                    if is_forbidden_tool_name(&path) {
+                        self.disqualify(DisqualificationReason::VcsOrNestedCargo(format!(
+                            "forbidden tool exec (resolved): {}",
+                            path.display()
+                        )));
+                        return;
                     }
-                    Some(path)
-                } else {
-                    None
+                    if !missing_intermediate {
+                        let info = self.lookup_exec_info(&path);
+                        if info.is_regular_file {
+                            if info.is_executable {
+                                let is_rustc = self.is_under_rustc_sysroot(&path);
+                                self.note_process_is_rustc(tgid, is_rustc);
+                            }
+                            info.shebang
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
                 }
-            }
-            _ => None,
-        };
+                _ => None,
+            };
 
         let _ = self.observe_path_op_inner(
             tgid,
@@ -996,19 +1640,10 @@ impl ObserverState {
             return;
         }
 
-        let Some(mut current_script) = resolved_exec else {
-            return;
-        };
+        let mut next_shebang: Option<PathBuf> = initial_shebang;
 
         for _ in 0..MAX_BINFMT_SCRIPT_RECURSION {
-            let Ok(mut file) = fs::File::open(&current_script) else {
-                break;
-            };
-            let mut head = [0u8; 256];
-            let Ok(n) = file.read(&mut head) else {
-                break;
-            };
-            let Some(interp_raw) = parse_shebang_interpreter(&head[..n]) else {
+            let Some(interp_raw) = next_shebang.take() else {
                 break;
             };
             if is_forbidden_tool_name(&interp_raw) {
@@ -1030,27 +1665,33 @@ impl ObserverState {
                 return;
             };
             let interp_joined = join_raw(interp_base, &interp_raw);
-            let next_script = match resolve_path_components(tgid, tid, &interp_joined, true) {
-                ResolveOutcome::Resolved {
-                    path,
-                    missing_intermediate,
-                    ..
-                } => {
-                    if is_forbidden_tool_name(&path) {
-                        self.disqualify(DisqualificationReason::VcsOrNestedCargo(format!(
-                            "forbidden shebang interpreter (resolved): {}",
-                            path.display()
-                        )));
-                        return;
+            let next_interp_shebang: Option<PathBuf> =
+                match self.resolve_path_components(tgid, tid, &interp_joined, true) {
+                    ResolveOutcome::Resolved {
+                        path,
+                        missing_intermediate,
+                        ..
+                    } => {
+                        if is_forbidden_tool_name(&path) {
+                            self.disqualify(DisqualificationReason::VcsOrNestedCargo(format!(
+                                "forbidden shebang interpreter (resolved): {}",
+                                path.display()
+                            )));
+                            return;
+                        }
+                        if !missing_intermediate {
+                            let interp_info = self.lookup_exec_info(&path);
+                            if interp_info.is_regular_file {
+                                interp_info.shebang
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
                     }
-                    if !missing_intermediate && fs::metadata(&path).is_ok_and(|m| m.is_file()) {
-                        Some(path)
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            };
+                    _ => None,
+                };
             let _ = self.observe_path_op_inner(
                 tgid,
                 tid,
@@ -1064,10 +1705,7 @@ impl ObserverState {
             if self.is_disqualified() {
                 return;
             }
-            let Some(next) = next_script else {
-                break;
-            };
-            current_script = next;
+            next_shebang = next_interp_shebang;
         }
     }
 
@@ -1083,8 +1721,22 @@ impl ObserverState {
         if self.is_disqualified() {
             return;
         }
-        self.notifications_handled += 1;
+        self.notifications_handled.fetch_add(1, Ordering::Relaxed);
+        self.observe_socket_op_inner(tgid, tid, op_name, is_bind, base_dir, endpoint);
+        if is_bind && self.is_disqualified() {
+            self.immutable_meta_cache.clear();
+        }
+    }
 
+    fn observe_socket_op_inner(
+        &mut self,
+        tgid: u32,
+        tid: u32,
+        op_name: &'static str,
+        is_bind: bool,
+        base_dir: &Path,
+        endpoint: SocketEndpoint,
+    ) {
         match endpoint {
             SocketEndpoint::OtherDomain(d) => {
                 self.disqualify(DisqualificationReason::NetworkAccess(format!(
@@ -1112,7 +1764,7 @@ impl ObserverState {
                     )));
                     return;
                 }
-                let resolved = match resolve_path_components(tgid, tid, &joined, !is_bind) {
+                let resolved = match self.resolve_path_components(tgid, tid, &joined, !is_bind) {
                     ResolveOutcome::Resolved { path, .. } => path,
                     _ => {
                         self.disqualify(DisqualificationReason::ExternalSocketAccess(format!(
@@ -1143,6 +1795,8 @@ impl ObserverState {
                         "{op_name} Unix socket outside allowed scope: {}",
                         resolved.display()
                     )));
+                } else if is_bind {
+                    self.invalidate_scratch_fds_for_path(&resolved);
                 }
             }
         }
@@ -1261,7 +1915,7 @@ impl ObserverState {
 
     fn build_stats(&self) -> ObserverStats {
         let mut stats = ObserverStats {
-            notifications_handled: self.notifications_handled,
+            notifications_handled: self.notifications_handled.load(Ordering::Relaxed),
             ..ObserverStats::default()
         };
         for obs in &self.external_obs {
@@ -1449,23 +2103,7 @@ impl ObserverState {
         is_rustc: bool,
     ) -> bool {
         // 1. Inside exempted roots (all access kinds including DirListing).
-        if self.manifest_dir.contains(resolved_path)
-            || self.out_dir.contains(resolved_path)
-            || self.private_tmp_dir.contains(resolved_path)
-            || self.real_binary_path.contains(resolved_path)
-            || self
-                .rustc_sysroot
-                .as_ref()
-                .is_some_and(|r| r.contains(resolved_path))
-            || self
-                .shardc_readonly_paths
-                .iter()
-                .any(|r| r.contains(resolved_path))
-            || self
-                .shardc_rw_dirs
-                .iter()
-                .any(|r| r.contains(resolved_path))
-        {
+        if self.is_in_unconditional_exempt_root(resolved_path) {
             return true;
         }
 
@@ -1846,6 +2484,91 @@ fn is_exempt_proc_metadata(path: &Path, tgid: u32, tid: u32) -> bool {
     })
 }
 
+fn openat2_o_path(
+    dirfd: RawFd,
+    path: &Path,
+    extra_flags: libc::c_int,
+    resolve: u64,
+) -> Result<OwnedFd, i32> {
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return Err(libc::EINVAL);
+    };
+    let how = OpenHow {
+        flags: (libc::O_PATH | libc::O_CLOEXEC | extra_flags) as u64,
+        _mode: 0,
+        resolve,
+    };
+    loop {
+        // SAFETY: `c_path` is NUL-terminated and `how` is valid for `size_of::<OpenHow>()`.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                dirfd,
+                c_path.as_ptr(),
+                (&raw const how).cast::<libc::c_void>(),
+                std::mem::size_of::<OpenHow>(),
+            )
+        };
+        if rc >= 0 {
+            // SAFETY: kernel returned a newly opened O_CLOEXEC fd.
+            return Ok(unsafe { OwnedFd::from_raw_fd(rc as RawFd) });
+        }
+        let err = std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO);
+        if err == libc::EINTR {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
+fn fstatat_is_enoent_nofollow(dirfd: RawFd, name: &OsStr) -> bool {
+    let Ok(c_name) = CString::new(name.as_bytes()) else {
+        return false;
+    };
+    // SAFETY: libc::stat is a C POD struct where all-zero bytes are valid.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `c_name` is NUL-terminated and `st` is valid stack storage.
+    let rc = unsafe { libc::fstatat(dirfd, c_name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
+    if rc == 0 {
+        return false;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT)
+}
+
+/// Returns `true` iff the Linux kernel proves that `rel` stays strictly beneath `root_fd`
+/// with zero symlinks on every traversed component (either existing or missing leaf whose
+/// parent exists with zero symlinks and whose leaf returns `ENOENT` on `fstatat(AT_SYMLINK_NOFOLLOW)`).
+fn verify_rel_beneath_no_symlinks(root_fd: RawFd, rel: &Path) -> bool {
+    if rel.as_os_str().is_empty() || rel.is_absolute() {
+        return false;
+    }
+    let resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS;
+    match openat2_o_path(root_fd, rel, 0, resolve) {
+        Ok(_fd) => true,
+        Err(libc::ENOENT) => {
+            let Some(leaf) = rel.file_name() else {
+                return false;
+            };
+            match rel.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => {
+                    match openat2_o_path(root_fd, parent, libc::O_DIRECTORY, resolve) {
+                        Ok(parent_fd) => fstatat_is_enoent_nofollow(parent_fd.as_raw_fd(), leaf),
+                        Err(_) => false,
+                    }
+                }
+                _ => fstatat_is_enoent_nofollow(root_fd, leaf),
+            }
+        }
+        Err(_) => false,
+    }
+}
+
+fn path_has_parent_dir(path: &Path) -> bool {
+    path.components().any(|c| matches!(c, Component::ParentDir))
+}
+
 fn push_path_components_front(path: &Path, pending: &mut VecDeque<PendingComp>) {
     let bytes = path.as_os_str().as_bytes();
     if bytes.is_empty() {
@@ -1873,154 +2596,6 @@ fn push_path_components_front(path: &Path, pending: &mut VecDeque<PendingComp>) 
     }
 }
 
-fn resolve_path_components(
-    tgid: u32,
-    tid: u32,
-    joined: &Path,
-    follow_final_symlinks: bool,
-) -> ResolveOutcome {
-    let mut pending: VecDeque<PendingComp> = VecDeque::new();
-    push_path_components_front(joined, &mut pending);
-
-    let mut current = PathBuf::new();
-    let mut symlink_depth = 0usize;
-    let mut staged_symlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
-    let mut missing_intermediate = false;
-
-    while let Some(comp) = pending.pop_front() {
-        match comp {
-            PendingComp::Root => {
-                current = PathBuf::from("/");
-            }
-            PendingComp::Cur => {}
-            PendingComp::Parent => {
-                if missing_intermediate {
-                    return ResolveOutcome::Resolved {
-                        path: current,
-                        staged_symlinks,
-                        missing_intermediate: true,
-                    };
-                }
-                match fs::symlink_metadata(&current) {
-                    Ok(meta) if meta.is_dir() => {
-                        current.pop();
-                    }
-                    Ok(_) => {
-                        // Current prefix is a non-directory (file/symlink not followed); cannot pop `..`.
-                        current.push("..");
-                        return ResolveOutcome::Resolved {
-                            path: current,
-                            staged_symlinks,
-                            missing_intermediate: true,
-                        };
-                    }
-                    Err(_) => {
-                        // Current prefix does not exist; stop without popping `..`.
-                        return ResolveOutcome::Resolved {
-                            path: current,
-                            staged_symlinks,
-                            missing_intermediate: true,
-                        };
-                    }
-                }
-            }
-            PendingComp::Normal(name) => {
-                // In-walker `/proc/self` & `/proc/thread-self` translation.
-                if current == Path::new("/proc") {
-                    if name == OsStr::new("self") {
-                        pending.push_front(PendingComp::Normal(OsString::from(tgid.to_string())));
-                        continue;
-                    }
-                    if name == OsStr::new("thread-self") {
-                        pending.push_front(PendingComp::Normal(OsString::from(tid.to_string())));
-                        pending.push_front(PendingComp::Normal(OsString::from("task")));
-                        pending.push_front(PendingComp::Normal(OsString::from(tgid.to_string())));
-                        continue;
-                    }
-                }
-
-                current.push(&name);
-
-                if missing_intermediate {
-                    continue;
-                }
-
-                if is_proc_magic_symlink_path(&current) {
-                    symlink_depth += 1;
-                    if symlink_depth > MAX_SYMLINK_DEPTH {
-                        return ResolveOutcome::SymlinkLoop;
-                    }
-                    match fs::read_link(&current) {
-                        Ok(target) => match classify_proc_fd_target(&target) {
-                            FdTargetKind::NonFilesystemPseudo => {
-                                return ResolveOutcome::NonFilesystemPseudo;
-                            }
-                            FdTargetKind::FilesystemPath(real) => {
-                                if real.is_absolute() {
-                                    current = PathBuf::new();
-                                } else {
-                                    current.pop();
-                                }
-                                push_path_components_front(&real, &mut pending);
-                                continue;
-                            }
-                        },
-                        Err(e) => {
-                            return ResolveOutcome::ProcLinkReadError(format!(
-                                "failed to readlink {}: {e}",
-                                current.display()
-                            ));
-                        }
-                    }
-                }
-
-                if pending.is_empty() && !follow_final_symlinks {
-                    break;
-                }
-
-                match fs::symlink_metadata(&current) {
-                    Ok(meta) if meta.file_type().is_symlink() => {
-                        symlink_depth += 1;
-                        if symlink_depth > MAX_SYMLINK_DEPTH {
-                            return ResolveOutcome::SymlinkLoop;
-                        }
-                        match fs::read_link(&current) {
-                            Ok(target) => {
-                                staged_symlinks.push((current.clone(), target.clone()));
-                                if target.is_absolute() {
-                                    current = PathBuf::new();
-                                } else {
-                                    current.pop();
-                                }
-                                push_path_components_front(&target, &mut pending);
-                            }
-                            Err(_) => {
-                                missing_intermediate = true;
-                            }
-                        }
-                    }
-                    Ok(meta) => {
-                        if !pending.is_empty() && !meta.is_dir() {
-                            missing_intermediate = true;
-                        }
-                    }
-                    Err(_) => {
-                        if !pending.is_empty() {
-                            missing_intermediate = true;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    ResolveOutcome::Resolved {
-        path: current,
-        staged_symlinks,
-        missing_intermediate,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2043,6 +2618,7 @@ mod tests {
             daemon_socket_parent_dir: Some(root.join("runtime")),
             outer_path_entries: Vec::new(),
             allow_tier2: true,
+            private_jobserver_tokens: None,
         }
     }
 
@@ -3669,6 +4245,1210 @@ mod tests {
                 ObservedOutcome::Disqualified(DisqualificationReason::SideEffectOutsideOutDir(_))
             ),
             "Mutation on /proc/self/fd must still disqualify, got {mut_outcome:?}"
+        );
+    }
+
+    #[test]
+    fn immutable_meta_cache_caches_readonly_roots_and_skips_mutable_roots() {
+        let ws = Path::new("/opt/test-ws");
+        let mut cfg = base_test_config(ws);
+        cfg.manifest_dir = PathBuf::from("/opt/test-ws/crate");
+        cfg.out_dir = PathBuf::from("/opt/test-ws/target/release/build/foo/out");
+        cfg.rustc_sysroot = Some(PathBuf::from("/opt/test-sysroot"));
+        cfg.cargo_host_target_lib_dirs = vec![PathBuf::from("/opt/test-ws/target/release/deps")];
+        cfg.relocatable_dep_roots = vec![(
+            "DEP_FOO_ROOT".to_string(),
+            PathBuf::from("/opt/test-dep-root"),
+        )];
+        let state = ObserverState::new(&cfg, PathBuf::from("/opt/test-ws/private_tmp"));
+
+        assert!(state.is_cacheable_immutable_path(Path::new("/")));
+        assert!(state.is_cacheable_immutable_path(Path::new("/usr/include/stdio.h")));
+        assert!(state.is_cacheable_immutable_path(Path::new("/opt/test-sysroot/lib/libstd.so")));
+        assert!(state.is_cacheable_immutable_path(Path::new("/opt/test-dep-root/include/foo.h")));
+        assert!(state.is_cacheable_immutable_path(Path::new("/opt/test-ws/config/shardc.toml")));
+        assert!(state.is_cacheable_immutable_path(Path::new("/opt/test-ws/crate/build.rs")));
+        assert!(state.is_cacheable_immutable_path(Path::new("/opt/test-ws/target/release/build/foo")));
+        assert!(state.is_cacheable_immutable_path(Path::new("/opt/test-ws")));
+
+        assert!(!state.is_cacheable_immutable_path(Path::new(
+            "/opt/test-ws/target/release/build/foo/out/generated.rs"
+        )));
+        assert!(!state.is_cacheable_immutable_path(Path::new("/opt/test-ws/private_tmp/scratch")));
+        assert!(!state.is_cacheable_immutable_path(Path::new(
+            "/opt/test-ws/target/release/deps/libfoo.rlib"
+        )));
+        assert!(!state.is_cacheable_immutable_path(Path::new("/opt/test-ws/data/foo")));
+        assert!(!state.is_cacheable_immutable_path(Path::new("/opt/test-ws/data/client/staging/x")));
+        assert!(!state.is_cacheable_immutable_path(Path::new("/opt/test-ws/runtime/daemon.sock")));
+        assert!(!state.is_cacheable_immutable_path(Path::new("/proc/self/status")));
+        assert!(!state.is_cacheable_immutable_path(Path::new("/sys/devices/system/cpu/online")));
+        assert!(!state.is_cacheable_immutable_path(Path::new("/tmp/foo")));
+        assert!(!state.is_cacheable_immutable_path(Path::new("/var/tmp/bar")));
+        assert!(!state.is_cacheable_immutable_path(Path::new("/dev/null")));
+        assert!(!state.is_cacheable_immutable_path(Path::new("/run/udev/data")));
+
+        // Nested overlap: mutable roots nested inside `manifest_dir`, `/usr`, `/etc`, or
+        // `shardc_rw_dirs` (including strict ancestors inside `shardc_rw_dirs`) must still
+        // return `false`, while sibling paths in `manifest_dir` return `true`.
+        let mut nested_cfg = base_test_config(ws);
+        nested_cfg.manifest_dir = PathBuf::from("/usr/local/src/crate");
+        nested_cfg.out_dir = PathBuf::from("/usr/local/src/crate/target/out");
+        nested_cfg.daemon_socket_path = Some(PathBuf::from("/etc/shardc/daemon.sock"));
+        nested_cfg.shardc_rw_dirs = vec![PathBuf::from("/opt/rw")];
+        let nested_state = ObserverState::new(
+            &nested_cfg,
+            PathBuf::from("/opt/rw/nested/private_tmp"),
+        );
+        assert!(nested_state.is_cacheable_immutable_path(Path::new("/usr/include/stdio.h")));
+        assert!(nested_state.is_cacheable_immutable_path(Path::new(
+            "/usr/local/src/crate/src/lib.rs"
+        )));
+        assert!(!nested_state.is_cacheable_immutable_path(Path::new(
+            "/usr/local/src/crate/target/out/generated.rs"
+        )));
+        assert!(!nested_state.is_cacheable_immutable_path(Path::new("/etc/shardc/daemon.sock")));
+        assert!(!nested_state.is_cacheable_immutable_path(Path::new("/opt/rw/nested")));
+    }
+
+    #[test]
+    fn immutable_meta_cache_preserved_on_allowed_mutations_and_cleared_on_disqualification() {
+        let td = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        assert!(
+            !td.path().starts_with("/tmp"),
+            "tempdir_in(current_dir) must not live under /tmp: {}",
+            td.path().display()
+        );
+        let root = td.path();
+        let dep_root = root.join("dep_root");
+        let real_dir = dep_root.join("real_dir");
+        fs::create_dir_all(&real_dir).unwrap();
+        let target_file = real_dir.join("header.h");
+        fs::write(&target_file, b"// ok\n").unwrap();
+        let link_dir = dep_root.join("link_dir");
+        symlink("real_dir", &link_dir).unwrap();
+
+        let priv_tmp = root.join("priv");
+        fs::create_dir_all(&priv_tmp).unwrap();
+        let mut cfg = base_test_config(root);
+        fs::create_dir_all(&cfg.manifest_dir).unwrap();
+        fs::create_dir_all(&cfg.out_dir).unwrap();
+        cfg.relocatable_dep_roots = vec![("DEP_TEST_ROOT".to_string(), dep_root.clone())];
+
+        let query_path = link_dir.join("header.h");
+
+        // 1. First resolve populates `immutable_meta_cache` and stages symlink.
+        let mut state = ObserverState::new(&cfg, priv_tmp.clone());
+        let (path1, staged1, missing1) =
+            match state.resolve_path_components(1, 1, &query_path, true) {
+                ResolveOutcome::Resolved {
+                    path,
+                    staged_symlinks,
+                    missing_intermediate,
+                    ..
+                } => (path, staged_symlinks, missing_intermediate),
+                other => panic!("unexpected resolve outcome: {other:?}"),
+            };
+        assert!(!missing1);
+        assert!(staged1.iter().any(|(s, t)| s == &link_dir && t == Path::new("real_dir")));
+        assert!(state.immutable_meta_cache.contains_key(&dep_root));
+        assert!(state.immutable_meta_cache.contains_key(&link_dir));
+        assert!(state.immutable_meta_cache.contains_key(&target_file));
+
+        // 2. Second resolve hits `immutable_meta_cache` and produces identical path + staged symlinks.
+        let (path2, staged2, missing2) =
+            match state.resolve_path_components(1, 1, &query_path, true) {
+                ResolveOutcome::Resolved {
+                    path,
+                    staged_symlinks,
+                    missing_intermediate,
+                    ..
+                } => (path, staged_symlinks, missing_intermediate),
+                other => panic!("unexpected second resolve outcome: {other:?}"),
+            };
+        assert_eq!(path1, path2);
+        assert_eq!(staged1, staged2);
+        assert_eq!(missing1, missing2);
+
+        // 3. Allowed single mutation, dual-path mutation, and Unix socket bind inside `out_dir`
+        //    must preserve `immutable_meta_cache` without disqualifying.
+        state.observe_path_op_with_tty_ctx(
+            1,
+            1,
+            Path::new("/"),
+            &cfg.out_dir.join("generated.rs"),
+            AccessKind::Mutation {
+                follow_symlinks: false,
+            },
+            TtyPathContext::Other,
+            false,
+        );
+        assert!(!state.is_disqualified());
+        assert!(state.immutable_meta_cache.contains_key(&dep_root));
+        assert!(state.immutable_meta_cache.contains_key(&link_dir));
+        assert!(state.immutable_meta_cache.contains_key(&target_file));
+
+        state.observe_dual_path_mutation(
+            1,
+            1,
+            Path::new("/"),
+            &cfg.out_dir.join("a"),
+            false,
+            Path::new("/"),
+            &cfg.out_dir.join("b"),
+            true,
+        );
+        assert!(!state.is_disqualified());
+        assert!(state.immutable_meta_cache.contains_key(&dep_root));
+        assert!(state.immutable_meta_cache.contains_key(&link_dir));
+        assert!(state.immutable_meta_cache.contains_key(&target_file));
+
+        state.observe_socket_op(
+            1,
+            1,
+            "bind",
+            true,
+            Path::new("/"),
+            SocketEndpoint::UnixPath(cfg.out_dir.join("test.sock")),
+        );
+        assert!(!state.is_disqualified());
+        assert!(state.immutable_meta_cache.contains_key(&dep_root));
+        assert!(state.immutable_meta_cache.contains_key(&link_dir));
+        assert!(state.immutable_meta_cache.contains_key(&target_file));
+
+        // 4. Disallowed single mutation disqualifies and clears `immutable_meta_cache`.
+        state.observe_path_op_with_tty_ctx(
+            1,
+            1,
+            Path::new("/"),
+            &query_path,
+            AccessKind::Mutation {
+                follow_symlinks: false,
+            },
+            TtyPathContext::Other,
+            false,
+        );
+        assert!(state.is_disqualified());
+        assert!(
+            state.immutable_meta_cache.is_empty(),
+            "immutable_meta_cache must be empty after disqualifying AccessKind::Mutation"
+        );
+
+        // 5. Fresh `ObserverState` for disqualifying `observe_dual_path_mutation`.
+        let mut dual_state = ObserverState::new(&cfg, priv_tmp.clone());
+        assert!(matches!(
+            dual_state.resolve_path_components(1, 1, &query_path, true),
+            ResolveOutcome::Resolved { .. }
+        ));
+        assert!(!dual_state.immutable_meta_cache.is_empty());
+        dual_state.observe_dual_path_mutation(
+            1,
+            1,
+            Path::new("/"),
+            &query_path,
+            false,
+            Path::new("/"),
+            &link_dir.join("renamed.h"),
+            true,
+        );
+        assert!(dual_state.is_disqualified());
+        assert!(
+            dual_state.immutable_meta_cache.is_empty(),
+            "immutable_meta_cache must be empty after disqualifying observe_dual_path_mutation"
+        );
+
+        // 6. Fresh `ObserverState` for disqualifying `observe_socket_op(..., is_bind = true, ...)`.
+        let mut sock_state = ObserverState::new(&cfg, priv_tmp.clone());
+        assert!(matches!(
+            sock_state.resolve_path_components(1, 1, &query_path, true),
+            ResolveOutcome::Resolved { .. }
+        ));
+        assert!(!sock_state.immutable_meta_cache.is_empty());
+        sock_state.observe_socket_op(
+            1,
+            1,
+            "bind",
+            true,
+            Path::new("/"),
+            SocketEndpoint::UnixPath(link_dir.join("test.sock")),
+        );
+        assert!(sock_state.is_disqualified());
+        assert!(
+            sock_state.immutable_meta_cache.is_empty(),
+            "immutable_meta_cache must be empty after disqualifying observe_socket_op(is_bind = true)"
+        );
+
+        // 7. `/etc/ld.so.preload` and `/etc/malloc.conf` still follow Rule E even if `/etc`
+        //    is configured inside an unconditional exempt root (`shardc_readonly_paths`).
+        let mut etc_cfg = base_test_config(root);
+        etc_cfg.shardc_readonly_paths.push(PathBuf::from("/etc"));
+        etc_cfg.outer_path_entries = vec![PathBuf::from("/etc")];
+        let mut etc_state = ObserverState::new(&etc_cfg, priv_tmp);
+        assert_eq!(
+            etc_state.observe_path_op(
+                1,
+                1,
+                Path::new("/"),
+                Path::new("/etc/ld.so.preload"),
+                AccessKind::ReadOrStat {
+                    follow_symlinks: true,
+                },
+                false,
+                false,
+            ),
+            SyscallReply::Continue
+        );
+        if fs::metadata("/etc/ld.so.preload").is_ok() {
+            assert!(matches!(
+                etc_state.disqualified,
+                Some(DisqualificationReason::LdSoPreloadExists)
+            ));
+        } else {
+            assert!(!etc_state.is_disqualified());
+            assert!(
+                etc_state.path_probes.is_empty(),
+                "Rule E must return early for missing /etc/ld.so.preload before outer PATH probe recording"
+            );
+            if fs::metadata("/etc/malloc.conf").is_err() {
+                assert_eq!(
+                    etc_state.observe_path_op(
+                        1,
+                        1,
+                        Path::new("/"),
+                        Path::new("/etc/malloc.conf"),
+                        AccessKind::ReadOrStat {
+                            follow_symlinks: true,
+                        },
+                        false,
+                        false,
+                    ),
+                    SyscallReply::Continue
+                );
+                assert!(
+                    etc_state.path_probes.is_empty(),
+                    "Rule E must return early for missing /etc/malloc.conf before outer PATH probe recording"
+                );
+            }
+            // Control check: a different missing path under `/etc` skips Rule E and records the probe.
+            assert_eq!(
+                etc_state.observe_path_op(
+                    1,
+                    1,
+                    Path::new("/"),
+                    Path::new("/etc/shardc_nonexistent_rule_e_control"),
+                    AccessKind::ReadOrStat {
+                        follow_symlinks: true,
+                    },
+                    false,
+                    false,
+                ),
+                SyscallReply::Continue
+            );
+            assert!(!etc_state.path_probes.is_empty());
+        }
+    }
+
+    #[test]
+    fn immutable_read_fast_map_caches_clean_immutable_reads_and_skips_unsafe_cases() {
+        let td = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        assert!(
+            !td.path().starts_with("/tmp"),
+            "tempdir_in(current_dir) must not live under /tmp: {}",
+            td.path().display()
+        );
+        let root = fs::canonicalize(td.path()).unwrap();
+        let dep_root = root.join("dep_root");
+        let dep_sub = dep_root.join("sub");
+        fs::create_dir_all(&dep_sub).unwrap();
+        let header = dep_root.join("header.h");
+        fs::write(&header, b"// ok\n").unwrap();
+        let tool = dep_root.join("tool");
+        fs::write(&tool, b"#!/bin/sh\n").unwrap();
+
+        let priv_tmp = root.join("priv");
+        fs::create_dir_all(&priv_tmp).unwrap();
+        let mut cfg = base_test_config(&root);
+        fs::create_dir_all(&cfg.manifest_dir).unwrap();
+        fs::create_dir_all(&cfg.out_dir).unwrap();
+        cfg.relocatable_dep_roots = vec![("DEP_TEST_ROOT".to_string(), dep_root.clone())];
+
+        // 1. Clean absolute Tier-2 file read populates `immutable_read_fast_map` with
+        //    FAST_READ_FOLLOW (not FAST_READ_NOFOLLOW until a nofollow read runs), and
+        //    a second identical read hits the fast map with identical `external_obs`.
+        let mut state = ObserverState::new(&cfg, priv_tmp.clone());
+        assert!(state.out_dir_fd.is_some());
+        assert!(state.private_tmp_dir_fd.is_some());
+
+        assert_eq!(
+            state.observe_path_op_with_tty_ctx(
+                1,
+                1,
+                Path::new("/"),
+                &header,
+                AccessKind::ReadOrStat {
+                    follow_symlinks: true,
+                },
+                TtyPathContext::OpenReadOnly,
+                false,
+            ),
+            SyscallReply::Continue
+        );
+        assert_eq!(
+            state.immutable_read_fast_map.get(header.as_os_str()).copied(),
+            Some(FAST_READ_FOLLOW)
+        );
+        let obs_after_first = state.external_obs.clone();
+        assert!(!obs_after_first.is_empty());
+
+        assert_eq!(
+            state.observe_path_op_with_tty_ctx(
+                1,
+                1,
+                Path::new("/"),
+                &header,
+                AccessKind::ReadOrStat {
+                    follow_symlinks: true,
+                },
+                TtyPathContext::OpenReadOnly,
+                false,
+            ),
+            SyscallReply::Continue
+        );
+        assert_eq!(state.external_obs, obs_after_first);
+
+        // Nofollow read adds FAST_READ_NOFOLLOW bit.
+        assert_eq!(
+            state.observe_path_op_with_tty_ctx(
+                1,
+                1,
+                Path::new("/"),
+                &header,
+                AccessKind::ReadOrStat {
+                    follow_symlinks: false,
+                },
+                TtyPathContext::MetadataProbe,
+                false,
+            ),
+            SyscallReply::Continue
+        );
+        assert_eq!(
+            state.immutable_read_fast_map.get(header.as_os_str()).copied(),
+            Some(FAST_READ_FOLLOW | FAST_READ_NOFOLLOW)
+        );
+
+        // 2. Trailing-slash / `/.` symlink dereference regression test.
+        let outside_file = root.join("outside.txt");
+        fs::write(&outside_file, b"outside").unwrap();
+        let escape_link = cfg.manifest_dir.join("escape_link");
+        symlink(&outside_file, &escape_link).unwrap();
+
+        let mut tier1_cfg = cfg.clone();
+        tier1_cfg.allow_tier2 = false;
+
+        let mut state_a = ObserverState::new(&tier1_cfg, priv_tmp.clone());
+        assert_eq!(
+            state_a.observe_path_op_with_tty_ctx(
+                1,
+                1,
+                Path::new("/"),
+                &escape_link,
+                AccessKind::ReadOrStat {
+                    follow_symlinks: false,
+                },
+                TtyPathContext::MetadataProbe,
+                false,
+            ),
+            SyscallReply::Continue
+        );
+        assert!(!state_a.is_disqualified());
+        assert_eq!(
+            state_a
+                .immutable_read_fast_map
+                .get(escape_link.as_os_str())
+                .copied(),
+            Some(FAST_READ_NOFOLLOW)
+        );
+
+        let escape_trailing_slash = PathBuf::from(format!("{}/", escape_link.display()));
+        state_a.observe_path_op_with_tty_ctx(
+            1,
+            1,
+            Path::new("/"),
+            &escape_trailing_slash,
+            AccessKind::ReadOrStat {
+                follow_symlinks: false,
+            },
+            TtyPathContext::MetadataProbe,
+            false,
+        );
+        assert!(matches!(
+            state_a.disqualified,
+            Some(DisqualificationReason::ExternalDependencyInTier1Only(_))
+        ));
+
+        let mut state_b = ObserverState::new(&tier1_cfg, priv_tmp.clone());
+        assert_eq!(
+            state_b.observe_path_op_with_tty_ctx(
+                1,
+                1,
+                Path::new("/"),
+                &escape_link,
+                AccessKind::ReadOrStat {
+                    follow_symlinks: false,
+                },
+                TtyPathContext::MetadataProbe,
+                false,
+            ),
+            SyscallReply::Continue
+        );
+        assert!(!state_b.is_disqualified());
+        let escape_trailing_dot = PathBuf::from(format!("{}/.", escape_link.display()));
+        state_b.observe_path_op_with_tty_ctx(
+            1,
+            1,
+            Path::new("/"),
+            &escape_trailing_dot,
+            AccessKind::ReadOrStat {
+                follow_symlinks: false,
+            },
+            TtyPathContext::MetadataProbe,
+            false,
+        );
+        assert!(matches!(
+            state_b.disqualified,
+            Some(DisqualificationReason::ExternalDependencyInTier1Only(_))
+        ));
+
+        // 3. Cases that must NOT be cached in `immutable_read_fast_map`:
+        // 3a. Relative and non-clean (`..` / `//`) paths.
+        let non_clean_parent = dep_root.join("sub/../sub");
+        let non_clean_slash = PathBuf::from(format!("{}//sub", dep_root.display()));
+        let mut skip_state = ObserverState::new(&cfg, priv_tmp.clone());
+        skip_state.observe_path_op_with_tty_ctx(
+            1,
+            1,
+            &dep_root,
+            Path::new("sub"),
+            AccessKind::ReadOrStat {
+                follow_symlinks: true,
+            },
+            TtyPathContext::OpenReadOnly,
+            false,
+        );
+        skip_state.observe_path_op_with_tty_ctx(
+            1,
+            1,
+            Path::new("/"),
+            &non_clean_parent,
+            AccessKind::ReadOrStat {
+                follow_symlinks: true,
+            },
+            TtyPathContext::OpenReadOnly,
+            false,
+        );
+        skip_state.observe_path_op_with_tty_ctx(
+            1,
+            1,
+            Path::new("/"),
+            &non_clean_slash,
+            AccessKind::ReadOrStat {
+                follow_symlinks: true,
+            },
+            TtyPathContext::OpenReadOnly,
+            false,
+        );
+        assert!(skip_state.immutable_read_fast_map.is_empty());
+
+        // 3b. `is_rustc_process(tgid) == true`.
+        skip_state.note_process_is_rustc(77, true);
+        skip_state.observe_path_op_with_tty_ctx(
+            77,
+            77,
+            Path::new("/"),
+            &header,
+            AccessKind::ReadOrStat {
+                follow_symlinks: true,
+            },
+            TtyPathContext::OpenReadOnly,
+            false,
+        );
+        assert!(!skip_state.immutable_read_fast_map.contains_key(header.as_os_str()));
+
+        // 3c. `raw_path` matches `abs_outer_path_prefix` (even when `modified_path_tgids` contains `tgid`).
+        let mut outer_cfg = cfg.clone();
+        outer_cfg.outer_path_entries = vec![dep_root.clone()];
+        let mut outer_state = ObserverState::new(&outer_cfg, priv_tmp.clone());
+        outer_state.observe_exec(
+            55,
+            55,
+            Path::new("/"),
+            &cfg.real_binary_path,
+            None,
+            Some("/other"),
+        );
+        assert!(outer_state.modified_path_tgids.contains(&55));
+        outer_state.observe_path_op_with_tty_ctx(
+            55,
+            55,
+            Path::new("/"),
+            &tool,
+            AccessKind::ReadOrStat {
+                follow_symlinks: true,
+            },
+            TtyPathContext::OpenReadOnly,
+            false,
+        );
+        assert!(!outer_state.is_disqualified());
+        assert!(
+            !outer_state
+                .immutable_read_fast_map
+                .contains_key(tool.as_os_str())
+        );
+
+        // 3d. Path traverses a symlink inside `out_dir` (`all_components_immutable == false`),
+        //     even if the resolved target itself is under an immutable `dep_root`.
+        let out_to_dep = cfg.out_dir.join("sym_to_dep");
+        symlink(&dep_root, &out_to_dep).unwrap();
+        let via_out_sym = out_to_dep.join("header.h");
+        skip_state.observe_path_op_with_tty_ctx(
+            1,
+            1,
+            Path::new("/"),
+            &via_out_sym,
+            AccessKind::ReadOrStat {
+                follow_symlinks: true,
+            },
+            TtyPathContext::OpenReadOnly,
+            false,
+        );
+        assert!(
+            !skip_state
+                .immutable_read_fast_map
+                .contains_key(via_out_sym.as_os_str())
+        );
+
+        // 3e. `/dev/tty`, `<manifest_dir>/.git` (ENOENT), `/etc/ld.so.preload`, `/etc/malloc.conf`.
+        let manifest_git = cfg.manifest_dir.join(".git");
+        skip_state.observe_path_op_with_tty_ctx(
+            1,
+            1,
+            Path::new("/"),
+            &manifest_git,
+            AccessKind::ReadOrStat {
+                follow_symlinks: false,
+            },
+            TtyPathContext::MetadataProbe,
+            false,
+        );
+        assert!(
+            !skip_state
+                .immutable_read_fast_map
+                .contains_key(manifest_git.as_os_str())
+        );
+
+        skip_state.observe_path_op_with_tty_ctx(
+            1,
+            1,
+            Path::new("/"),
+            Path::new("/dev/tty"),
+            AccessKind::ReadOrStat {
+                follow_symlinks: true,
+            },
+            TtyPathContext::MetadataProbe,
+            false,
+        );
+        assert!(
+            !skip_state
+                .immutable_read_fast_map
+                .contains_key(OsStr::new("/dev/tty"))
+        );
+
+        let mut etc_cfg = cfg.clone();
+        etc_cfg.shardc_readonly_paths.push(PathBuf::from("/etc"));
+        let mut etc_state = ObserverState::new(&etc_cfg, priv_tmp.clone());
+        if fs::metadata("/etc/ld.so.preload").is_err() {
+            etc_state.observe_path_op_with_tty_ctx(
+                1,
+                1,
+                Path::new("/"),
+                Path::new("/etc/ld.so.preload"),
+                AccessKind::ReadOrStat {
+                    follow_symlinks: true,
+                },
+                TtyPathContext::OpenReadOnly,
+                false,
+            );
+            assert!(
+                !etc_state
+                    .immutable_read_fast_map
+                    .contains_key(OsStr::new("/etc/ld.so.preload"))
+            );
+        }
+        if fs::metadata("/etc/malloc.conf").is_err() {
+            etc_state.observe_path_op_with_tty_ctx(
+                1,
+                1,
+                Path::new("/"),
+                Path::new("/etc/malloc.conf"),
+                AccessKind::ReadOrStat {
+                    follow_symlinks: true,
+                },
+                TtyPathContext::OpenReadOnly,
+                false,
+            );
+            assert!(
+                !etc_state
+                    .immutable_read_fast_map
+                    .contains_key(OsStr::new("/etc/malloc.conf"))
+            );
+        }
+
+        // 4. `disqualify(...)` clears `immutable_read_fast_map`, `out_dir_fd`, and `private_tmp_dir_fd`.
+        assert!(!state.immutable_read_fast_map.is_empty());
+        assert!(state.out_dir_fd.is_some());
+        assert!(state.private_tmp_dir_fd.is_some());
+        state.disqualify(DisqualificationReason::NonZeroExit(1));
+        assert!(state.immutable_read_fast_map.is_empty());
+        assert!(state.out_dir_fd.is_none());
+        assert!(state.private_tmp_dir_fd.is_none());
+    }
+
+    #[test]
+    fn openat2_scratch_fastpath_allows_clean_paths_and_falls_back_on_symlinks_and_root_replacement() {
+        let td = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let root = fs::canonicalize(td.path()).unwrap();
+        let priv_tmp = root.join("priv");
+        fs::create_dir_all(&priv_tmp).unwrap();
+
+        let mut cfg = base_test_config(&root);
+        cfg.allow_tier2 = false;
+        fs::create_dir_all(&cfg.manifest_dir).unwrap();
+        let sub_dir = cfg.out_dir.join("sub");
+        fs::create_dir_all(&sub_dir).unwrap();
+        let header = sub_dir.join("header.h");
+        fs::write(&header, b"// ok\n").unwrap();
+
+        let escape_sym = sub_dir.join("escape");
+        symlink("/etc/passwd", &escape_sym).unwrap();
+        let link_dir = cfg.out_dir.join("link_dir");
+        symlink("/etc", &link_dir).unwrap();
+        let dangling = cfg.out_dir.join("dangling");
+        symlink("/nonexistent_outside", &dangling).unwrap();
+
+        // 1. Direct `verify_rel_beneath_no_symlinks` checks.
+        let state = ObserverState::new(&cfg, priv_tmp.clone());
+        let out_fd = state
+            .out_dir_fd
+            .as_ref()
+            .expect("canonicalized out_dir should open out_dir_fd")
+            .as_raw_fd();
+        assert!(verify_rel_beneath_no_symlinks(out_fd, Path::new("sub/header.h")));
+        assert!(verify_rel_beneath_no_symlinks(out_fd, Path::new("sub/missing.h")));
+        assert!(!verify_rel_beneath_no_symlinks(
+            out_fd,
+            Path::new("sub/missing_dir/file.h")
+        ));
+        assert!(!verify_rel_beneath_no_symlinks(out_fd, Path::new("sub/escape")));
+        assert!(!verify_rel_beneath_no_symlinks(
+            out_fd,
+            Path::new("link_dir/passwd")
+        ));
+        assert!(!verify_rel_beneath_no_symlinks(out_fd, Path::new("dangling")));
+
+        // 2. Clean path and missing leaf in existing dir succeed via openat2 fast-path.
+        let mut clean_state = ObserverState::new(&cfg, priv_tmp.clone());
+        assert_eq!(
+            clean_state.observe_path_op_with_tty_ctx(
+                1,
+                1,
+                Path::new("/"),
+                &header,
+                AccessKind::ReadOrStat {
+                    follow_symlinks: true,
+                },
+                TtyPathContext::OpenReadOnly,
+                false,
+            ),
+            SyscallReply::Continue
+        );
+        assert!(!clean_state.is_disqualified());
+        assert_eq!(
+            clean_state.observe_path_op_with_tty_ctx(
+                1,
+                1,
+                Path::new("/"),
+                &sub_dir.join("missing.h"),
+                AccessKind::ReadOrStat {
+                    follow_symlinks: true,
+                },
+                TtyPathContext::MetadataProbe,
+                false,
+            ),
+            SyscallReply::Continue
+        );
+        assert!(!clean_state.is_disqualified());
+
+        // 3. Symlink leaf and symlink dir fall back to `resolve_path_components` and disqualify in Tier-1.
+        let mut sym_leaf_state = ObserverState::new(&cfg, priv_tmp.clone());
+        sym_leaf_state.observe_path_op_with_tty_ctx(
+            1,
+            1,
+            Path::new("/"),
+            &escape_sym,
+            AccessKind::ReadOrStat {
+                follow_symlinks: true,
+            },
+            TtyPathContext::OpenReadOnly,
+            false,
+        );
+        assert!(matches!(
+            sym_leaf_state.disqualified,
+            Some(DisqualificationReason::ExternalDependencyInTier1Only(_))
+        ));
+
+        let mut sym_dir_state = ObserverState::new(&cfg, priv_tmp.clone());
+        sym_dir_state.observe_path_op_with_tty_ctx(
+            1,
+            1,
+            Path::new("/"),
+            &link_dir.join("passwd"),
+            AccessKind::ReadOrStat {
+                follow_symlinks: true,
+            },
+            TtyPathContext::OpenReadOnly,
+            false,
+        );
+        assert!(matches!(
+            sym_dir_state.disqualified,
+            Some(DisqualificationReason::ExternalDependencyInTier1Only(_))
+        ));
+
+        // 4. `..` (`path_has_parent_dir == true`) bypasses `openat2` and falls back.
+        let mut parent_dir_state = ObserverState::new(&cfg, priv_tmp.clone());
+        parent_dir_state.observe_path_op_with_tty_ctx(
+            1,
+            1,
+            Path::new("/"),
+            &cfg.out_dir.join("link_dir/../sub/header.h"),
+            AccessKind::ReadOrStat {
+                follow_symlinks: true,
+            },
+            TtyPathContext::OpenReadOnly,
+            false,
+        );
+        assert!(matches!(
+            parent_dir_state.disqualified,
+            Some(DisqualificationReason::ExternalDependencyInTier1Only(_))
+        ));
+
+        // 5. `AccessKind::Exec` inside `out_dir` bypasses `openat2`.
+        assert_eq!(
+            clean_state.observe_path_op_with_tty_ctx(
+                1,
+                1,
+                Path::new("/"),
+                &header,
+                AccessKind::Exec,
+                TtyPathContext::Other,
+                false,
+            ),
+            SyscallReply::Continue
+        );
+        assert!(!clean_state.is_disqualified());
+
+        let bypass_root = root.join("exec_bypass_case");
+        let mut bypass_cfg = base_test_config(&bypass_root);
+        bypass_cfg.allow_tier2 = false;
+        let bypass_priv = bypass_root.join("priv");
+        fs::create_dir_all(&bypass_cfg.manifest_dir).unwrap();
+        fs::create_dir_all(&bypass_cfg.out_dir).unwrap();
+        fs::create_dir_all(&bypass_priv).unwrap();
+        fs::write(bypass_cfg.out_dir.join("passwd"), b"inside").unwrap();
+        let mut bypass_state = ObserverState::new(&bypass_cfg, bypass_priv);
+        assert!(bypass_state.out_dir_fd.is_some());
+        // Swap `out_dir` on disk behind the cached fd to verify `AccessKind::Exec`
+        // bypasses `out_dir_fd` and resolves from `/`.
+        fs::rename(&bypass_cfg.out_dir, bypass_root.join("old_out_dir")).unwrap();
+        symlink("/etc", &bypass_cfg.out_dir).unwrap();
+        bypass_state.observe_path_op_with_tty_ctx(
+            1,
+            1,
+            Path::new("/"),
+            &bypass_cfg.out_dir.join("passwd"),
+            AccessKind::Exec,
+            TtyPathContext::Other,
+            false,
+        );
+        assert!(matches!(
+            bypass_state.disqualified,
+            Some(DisqualificationReason::ExternalDependencyInTier1Only(_))
+        ));
+
+        // 6. Root replacement regression test (dual-path rename + single-path rmdir).
+        let mut replace_state = ObserverState::new(&cfg, priv_tmp.clone());
+        assert!(replace_state.out_dir_fd.is_some());
+        let old_out = priv_tmp.join("old_out");
+        replace_state.observe_dual_path_mutation(
+            1,
+            1,
+            Path::new("/"),
+            &cfg.out_dir,
+            false,
+            Path::new("/"),
+            &old_out,
+            true,
+        );
+        assert!(!replace_state.is_disqualified());
+        assert!(replace_state.out_dir_fd.is_none());
+        fs::rename(&cfg.out_dir, &old_out).unwrap();
+        symlink("/etc", &cfg.out_dir).unwrap();
+
+        replace_state.observe_path_op_with_tty_ctx(
+            1,
+            1,
+            Path::new("/"),
+            &cfg.out_dir.join("passwd"),
+            AccessKind::ReadOrStat {
+                follow_symlinks: true,
+            },
+            TtyPathContext::OpenReadOnly,
+            false,
+        );
+        assert!(matches!(
+            replace_state.disqualified,
+            Some(DisqualificationReason::ExternalDependencyInTier1Only(_))
+        ));
+
+        // Restore real directory for single-path mutation invalidation test.
+        fs::remove_file(&cfg.out_dir).unwrap();
+        fs::rename(&old_out, &cfg.out_dir).unwrap();
+        let mut rmdir_state = ObserverState::new(&cfg, priv_tmp.clone());
+        assert!(rmdir_state.out_dir_fd.is_some());
+        rmdir_state.observe_path_op_with_tty_ctx(
+            1,
+            1,
+            Path::new("/"),
+            &cfg.out_dir,
+            AccessKind::Mutation {
+                follow_symlinks: false,
+            },
+            TtyPathContext::Other,
+            false,
+        );
+        assert!(!rmdir_state.is_disqualified());
+        assert!(rmdir_state.out_dir_fd.is_none());
+
+        // 7. `.git` inside `out_dir` regression test.
+        let mut git_cfg = cfg.clone();
+        git_cfg.manifest_dir = cfg.out_dir.join("nested_manifest");
+        fs::create_dir_all(git_cfg.manifest_dir.join(".git")).unwrap();
+        let mut git_state = ObserverState::new(&git_cfg, priv_tmp);
+        git_state.observe_path_op_with_tty_ctx(
+            1,
+            1,
+            Path::new("/"),
+            &git_cfg.manifest_dir.join(".git"),
+            AccessKind::ReadOrStat {
+                follow_symlinks: false,
+            },
+            TtyPathContext::MetadataProbe,
+            false,
+        );
+        assert!(matches!(
+            git_state.disqualified,
+            Some(DisqualificationReason::VcsOrNestedCargo(_))
+        ));
+    }
+
+    #[test]
+    fn try_fast_observe_path_op_hits_immutable_map_and_readonly_scratch_and_skips_mutations() {
+        let td = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let root = fs::canonicalize(td.path()).unwrap();
+        let priv_tmp = root.join("priv");
+        fs::create_dir_all(&priv_tmp).unwrap();
+
+        let dep_root = root.join("dep_root");
+        fs::create_dir_all(&dep_root).unwrap();
+        let immut_cached = dep_root.join("cached.h");
+        let immut_uncached = dep_root.join("uncached.h");
+        fs::write(&immut_cached, b"// cached\n").unwrap();
+        fs::write(&immut_uncached, b"// uncached\n").unwrap();
+
+        let mut cfg = base_test_config(&root);
+        fs::create_dir_all(&cfg.manifest_dir).unwrap();
+        let out_sub = cfg.out_dir.join("sub");
+        fs::create_dir_all(&out_sub).unwrap();
+        let out_file = out_sub.join("out.h");
+        fs::write(&out_file, b"// out\n").unwrap();
+        let out_sym = out_sub.join("sym");
+        symlink("/etc/passwd", &out_sym).unwrap();
+        cfg.relocatable_dep_roots = vec![("DEP_TEST_ROOT".to_string(), dep_root)];
+
+        let mut state = ObserverState::new(&cfg, priv_tmp);
+        assert!(state.out_dir_fd.is_some());
+
+        // Populate `immutable_read_fast_map` for `immut_cached`.
+        assert_eq!(
+            state.observe_path_op_with_tty_ctx(
+                1,
+                1,
+                Path::new("/"),
+                &immut_cached,
+                AccessKind::ReadOrStat {
+                    follow_symlinks: true,
+                },
+                TtyPathContext::OpenReadOnly,
+                false,
+            ),
+            SyscallReply::Continue
+        );
+        assert_eq!(state.notifications_handled.load(Ordering::Relaxed), 1);
+
+        // Cached immutable read hits and increments `notifications_handled`.
+        assert_eq!(
+            state.try_fast_observe_path_op(
+                1,
+                Path::new("/"),
+                &immut_cached,
+                AccessKind::ReadOrStat {
+                    follow_symlinks: true,
+                },
+                false,
+            ),
+            Some(SyscallReply::Continue)
+        );
+        assert_eq!(state.notifications_handled.load(Ordering::Relaxed), 2);
+
+        // Uncached immutable read misses without incrementing `notifications_handled`.
+        assert_eq!(
+            state.try_fast_observe_path_op(
+                1,
+                Path::new("/"),
+                &immut_uncached,
+                AccessKind::ReadOrStat {
+                    follow_symlinks: true,
+                },
+                false,
+            ),
+            None
+        );
+        assert_eq!(state.notifications_handled.load(Ordering::Relaxed), 2);
+
+        // Clean `ReadOrStat` and `DirListing` under `out_dir` hit and increment `notifications_handled`.
+        assert_eq!(
+            state.try_fast_observe_path_op(
+                1,
+                Path::new("/"),
+                &out_file,
+                AccessKind::ReadOrStat {
+                    follow_symlinks: true,
+                },
+                false,
+            ),
+            Some(SyscallReply::Continue)
+        );
+        assert_eq!(state.notifications_handled.load(Ordering::Relaxed), 3);
+
+        assert_eq!(
+            state.try_fast_observe_path_op(
+                1,
+                Path::new("/"),
+                &out_sub,
+                AccessKind::DirListing,
+                false,
+            ),
+            Some(SyscallReply::Continue)
+        );
+        assert_eq!(state.notifications_handled.load(Ordering::Relaxed), 4);
+
+        // `AccessKind::Mutation` under `out_dir` misses.
+        assert_eq!(
+            state.try_fast_observe_path_op(
+                1,
+                Path::new("/"),
+                &out_file,
+                AccessKind::Mutation {
+                    follow_symlinks: true,
+                },
+                false,
+            ),
+            None
+        );
+        assert_eq!(state.notifications_handled.load(Ordering::Relaxed), 4);
+
+        // `AccessKind::Exec` under `out_dir` misses.
+        assert_eq!(
+            state.try_fast_observe_path_op(
+                1,
+                Path::new("/"),
+                &out_file,
+                AccessKind::Exec,
+                false,
+            ),
+            None
+        );
+        assert_eq!(state.notifications_handled.load(Ordering::Relaxed), 4);
+
+        // Symlink inside `out_dir` misses.
+        assert_eq!(
+            state.try_fast_observe_path_op(
+                1,
+                Path::new("/"),
+                &out_sym,
+                AccessKind::ReadOrStat {
+                    follow_symlinks: true,
+                },
+                false,
+            ),
+            None
+        );
+        assert_eq!(state.notifications_handled.load(Ordering::Relaxed), 4);
+
+        // `is_rustc_process(tgid) == true` misses on cached immutable read.
+        state.note_process_is_rustc(77, true);
+        assert_eq!(
+            state.try_fast_observe_path_op(
+                77,
+                Path::new("/"),
+                &immut_cached,
+                AccessKind::ReadOrStat {
+                    follow_symlinks: true,
+                },
+                false,
+            ),
+            None
+        );
+        assert_eq!(state.notifications_handled.load(Ordering::Relaxed), 4);
+
+        // `restricted_openat2_resolve == true` misses.
+        assert_eq!(
+            state.try_fast_observe_path_op(
+                1,
+                Path::new("/"),
+                &immut_cached,
+                AccessKind::ReadOrStat {
+                    follow_symlinks: true,
+                },
+                true,
+            ),
+            None
+        );
+        assert_eq!(
+            state.try_fast_observe_path_op(
+                1,
+                Path::new("/"),
+                &out_file,
+                AccessKind::ReadOrStat {
+                    follow_symlinks: true,
+                },
+                true,
+            ),
+            None
+        );
+        assert_eq!(state.notifications_handled.load(Ordering::Relaxed), 4);
+
+        // Disqualified state returns `Some(Continue)` without incrementing `notifications_handled`.
+        state.disqualify(DisqualificationReason::NonZeroExit(1));
+        assert_eq!(
+            state.try_fast_observe_path_op(
+                1,
+                Path::new("/"),
+                &out_file,
+                AccessKind::ReadOrStat {
+                    follow_symlinks: true,
+                },
+                false,
+            ),
+            Some(SyscallReply::Continue)
+        );
+        assert_eq!(state.notifications_handled.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn immutable_exec_cache_caches_manifest_scripts_skips_mutable_out_dir_and_clears_on_disqualify()
+    {
+        let td = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        assert!(
+            !td.path().starts_with("/tmp"),
+            "tempdir_in(current_dir) must not live under /tmp: {}",
+            td.path().display()
+        );
+        let root = fs::canonicalize(td.path()).unwrap();
+        let priv_tmp = root.join("priv");
+        fs::create_dir_all(&priv_tmp).unwrap();
+        let cfg = base_test_config(&root);
+        fs::create_dir_all(&cfg.manifest_dir).unwrap();
+        fs::create_dir_all(&cfg.out_dir).unwrap();
+
+        let manifest_script = cfg.manifest_dir.join("helper.sh");
+        fs::write(&manifest_script, b"#!/bin/sh\necho hi\n").unwrap();
+        fs::set_permissions(&manifest_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let out_dir_script = cfg.out_dir.join("generated.sh");
+        fs::write(&out_dir_script, b"#!/bin/sh\necho hi\n").unwrap();
+        fs::set_permissions(&out_dir_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut state = ObserverState::new(&cfg, priv_tmp);
+
+        // 1. Executing immutable manifest script caches both the script and resolved `/bin/sh`.
+        state.observe_exec(
+            100,
+            100,
+            Path::new("/"),
+            &manifest_script,
+            Some(Path::new("/")),
+            None,
+        );
+        assert!(!state.is_disqualified());
+        let cached_manifest = state
+            .immutable_exec_cache
+            .get(&manifest_script)
+            .expect("manifest script must be cached in immutable_exec_cache");
+        assert!(cached_manifest.is_regular_file);
+        assert!(cached_manifest.is_executable);
+        assert_eq!(cached_manifest.shebang, Some(PathBuf::from("/bin/sh")));
+
+        let resolved_sh = fs::canonicalize("/bin/sh").unwrap();
+        let cached_sh = state
+            .immutable_exec_cache
+            .get(&resolved_sh)
+            .expect("resolved /bin/sh target must be cached in immutable_exec_cache");
+        assert!(cached_sh.is_regular_file);
+        assert!(cached_sh.is_executable);
+
+        // 2. Executing mutable OUT_DIR script must NOT cache the OUT_DIR script.
+        state.observe_exec(
+            101,
+            101,
+            Path::new("/"),
+            &out_dir_script,
+            Some(Path::new("/")),
+            None,
+        );
+        assert!(!state.is_disqualified());
+        assert!(
+            !state.immutable_exec_cache.contains_key(&out_dir_script),
+            "mutable out_dir script must never be cached"
+        );
+
+        // 3. Rewriting the OUT_DIR script to a forbidden shebang is observed live,
+        //    disqualifies with VcsOrNestedCargo, and clears `immutable_exec_cache`.
+        fs::write(&out_dir_script, b"#!/usr/bin/git\necho bad\n").unwrap();
+        state.observe_exec(
+            102,
+            102,
+            Path::new("/"),
+            &out_dir_script,
+            Some(Path::new("/")),
+            None,
+        );
+        assert!(matches!(
+            state.disqualified,
+            Some(DisqualificationReason::VcsOrNestedCargo(_))
+        ));
+        assert!(
+            state.immutable_exec_cache.is_empty(),
+            "immutable_exec_cache must be cleared on disqualification"
         );
     }
 }

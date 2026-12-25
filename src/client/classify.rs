@@ -496,23 +496,56 @@ fn extract_dag_context(args: &[String], cwd: &Path) -> (DagLocalContext, Option<
     )
 }
 
+fn is_cargo_hex_hash(s: &str) -> bool {
+    (8..=64).contains(&s.len())
+        && s.bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn extract_cargo_101_profile_root(hash_dir: &Path) -> Option<PathBuf> {
+    let hash_name = hash_dir.file_name()?.to_str()?;
+    if !is_cargo_hex_hash(hash_name) {
+        return None;
+    }
+    let pkg_dir = hash_dir.parent()?;
+    pkg_dir.file_name()?;
+    let build_dir = pkg_dir.parent()?;
+    if build_dir.file_name() != Some(std::ffi::OsStr::new("build")) {
+        return None;
+    }
+    let profile_root = build_dir.parent()?;
+    profile_root.parent()?;
+    Some(profile_root.to_path_buf())
+}
+
 /// Derives the Cargo profile target root from a `--out-dir` or `-L dependency=` directory.
-/// - Cargo 1.101+ new build-dir layout: `<profile_root>/build/<pkg>/<hex-hash>/out`
+/// - Cargo 1.101+ new build-dir layout: `<profile_root>/build/<pkg>/<hex-hash>` (and
+///   `.../out` or `.../build-script-*` leaf) -> `<profile_root>`.
+/// - Classic Cargo build-script layout: `<profile_root>/build/<pkg>-<hex-hash>`
 ///   (where `<hex-hash>` is 8..=64 lowercase ASCII hex digits) -> `<profile_root>`.
 /// - Classic Cargo layout: `<profile_root>/deps` (or `<profile_root>/examples`, etc.)
 ///   -> `out_dir.parent()`.
 /// Returns `None` if the derived path would be a filesystem root (no parent, e.g. `/` or `C:\`).
 pub(crate) fn derive_target_root_from_out_dir(out_dir: &Path) -> Option<PathBuf> {
-    if out_dir.file_name() == Some(std::ffi::OsStr::new("out"))
+    // Cargo 1.101+ build-dir layout: <profile_root>/build/<pkg>/<hex-hash>[/out|/build-script-*]
+    if out_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|leaf| leaf == "out" || leaf.starts_with("build-script-"))
         && let Some(hash_dir) = out_dir.parent()
-        && let Some(hash_name) = hash_dir.file_name().and_then(|s| s.to_str())
-        && (8..=64).contains(&hash_name.len())
-        && hash_name
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        && let Some(pkg_dir) = hash_dir.parent()
-        && pkg_dir.file_name().is_some()
-        && let Some(build_dir) = pkg_dir.parent()
+        && let Some(profile_root) = extract_cargo_101_profile_root(hash_dir)
+    {
+        return Some(profile_root);
+    }
+    if let Some(profile_root) = extract_cargo_101_profile_root(out_dir) {
+        return Some(profile_root);
+    }
+    // Classic Cargo build-script layout: <profile_root>/build/<pkg>-<hex-hash>
+    if let Some(dir_name) = out_dir.file_name().and_then(|s| s.to_str())
+        && let Some((pkg, hash)) = dir_name.rsplit_once('-')
+        && !pkg.is_empty()
+        && is_cargo_hex_hash(hash)
+        && let Some(build_dir) = out_dir.parent()
         && build_dir.file_name() == Some(std::ffi::OsStr::new("build"))
         && let Some(profile_root) = build_dir.parent()
         && profile_root.parent().is_some()
@@ -1911,9 +1944,6 @@ pub fn classify_driver_args_for_host_with_sysroot(
             if val.is_empty() {
                 local_only!("empty --crate-name");
             }
-            if val.starts_with("build_script_") {
-                local_only!("build script");
-            }
             if exclude_crates.iter().any(|c| c == val) {
                 local_only!("excluded crate");
             }
@@ -2590,6 +2620,12 @@ pub fn classify_driver_args_for_host_with_sysroot(
     }
 
     // Pass 3: Post-loop validation & emit/crate-type rules.
+    let is_build_script = crate_name
+        .as_deref()
+        .is_some_and(|n| n.starts_with("build_script_"));
+    if is_build_script && direct_externs.is_empty() {
+        local_only!("build script");
+    }
     let Some(input_rs_abs) = input_rs_abs else {
         local_only!("missing .rs input");
     };
@@ -2705,12 +2741,17 @@ pub fn classify_driver_args_for_host_with_sysroot(
             local_only!("missing bundling static library in target native search dirs");
         };
         let mut strip_indices = linker_only_codegen_indices;
-        let stripped_extra_filename = if crate_name.is_some() {
-            strip_indices.extend_from_slice(&extra_filename_indices);
-            last_extra_filename
-        } else {
-            None
-        };
+        let preserve_extra_filename_for_split_dwarf = (effective_target.contains("linux")
+            || (effective_target.is_empty() && cfg!(target_os = "linux")))
+            && debuginfo_enabled
+            && split_debuginfo.as_deref() == Some("unpacked");
+        let stripped_extra_filename =
+            if crate_name.is_some() && !preserve_extra_filename_for_split_dwarf {
+                strip_indices.extend_from_slice(&extra_filename_indices);
+                last_extra_filename
+            } else {
+                None
+            };
         normalized_args = strip_indices_and_remap(
             &normalized_args,
             &strip_indices,
@@ -2828,7 +2869,9 @@ pub fn classify_driver_args_for_host_with_sysroot(
         };
 
     let shardable_disqualify_reason = if is_compiled_emit && is_local_link_crate_type {
-        if matches!(explicit_codegen_units, Some(0 | 1)) {
+        if is_build_script {
+            Some("build script")
+        } else if matches!(explicit_codegen_units, Some(0 | 1)) {
             Some("cgu sharding disabled for codegen-units <= 1")
         } else if linker_plugin_lto {
             Some("cgu sharding unsupported with linker-plugin-lto")
@@ -2989,13 +3032,14 @@ pub fn classify_driver_args_for_host_with_sysroot(
             }
         }
 
-        let transparent_thinlto_eligible_args = matches!(
-            remote_link_kind,
-            RemoteLinkKind::Bin | RemoteLinkKind::Test
-        ) && crate::action_key::args_have_effective_thin_lto_only(
-            &normalized_args,
-        ) && (effective_target.is_empty()
-            || crate::dtlto_validate::SUPPORTED_DTLTO_TARGETS.contains(&effective_target));
+        let transparent_thinlto_eligible_args = !is_build_script
+            && matches!(
+                remote_link_kind,
+                RemoteLinkKind::Bin | RemoteLinkKind::Test
+            )
+            && crate::action_key::args_have_effective_thin_lto_only(&normalized_args)
+            && (effective_target.is_empty()
+                || crate::dtlto_validate::SUPPORTED_DTLTO_TARGETS.contains(&effective_target));
 
         let remote = ClassifiedRemote {
             input_rs_abs,
@@ -6042,6 +6086,154 @@ mod tests {
             }
             other => panic!("expected RemoteLinkable for bin, got {other:?}"),
         }
+
+        // 5. Linux rlib with debuginfo enabled + split-debuginfo=unpacked preserves `-C extra-filename`
+        //    and sets extra_filename == None, whereas debuginfo=0 or split-debuginfo=off strips it.
+        let unpacked_rlib_args = s(&[
+            "--target",
+            "x86_64-unknown-linux-gnu",
+            "--crate-name",
+            "foo",
+            "--crate-type",
+            "rlib",
+            "-C",
+            "debuginfo=2",
+            "-C",
+            "split-debuginfo=unpacked",
+            "-C",
+            "extra-filename=-abc123",
+            "src/lib.rs",
+        ]);
+        match classify_rustc_args(&unpacked_rlib_args, cwd, Some(cwd), None, None, &[]) {
+            Classification::RemoteEligible(remote) => {
+                assert_eq!(remote.extra_filename, None);
+                assert!(
+                    remote
+                        .normalized_args
+                        .windows(2)
+                        .any(|w| w == ["-C", "extra-filename=-abc123"]),
+                    "expected Linux unpacked rlib with debuginfo to preserve -C extra-filename: {:?}",
+                    remote.normalized_args
+                );
+            }
+            other => panic!("expected RemoteEligible for unpacked Linux rlib, got {other:?}"),
+        }
+
+        for extra_args in [
+            vec![
+                "--target",
+                "x86_64-unknown-linux-gnu",
+                "--crate-name",
+                "foo",
+                "--crate-type",
+                "rlib",
+                "-C",
+                "debuginfo=0",
+                "-C",
+                "split-debuginfo=unpacked",
+                "-C",
+                "extra-filename=-abc123",
+                "src/lib.rs",
+            ],
+            vec![
+                "--target",
+                "x86_64-unknown-linux-gnu",
+                "--crate-name",
+                "foo",
+                "--crate-type",
+                "rlib",
+                "-C",
+                "debuginfo=2",
+                "-C",
+                "split-debuginfo=off",
+                "-C",
+                "extra-filename=-abc123",
+                "src/lib.rs",
+            ],
+        ] {
+            let args_vec = s(&extra_args);
+            match classify_rustc_args(&args_vec, cwd, Some(cwd), None, None, &[]) {
+                Classification::RemoteEligible(remote) => {
+                    assert_eq!(remote.extra_filename.as_deref(), Some("-abc123"));
+                    assert!(
+                        !remote
+                            .normalized_args
+                            .iter()
+                            .any(|a| a.contains("extra-filename")),
+                        "expected -C extra-filename stripped for {extra_args:?}: {:?}",
+                        remote.normalized_args
+                    );
+                }
+                other => panic!("expected RemoteEligible for {extra_args:?}, got {other:?}"),
+            }
+        }
+
+        // 6. Linux metadata-only (`--emit=metadata,dep-info`) with debuginfo=2 + split-debuginfo=unpacked
+        //    still strips `-C extra-filename` and populates `extra_filename`.
+        let unpacked_meta_args = s(&[
+            "--target",
+            "x86_64-unknown-linux-gnu",
+            "--crate-name",
+            "foo",
+            "--emit=metadata,dep-info",
+            "-C",
+            "debuginfo=2",
+            "-C",
+            "split-debuginfo=unpacked",
+            "-C",
+            "extra-filename=-abc12345",
+            "src/lib.rs",
+        ]);
+        match classify_rustc_args(&unpacked_meta_args, cwd, Some(cwd), None, None, &[]) {
+            Classification::RemoteEligible(remote) => {
+                assert!(remote.is_metadata_only);
+                assert_eq!(remote.extra_filename.as_deref(), Some("-abc12345"));
+                assert!(
+                    !remote
+                        .normalized_args
+                        .iter()
+                        .any(|a| a.contains("extra-filename")),
+                    "expected Linux metadata-only unpacked to strip -C extra-filename: {:?}",
+                    remote.normalized_args
+                );
+            }
+            other => panic!("expected RemoteEligible for unpacked Linux metadata-only, got {other:?}"),
+        }
+
+        // 7. Native Linux host without `--target` (`default_target_triple = None`) with
+        //    debuginfo=2 + split-debuginfo=unpacked preserves `-C extra-filename` on `.rlib`.
+        if cfg!(target_os = "linux") {
+            let native_unpacked_rlib_args = s(&[
+                "--crate-name",
+                "foo",
+                "--crate-type",
+                "rlib",
+                "-C",
+                "debuginfo=2",
+                "-C",
+                "split-debuginfo=unpacked",
+                "-C",
+                "extra-filename=-native123",
+                "src/lib.rs",
+            ]);
+            match classify_rustc_args(&native_unpacked_rlib_args, cwd, Some(cwd), None, None, &[])
+            {
+                Classification::RemoteEligible(remote) => {
+                    assert_eq!(remote.extra_filename, None);
+                    assert!(
+                        remote
+                            .normalized_args
+                            .windows(2)
+                            .any(|w| w == ["-C", "extra-filename=-native123"]),
+                        "expected native Linux unpacked rlib without --target to preserve -C extra-filename: {:?}",
+                        remote.normalized_args
+                    );
+                }
+                other => {
+                    panic!("expected RemoteEligible for native unpacked Linux rlib, got {other:?}")
+                }
+            }
+        }
     }
 
     #[test]
@@ -7970,6 +8162,99 @@ mod tests {
                 );
             }
             other => panic!("expected RemoteLinkable, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn derive_target_root_from_out_dir_handles_classic_and_cargo_1_101_build_script_dirs() {
+        assert_eq!(
+            derive_target_root_from_out_dir(Path::new(
+                "/ws/target/release/build/foo-0123456789abcdef"
+            )),
+            Some(PathBuf::from("/ws/target/release"))
+        );
+        assert_eq!(
+            derive_target_root_from_out_dir(Path::new(
+                "/ws/target/release/build/foo/0123456789abcdef"
+            )),
+            Some(PathBuf::from("/ws/target/release"))
+        );
+        assert_eq!(
+            derive_target_root_from_out_dir(Path::new(
+                "/ws/target/release/build/foo/0123456789abcdef/build-script-build"
+            )),
+            Some(PathBuf::from("/ws/target/release"))
+        );
+        assert_eq!(
+            derive_target_root_from_out_dir(Path::new(
+                "/ws/target/release/build/foo/0123456789abcdef/out"
+            )),
+            Some(PathBuf::from("/ws/target/release"))
+        );
+        assert_eq!(
+            derive_target_root_from_out_dir(Path::new("/repo/build/deps")),
+            Some(PathBuf::from("/repo/build"))
+        );
+    }
+
+    #[test]
+    fn classify_build_script_zero_dep_stays_local_and_with_extern_is_remote_linkable() {
+        let dir = TempDir::new().unwrap();
+        let cwd = dir.path();
+        let profile_root = lexical_normalize(&cwd.join("target").join("release"));
+        let out_dir = profile_root.join("build").join("foo-0123456789abcdef");
+        let deps_dir = profile_root.join("deps");
+        let cc_rlib = deps_dir.join("libcc.rlib");
+
+        let out_dir_str = out_dir.to_string_lossy().into_owned();
+        let deps_flag = format!("dependency={}", deps_dir.display());
+        let extern_cc = format!("cc={}", cc_rlib.display());
+
+        let local_args = s(&[
+            "--crate-name",
+            "build_script_build",
+            "--crate-type",
+            "bin",
+            "--emit=dep-info,link",
+            "--out-dir",
+            &out_dir_str,
+            "-L",
+            &deps_flag,
+            "build.rs",
+        ]);
+        match classify_rustc_args(&local_args, cwd, Some(cwd), None, None, &[]) {
+            Classification::LocalOnly { reason, .. } => assert_eq!(reason, "build script"),
+            other => panic!("expected LocalOnly for 0-dep build script, got {other:?}"),
+        }
+
+        let remote_args = s(&[
+            "--crate-name",
+            "build_script_build",
+            "--crate-type",
+            "bin",
+            "--emit=dep-info,link",
+            "--out-dir",
+            &out_dir_str,
+            "-L",
+            &deps_flag,
+            "--extern",
+            &extern_cc,
+            "-C",
+            "lto=thin",
+            "build.rs",
+        ]);
+        match classify_rustc_args(&remote_args, cwd, Some(cwd), None, None, &[]) {
+            Classification::RemoteLinkable {
+                remote,
+                shardable_fallback,
+                ..
+            } => {
+                assert_eq!(remote.remote_link_kind, RemoteLinkKind::Bin);
+                assert_eq!(remote.derived_target_root, Some(profile_root));
+                assert!(shardable_fallback.is_none());
+                assert!(!remote.transparent_thinlto_eligible_args);
+            }
+            other => panic!("expected RemoteLinkable for extern build script, got {other:?}"),
         }
     }
 }

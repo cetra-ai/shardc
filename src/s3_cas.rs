@@ -553,6 +553,7 @@ impl S3CasStore {
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA busy_timeout = 5000;
+             PRAGMA wal_autocheckpoint = 0;
 
              CREATE TABLE IF NOT EXISTS s3_blobs (
                  digest TEXT PRIMARY KEY,
@@ -664,6 +665,76 @@ impl S3CasStore {
             .values()
             .fold(0u64, |acc, m| acc.saturating_add(m.raw_size_bytes));
         (count, total_raw_bytes)
+    }
+
+    pub fn checkpoint_passive(&self) -> anyhow::Result<()> {
+        let db_guard = self.db.lock().unwrap_or_else(|p| p.into_inner());
+        db_guard
+            .execute_batch("PRAGMA wal_checkpoint(PASSIVE);")
+            .context("s3_cas wal_checkpoint(PASSIVE) failed")?;
+        Ok(())
+    }
+
+    pub fn record_uploaded_batch(&self, items: &[(String, u64, u64)]) -> anyhow::Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let now = current_unix_secs();
+        let now_sql = u64_to_sql_i64(now, "timestamp")?;
+        let mut prepared_rows = Vec::with_capacity(items.len());
+        for (digest, raw_size_bytes, s3_size_bytes) in items {
+            let s3_key = s3_object_key(&self.config.prefix, digest)?;
+            let raw_sql = u64_to_sql_i64(*raw_size_bytes, "raw_size_bytes")?;
+            let s3_sql = u64_to_sql_i64(*s3_size_bytes, "s3_size_bytes")?;
+            prepared_rows.push((
+                digest.as_str(),
+                *raw_size_bytes,
+                *s3_size_bytes,
+                raw_sql,
+                s3_sql,
+                s3_key,
+            ));
+        }
+
+        let mut db_guard = self.db.lock().unwrap_or_else(|p| p.into_inner());
+        let tx = db_guard.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO s3_blobs (
+                     digest, raw_size_bytes, s3_size_bytes, s3_key, created_at_unix_secs, last_accessed_unix_secs
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(digest) DO UPDATE SET
+                     raw_size_bytes = excluded.raw_size_bytes,
+                     s3_size_bytes = excluded.s3_size_bytes,
+                     s3_key = excluded.s3_key,
+                     last_accessed_unix_secs = excluded.last_accessed_unix_secs",
+            )?;
+            for (digest, _, _, raw_sql, s3_sql, s3_key) in &prepared_rows {
+                stmt.execute(params![digest, raw_sql, s3_sql, s3_key, now_sql, now_sql])?;
+            }
+        }
+        tx.commit()?;
+
+        let mut cache_guard = self.cache.write().unwrap_or_else(|p| p.into_inner());
+        for (digest, raw_size_bytes, s3_size_bytes, _, _, s3_key) in prepared_rows {
+            let created_at = cache_guard
+                .get(digest)
+                .map_or(now, |existing| existing.created_at_unix_secs);
+            cache_guard.insert(
+                digest.to_string(),
+                S3BlobMeta {
+                    digest: digest.to_string(),
+                    raw_size_bytes,
+                    s3_size_bytes,
+                    s3_key,
+                    created_at_unix_secs: created_at,
+                    last_accessed_unix_secs: now,
+                },
+            );
+        }
+        drop(cache_guard);
+        drop(db_guard);
+        Ok(())
     }
 
     pub fn record_uploaded(
@@ -821,7 +892,7 @@ impl S3CasStore {
     }
 
     pub async fn put_zstd_from_file(
-        &self,
+        self: &Arc<Self>,
         digest: &str,
         local_path: &Path,
         raw_size_bytes: u64,
@@ -904,7 +975,13 @@ impl S3CasStore {
             "S3 PUT {url} failed with status {}",
             resp.status()
         );
-        self.record_uploaded(digest, raw_size_bytes, s3_size_bytes)?;
+        let s3_c = Arc::clone(self);
+        let digest_owned = digest.to_string();
+        tokio::task::spawn_blocking(move || {
+            s3_c.record_uploaded(&digest_owned, raw_size_bytes, s3_size_bytes)
+        })
+        .await
+        .context("s3_cas record_uploaded task panicked")??;
         Ok(s3_size_bytes)
     }
 
@@ -1601,5 +1678,88 @@ mod tests {
                 "expected rejection for object_id {bad_seg:?}"
             );
         }
+    }
+
+    #[test]
+    fn record_uploaded_batch_commits_atomically_and_updates_cache_and_checkpoint_passive() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("s3_cas.db");
+        let store = S3CasStore::open(&db_path, test_s3_config(None, None)).unwrap();
+
+        {
+            let db = store.db.lock().unwrap();
+            let autocheckpoint: i64 = db
+                .query_row("PRAGMA wal_autocheckpoint;", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(autocheckpoint, 0);
+        }
+
+        // Empty batch is a clean no-op.
+        store.record_uploaded_batch(&[]).unwrap();
+        assert_eq!(store.stats(), (0, 0));
+
+        let d1 = blake3::hash(b"blob-one").to_hex().to_string();
+        let d2 = blake3::hash(b"blob-two").to_hex().to_string();
+        let d3 = blake3::hash(b"blob-three").to_hex().to_string();
+
+        // Validation failure leaves neither SQLite nor cache partially updated.
+        assert!(
+            store
+                .record_uploaded_batch(&[(d3.clone(), 300, 120), ("not-a-digest".to_string(), 10, 5)])
+                .is_err()
+        );
+        assert!(store.get_meta(&d3).is_none());
+
+        store
+            .record_uploaded_batch(&[(d1.clone(), 1000, 450), (d2.clone(), 2000, 900)])
+            .unwrap();
+        let m1 = store.get_meta(&d1).unwrap();
+        let m2 = store.get_meta(&d2).unwrap();
+        assert_eq!(m1.raw_size_bytes, 1000);
+        assert_eq!(m1.s3_size_bytes, 450);
+        assert_eq!(m2.raw_size_bytes, 2000);
+        assert_eq!(m2.s3_size_bytes, 900);
+
+        // Backdate d1 in both SQLite and in-memory cache to verify created_at_unix_secs is preserved on conflict.
+        let backdated: i64 = 1_000_000;
+        {
+            let db = store.db.lock().unwrap();
+            db.execute(
+                "UPDATE s3_blobs SET created_at_unix_secs = ?1, last_accessed_unix_secs = ?1 WHERE digest = ?2",
+                params![backdated, &d1],
+            )
+            .unwrap();
+            let mut cache = store.cache.write().unwrap();
+            let entry = cache.get_mut(&d1).unwrap();
+            entry.created_at_unix_secs = backdated as u64;
+            entry.last_accessed_unix_secs = backdated as u64;
+        }
+
+        store
+            .record_uploaded_batch(&[(d1.clone(), 1500, 650)])
+            .unwrap();
+        let updated = store.get_meta(&d1).unwrap();
+        assert_eq!(updated.raw_size_bytes, 1500);
+        assert_eq!(updated.s3_size_bytes, 650);
+        assert_eq!(updated.created_at_unix_secs, backdated as u64);
+        assert!(updated.last_accessed_unix_secs > backdated as u64);
+
+        {
+            let db = store.db.lock().unwrap();
+            let (raw_sz, s3_sz, created_at, last_accessed): (i64, i64, i64, i64) = db
+                .query_row(
+                    "SELECT raw_size_bytes, s3_size_bytes, created_at_unix_secs, last_accessed_unix_secs
+                     FROM s3_blobs WHERE digest = ?1",
+                    params![&d1],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .unwrap();
+            assert_eq!(raw_sz, 1500);
+            assert_eq!(s3_sz, 650);
+            assert_eq!(created_at, backdated);
+            assert!(last_accessed > backdated);
+        }
+
+        store.checkpoint_passive().unwrap();
     }
 }

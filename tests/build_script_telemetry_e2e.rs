@@ -374,6 +374,7 @@ fn main() {
         daemon_socket_parent_dir: daemon.sock_path.parent().map(Path::to_path_buf),
         outer_path_entries: Vec::new(),
         allow_tier2: false,
+        private_jobserver_tokens: None,
     };
 
     // 1. Clean Tier 1 build script -> Miss + Published

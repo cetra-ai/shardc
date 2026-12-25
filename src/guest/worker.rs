@@ -51,7 +51,7 @@ use crate::worker::clang::{
 use crate::worker::executor::{
     BitcodeShardExecutionConfig, ConfinedHostFile, DtltoBatchExecutionOutcome, DtltoHostBridge,
     DtltoLinkLeaderConfig, ExecutionContext, ExecutionOutcome, Executor, LocalProcessExecutor,
-    MAX_PIPELINED_RMETA_BYTES, OutputUploadEntry, OutputUploadPayload, OutputUploader,
+    MAX_GUEST_PIPELINED_RMETA_BYTES, OutputUploadEntry, OutputUploadPayload, OutputUploader,
     PipelinedMetadataEmit, SlotControlMsg, SysrootLldConfig,
 };
 use crate::worker::sandbox::SandboxManager;
@@ -570,6 +570,41 @@ impl OutputUploader for VsockOutputUploader {
         Ok(())
     }
 
+    async fn upload_pipelined_file(
+        &self,
+        digest: &str,
+        path: PathBuf,
+        size_bytes: u64,
+    ) -> anyhow::Result<()> {
+        if size_bytes > MAX_GUEST_PIPELINED_RMETA_BYTES as u64 {
+            anyhow::bail!(
+                "guest pipelined .rmeta size {size_bytes} exceeds max {MAX_GUEST_PIPELINED_RMETA_BYTES}"
+            );
+        }
+        let data = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
+            use std::io::Read as _;
+            let file = std::fs::File::open(&path)
+                .with_context(|| format!("failed opening pipelined .rmeta {}", path.display()))?;
+            let mut data = Vec::new();
+            file.take(MAX_GUEST_PIPELINED_RMETA_BYTES as u64 + 1)
+                .read_to_end(&mut data)?;
+            anyhow::ensure!(
+                data.len() <= MAX_GUEST_PIPELINED_RMETA_BYTES,
+                "guest pipelined .rmeta exceeds max {MAX_GUEST_PIPELINED_RMETA_BYTES}"
+            );
+            anyhow::ensure!(
+                data.len() as u64 == size_bytes,
+                "guest pipelined .rmeta size {} != expected {size_bytes}",
+                data.len()
+            );
+            Ok(data)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("guest pipelined .rmeta read task failed: {e}"))??;
+        refcount_insert(&self.pipelined_stash, digest.to_string(), data);
+        Ok(())
+    }
+
     async fn upload_blob(&self, digest: &str, data: Vec<u8>) -> anyhow::Result<()> {
         refcount_insert(&self.bitcode_emit_stash, digest.to_string(), data);
         Ok(())
@@ -1072,6 +1107,8 @@ impl DtltoHostBridge for VsockDtltoHostBridge {
                     error: hdr.error,
                     from_cache: hdr.from_cache,
                     transient_obj_presigned_get_url: String::new(),
+                    dwo_digest: String::new(),
+                    dwo_raw_size: 0,
                 });
                 continue;
             }
@@ -1236,6 +1273,8 @@ impl DtltoHostBridge for VsockDtltoHostBridge {
                 error: hdr.error,
                 from_cache: hdr.from_cache,
                 transient_obj_presigned_get_url: String::new(),
+                dwo_digest: String::new(),
+                dwo_raw_size: 0,
             });
         }
 
@@ -1521,11 +1560,11 @@ fn spawn_pipelined_forwarder(
                     }
                 },
             };
-            if raw.len() > MAX_PIPELINED_RMETA_BYTES {
+            if raw.len() > MAX_GUEST_PIPELINED_RMETA_BYTES {
                 tracing::warn!(
                     rel_path = %emit.metadata.rel_path,
                     size = raw.len(),
-                    "pipelined .rmeta exceeds MAX_PIPELINED_RMETA_BYTES"
+                    "pipelined .rmeta exceeds MAX_GUEST_PIPELINED_RMETA_BYTES"
                 );
                 continue;
             }
@@ -2212,12 +2251,20 @@ async fn execute_rustc_job(
         Some(DtltoLinkLeaderConfig {
             llvm_major: req.dtlto_llvm_major,
             target_triple: req.target_triple.clone(),
+            tenant_id: String::new(),
             bridge,
             local_clang_bin,
             work_dir: state.sandbox_mgr.work_dir.clone(),
             transparent_dtlto: thinlto_mode == ThinLtoMode::TransparentDtlto,
+            scoped_rlib_dtlto: thinlto_mode == ThinLtoMode::ScopedRlibDtlto,
             rlib_unpack_cache: None,
+            prelink_cache: None,
+            cas: None,
+            mold_bin: None,
             input_rlib_digests: Arc::new(HashMap::new()),
+            split_dwarf: None,
+            rlib_split_fetcher: None,
+            rlib_split_publisher: None,
         })
     } else {
         None
@@ -2245,6 +2292,7 @@ async fn execute_rustc_job(
         dtlto_config,
         real_ws_manifest_root: (!req.real_ws_manifest_root.is_empty())
             .then_some(req.real_ws_manifest_root),
+        post_link_bg_tx: None,
     };
 
     let uploader: Arc<dyn OutputUploader> = Arc::new(VsockOutputUploader {
@@ -3702,6 +3750,7 @@ async fn execute_dtlto_backend_job(task: DtltoBackendJobTask) {
         tenant_id: String::new(),
         min_memory_bytes: req.min_memory_bytes,
         s3_download_plans: Vec::new(),
+        dwo_file_name: String::new(),
     };
     let validated_common_args =
         match crate::dtlto_validate::validate_dtlto_backend_task(&proto_task) {
@@ -3920,6 +3969,7 @@ async fn execute_dtlto_backend_job(task: DtltoBackendJobTask) {
             &req.index_bc_name,
             &req.target_triple,
             &validated_common_args,
+            None,
             req.min_memory_bytes,
             timeout,
             cgroup_cpu,
@@ -5871,6 +5921,8 @@ mod tests {
                         imports: vec![],
                         primary_bc_raw_size: 0,
                         cluster_affinity_digest: String::new(),
+                        dwo_file_name: String::new(),
+                        canonical_index_digest: String::new(),
                     },
                     crate::proto::ThinLtoJobSpec {
                         job_index: 1,
@@ -5881,6 +5933,8 @@ mod tests {
                         imports: vec![],
                         primary_bc_raw_size: 0,
                         cluster_affinity_digest: String::new(),
+                        dwo_file_name: String::new(),
+                        canonical_index_digest: String::new(),
                     },
                     crate::proto::ThinLtoJobSpec {
                         job_index: 2,
@@ -5891,6 +5945,8 @@ mod tests {
                         imports: vec![],
                         primary_bc_raw_size: 0,
                         cluster_affinity_digest: String::new(),
+                        dwo_file_name: String::new(),
+                        canonical_index_digest: String::new(),
                     },
                 ],
                 input_sizes: Vec::new(),

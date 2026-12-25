@@ -66,6 +66,14 @@ pub struct ObserverConfig {
     /// When `false` (M1b/M2 Tier 1 mode), any external observation disqualifies caching
     /// as `DisqualificationReason::ExternalDependencyInTier1Only`.
     pub allow_tier2: bool,
+    /// Optional private jobserver token budget for observed build scripts whose
+    /// `CARGO_MAKEFLAGS` or `MAKEFLAGS` carries `--jobserver-auth=` / `--jobserver-fds=`.
+    /// When `Some(n)` (`n >= 1`), the supervisor creates an isolated FIFO inside
+    /// `private_tmp_dir` (for `fifo:` jobservers) or an isolated anonymous pipe
+    /// (for `<r>,<w>` FD jobservers), pre-fills `n.clamp(1, 64) - 1` `'+'` tokens,
+    /// and rewrites `CARGO_MAKEFLAGS` / `MAKEFLAGS` in the child environment.
+    /// When `None`, `CARGO_MAKEFLAGS` / `MAKEFLAGS` are passed through unmodified.
+    pub private_jobserver_tokens: Option<usize>,
 }
 
 #[derive(Debug, Clone)]

@@ -1,13 +1,15 @@
 #![cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 
-use std::ffi::{CString, OsStr};
+use std::collections::{HashMap, VecDeque};
+use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, DirBuilder, File};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -34,6 +36,172 @@ const LINUX_O_ACCMODE: libc::c_int = 0o3;
 const MAX_SENDMMSG_VLEN: u32 = 1024;
 const MAX_ENVP_SCAN_ENTRIES: usize = 1024;
 const GRACE_WINDOW_MS: u64 = 50;
+const MAX_NOTIFS_PER_POLL: usize = 64;
+const MAX_TID_TGID_CACHE_ENTRIES: usize = 4_096;
+const ENVP_PTR_CHUNK_ENTRIES: usize = 64;
+const MIN_OBSERVER_WORKERS: usize = 2;
+const MAX_OBSERVER_WORKERS: usize = 6;
+
+fn observer_worker_count() -> usize {
+    thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(MIN_OBSERVER_WORKERS)
+        .clamp(MIN_OBSERVER_WORKERS, MAX_OBSERVER_WORKERS)
+}
+
+#[derive(Default)]
+struct SupervisorCache {
+    tid_to_tgid: HashMap<u32, u32>,
+}
+
+impl SupervisorCache {
+    fn commit_tgid(&mut self, pending: Option<(u32, u32)>) {
+        if let Some((tid, tgid)) = pending {
+            if self.tid_to_tgid.len() >= MAX_TID_TGID_CACHE_ENTRIES
+                && !self.tid_to_tgid.contains_key(&tid)
+            {
+                self.tid_to_tgid.clear();
+            }
+            self.tid_to_tgid.insert(tid, tgid);
+        }
+    }
+}
+
+struct SharedSupervisorCache {
+    inner: Mutex<SupervisorCache>,
+}
+
+impl SharedSupervisorCache {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(SupervisorCache::default()),
+        }
+    }
+
+    /// Looks up `tid`'s `tgid` from cache or `/proc/{tid}/status` outside the mutex.
+    /// Returns `(tgid, pending_commit)` where `pending_commit` is `Some((tid, tgid))`
+    /// iff `/proc/{tid}/status` was just read and should be committed ONLY after
+    /// `validate_notif_or_discard` succeeds.
+    fn lookup_tgid(&self, tid: u32, force_refresh: bool) -> (u32, Option<(u32, u32)>) {
+        if !force_refresh {
+            let guard = self.inner.lock().expect("supervisor cache mutex");
+            if let Some(&tgid) = guard.tid_to_tgid.get(&tid) {
+                return (tgid, None);
+            }
+        }
+        match read_tracee_tgid(tid) {
+            Some(tgid) => (tgid, Some((tid, tgid))),
+            None => (tid, None),
+        }
+    }
+
+    fn commit_tgid(&self, pending: Option<(u32, u32)>) {
+        if pending.is_some() {
+            let mut guard = self.inner.lock().expect("supervisor cache mutex");
+            guard.commit_tgid(pending);
+        }
+    }
+}
+
+struct SharedObserverState {
+    state: RwLock<ObserverState>,
+    disqualified: AtomicBool,
+}
+
+impl SharedObserverState {
+    fn new(state: ObserverState) -> Self {
+        let disqualified = AtomicBool::new(state.is_disqualified());
+        Self {
+            state: RwLock::new(state),
+            disqualified,
+        }
+    }
+
+    fn is_disqualified(&self) -> bool {
+        self.disqualified.load(Ordering::Acquire)
+    }
+
+    fn with_read_lock<R>(&self, f: impl FnOnce(&ObserverState) -> R) -> R {
+        let guard = self.state.read().expect("observer state rwlock");
+        f(&guard)
+    }
+
+    fn with_lock<R>(&self, f: impl FnOnce(&mut ObserverState) -> R) -> R {
+        let mut guard = self.state.write().expect("observer state rwlock");
+        let res = f(&mut guard);
+        if guard.is_disqualified() {
+            self.disqualified.store(true, Ordering::Release);
+        }
+        res
+    }
+
+    fn disqualify(&self, reason: DisqualificationReason) {
+        self.with_lock(|s| s.disqualify(reason));
+    }
+
+    fn into_inner(self) -> ObserverState {
+        self.state.into_inner().expect("observer state rwlock")
+    }
+}
+
+struct NotifQueue {
+    items: VecDeque<libc::seccomp_notif>,
+    closed: bool,
+}
+
+struct NotifDispatchQueue {
+    lock: Mutex<NotifQueue>,
+    cvar: Condvar,
+}
+
+impl NotifDispatchQueue {
+    fn new() -> Self {
+        Self {
+            lock: Mutex::new(NotifQueue {
+                items: VecDeque::with_capacity(MAX_NOTIFS_PER_POLL * 2),
+                closed: false,
+            }),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn push_batch(&self, batch: &mut Vec<libc::seccomp_notif>) {
+        if batch.is_empty() {
+            return;
+        }
+        let count = batch.len();
+        {
+            let mut q = self.lock.lock().expect("notif queue mutex");
+            q.items.extend(batch.drain(..));
+        }
+        if count == 1 {
+            self.cvar.notify_one();
+        } else {
+            self.cvar.notify_all();
+        }
+    }
+
+    fn pop(&self) -> Option<libc::seccomp_notif> {
+        let mut q = self.lock.lock().expect("notif queue mutex");
+        loop {
+            if let Some(notif) = q.items.pop_front() {
+                return Some(notif);
+            }
+            if q.closed {
+                return None;
+            }
+            q = self.cvar.wait(q).expect("notif queue mutex");
+        }
+    }
+
+    fn close(&self) {
+        {
+            let mut q = self.lock.lock().expect("notif queue mutex");
+            q.closed = true;
+        }
+        self.cvar.notify_all();
+    }
+}
 
 static PROBE_RESULT: OnceLock<ObserverSupportStatus> = OnceLock::new();
 
@@ -42,6 +210,27 @@ static PROBE_RESULT: OnceLock<ObserverSupportStatus> = OnceLock::new();
 /// read + `SECCOMP_USER_NOTIF_FLAG_CONTINUE`.
 pub(crate) fn probe_observer_support() -> ObserverSupportStatus {
     PROBE_RESULT.get_or_init(run_startup_self_probe).clone()
+}
+
+fn process_single_notif(
+    listener_raw: RawFd,
+    notif: &libc::seccomp_notif,
+    state: &SharedObserverState,
+    sup_cache: &SharedSupervisorCache,
+) {
+    let reply = if !state.is_disqualified() {
+        handle_notification(listener_raw, notif, state, sup_cache)
+    } else {
+        SyscallReply::Continue
+    };
+    match reply {
+        SyscallReply::Continue => {
+            let _ = notif_continue(listener_raw, notif.id);
+        }
+        SyscallReply::ReplyErrno(errno) => {
+            let _ = notif_reply_errno(listener_raw, notif.id, errno);
+        }
+    }
 }
 
 /// Executes `cmd` under the `SECCOMP_RET_USER_NOTIF` observer.
@@ -63,9 +252,16 @@ pub(crate) fn run_observed(
 
     let tmp_guard = TempDirGuard::create(&config.private_tmp_parent)?;
     let private_tmp_dir = tmp_guard.path.clone();
+    let jobserver =
+        setup_private_jobserver(&private_tmp_dir, &cmd.env, config.private_jobserver_tokens)?;
 
     let bpf_insns = build_observer_bpf_insns().context("build observer cBPF program")?;
-    let exec_data = PreparedExecData::from_command(cmd, &private_tmp_dir)?;
+    let exec_data = PreparedExecData::from_command(
+        cmd,
+        &private_tmp_dir,
+        jobserver.as_ref().map(|(_, repl)| repl),
+    )?;
+    let inherit_jobserver_fds = jobserver.as_ref().and_then(|(_, repl)| repl.pipe_fds);
 
     // SAFETY: PR_SET_CHILD_SUBREAPER takes integer arguments only.
     let subreaper_rc = unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) };
@@ -80,7 +276,7 @@ pub(crate) fn run_observed(
     // Set O_NONBLOCK on wake_pipe_w as well (matching pipe2(O_CLOEXEC | O_NONBLOCK)).
     set_nonblocking(wake_pipe_w.as_raw_fd())?;
 
-    let mut state = ObserverState::new(config, private_tmp_dir.clone());
+    let state = ObserverState::new(config, private_tmp_dir.clone());
     let private_tmp_dir_canonical = state.private_tmp_dir_canonical().map(Path::to_path_buf);
 
     let bootstrap = std::sync::Arc::new(BootstrapSync::new());
@@ -106,6 +302,7 @@ pub(crate) fn run_observed(
                     stderr_w_raw,
                     wake_pipe_r_raw,
                     wake_pipe_w,
+                    inherit_jobserver_fds,
                 );
             })
             .context("spawn seccomp spawner thread")?,
@@ -122,7 +319,8 @@ pub(crate) fn run_observed(
     };
 
     // SAFETY: `listener_raw` is a newly created seccomp user-notif fd owned by `T_main`.
-    let mut listener_fd: Option<OwnedFd> = Some(unsafe { OwnedFd::from_raw_fd(listener_raw) });
+    let listener_fd = unsafe { OwnedFd::from_raw_fd(listener_raw) };
+    let mut listener_active = true;
     bootstrap.mark_poll_active();
 
     let mut child_pid: Option<libc::pid_t> = None;
@@ -143,10 +341,32 @@ pub(crate) fn run_observed(
         Stderr,
     }
 
+    let shared_state = Arc::new(SharedObserverState::new(state));
+    let shared_sup_cache = Arc::new(SharedSupervisorCache::new());
+    let notif_queue = Arc::new(NotifDispatchQueue::new());
+    let worker_count = observer_worker_count();
+    let mut worker_handles: Vec<thread::JoinHandle<()>> = Vec::with_capacity(worker_count);
+
     let loop_res: anyhow::Result<()> = (|| {
+        for idx in 0..worker_count {
+            let queue = Arc::clone(&notif_queue);
+            let state = Arc::clone(&shared_state);
+            let sup_cache = Arc::clone(&shared_sup_cache);
+            let handle = thread::Builder::new()
+                .name(format!("shardc-seccomp-w{idx}"))
+                .spawn(move || {
+                    while let Some(notif) = queue.pop() {
+                        process_single_notif(listener_raw, &notif, &state, &sup_cache);
+                    }
+                })
+                .with_context(|| format!("spawn seccomp worker thread {idx}"))?;
+            worker_handles.push(handle);
+        }
+        let mut notif_batch: Vec<libc::seccomp_notif> = Vec::with_capacity(MAX_NOTIFS_PER_POLL);
+
         loop {
             if direct_child_exited
-                && listener_fd.is_none()
+                && !listener_active
                 && stdout_r.is_none()
                 && stderr_r.is_none()
             {
@@ -154,7 +374,7 @@ pub(crate) fn run_observed(
             }
 
             if direct_child_exited
-                && listener_fd.is_some()
+                && listener_active
                 && grace_deadline.is_some_and(|dl| Instant::now() >= dl)
             {
                 if let Some(fd) = stdout_r.as_ref() {
@@ -163,54 +383,72 @@ pub(crate) fn run_observed(
                 if let Some(fd) = stderr_r.as_ref() {
                     let _ = drain_nonblocking(fd.as_raw_fd(), &mut stderr_buf);
                 }
-                state.disqualify(DisqualificationReason::BackgroundProcessLeaked);
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    shared_state.disqualify(DisqualificationReason::BackgroundProcessLeaked);
+                }))
+                .is_err()
+                {
+                    return Err(anyhow::anyhow!(
+                        "seccomp observer state poisoned during grace-window disqualification"
+                    ));
+                }
                 break;
             }
 
-            let mut pollfds: Vec<libc::pollfd> = Vec::with_capacity(5);
-            let mut tags: Vec<PollTag> = Vec::with_capacity(5);
+            let mut pollfds = [libc::pollfd {
+                fd: -1,
+                events: 0,
+                revents: 0,
+            }; 5];
+            let mut tags = [PollTag::Listener; 5];
+            let mut nfds: usize = 0;
 
-            if let Some(ref fd) = listener_fd {
-                pollfds.push(libc::pollfd {
-                    fd: fd.as_raw_fd(),
+            if listener_active {
+                pollfds[nfds] = libc::pollfd {
+                    fd: listener_fd.as_raw_fd(),
                     events: libc::POLLIN,
                     revents: 0,
-                });
-                tags.push(PollTag::Listener);
+                };
+                tags[nfds] = PollTag::Listener;
+                nfds += 1;
             }
             if let Some(ref fd) = wake_pipe_r {
-                pollfds.push(libc::pollfd {
+                pollfds[nfds] = libc::pollfd {
                     fd: fd.as_raw_fd(),
                     events: libc::POLLIN,
                     revents: 0,
-                });
-                tags.push(PollTag::WakePipe);
+                };
+                tags[nfds] = PollTag::WakePipe;
+                nfds += 1;
             }
             if let Some(ref fd) = pidfd
                 && !direct_child_exited
             {
-                pollfds.push(libc::pollfd {
+                pollfds[nfds] = libc::pollfd {
                     fd: fd.as_raw_fd(),
                     events: libc::POLLIN,
                     revents: 0,
-                });
-                tags.push(PollTag::Pidfd);
+                };
+                tags[nfds] = PollTag::Pidfd;
+                nfds += 1;
             }
             if let Some(ref fd) = stdout_r {
-                pollfds.push(libc::pollfd {
+                pollfds[nfds] = libc::pollfd {
                     fd: fd.as_raw_fd(),
                     events: libc::POLLIN,
                     revents: 0,
-                });
-                tags.push(PollTag::Stdout);
+                };
+                tags[nfds] = PollTag::Stdout;
+                nfds += 1;
             }
             if let Some(ref fd) = stderr_r {
-                pollfds.push(libc::pollfd {
+                pollfds[nfds] = libc::pollfd {
                     fd: fd.as_raw_fd(),
                     events: libc::POLLIN,
                     revents: 0,
-                });
-                tags.push(PollTag::Stderr);
+                };
+                tags[nfds] = PollTag::Stderr;
+                nfds += 1;
             }
 
             let timeout_ms: libc::c_int = if direct_child_exited {
@@ -234,11 +472,11 @@ pub(crate) fn run_observed(
                 -1
             };
 
-            // SAFETY: `pollfds` is valid for `pollfds.len()` elements.
+            // SAFETY: `pollfds` is valid for `nfds` elements.
             let poll_rc = unsafe {
                 libc::poll(
                     pollfds.as_mut_ptr(),
-                    pollfds.len() as libc::nfds_t,
+                    nfds as libc::nfds_t,
                     timeout_ms,
                 )
             };
@@ -252,7 +490,7 @@ pub(crate) fn run_observed(
 
             let mut check_waitpid = pidfd.is_none() && child_pid.is_some() && !direct_child_exited;
 
-            for (pfd, tag) in pollfds.iter().zip(tags.iter().copied()) {
+            for (pfd, tag) in pollfds[..nfds].iter().zip(tags[..nfds].iter().copied()) {
                 let revents = pfd.revents;
                 match tag {
                     PollTag::Stdout => {
@@ -304,35 +542,60 @@ pub(crate) fn run_observed(
                     }
                     PollTag::Listener => {
                         if (revents & libc::POLLIN) != 0 {
-                            match recv_retry(pfd.fd) {
-                                Ok(Some(notif)) => {
-                                    notifications_handled += 1;
-                                    let reply = if notif.pid != spawner_tid && !state.is_disqualified() {
-                                        handle_notification(pfd.fd, &notif, &mut state)
-                                    } else {
-                                        SyscallReply::Continue
+                            for iter in 0..MAX_NOTIFS_PER_POLL {
+                                if iter > 0 {
+                                    let mut one = libc::pollfd {
+                                        fd: pfd.fd,
+                                        events: libc::POLLIN,
+                                        revents: 0,
                                     };
-                                    match reply {
-                                        SyscallReply::Continue => {
-                                            let _ = notif_continue(pfd.fd, notif.id);
-                                        }
-                                        SyscallReply::ReplyErrno(errno) => {
-                                            let _ = notif_reply_errno(pfd.fd, notif.id, errno);
-                                        }
+                                    // SAFETY: `one` is a single stack-allocated `pollfd`.
+                                    let rc = unsafe { libc::poll(&mut one, 1, 0) };
+                                    if rc <= 0 || (one.revents & libc::POLLIN) == 0 {
+                                        break;
                                     }
                                 }
-                                Ok(None) => {}
-                                Err(err) => {
-                                    return Err(err).context("SECCOMP_IOCTL_NOTIF_RECV failed");
+                                match recv_retry(pfd.fd) {
+                                    Ok(Some(notif)) => {
+                                        notifications_handled += 1;
+                                        if notif.pid == spawner_tid
+                                            || shared_state.is_disqualified()
+                                        {
+                                            let _ = notif_continue(pfd.fd, notif.id);
+                                        } else {
+                                            notif_batch.push(notif);
+                                        }
+                                    }
+                                    Ok(None) => break,
+                                    Err(err) => {
+                                        return Err(err).context("SECCOMP_IOCTL_NOTIF_RECV failed");
+                                    }
                                 }
                             }
+                            if notif_batch.len() == 1 {
+                                let notif = notif_batch.pop().expect("len == 1");
+                                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    process_single_notif(
+                                        pfd.fd,
+                                        &notif,
+                                        &shared_state,
+                                        &shared_sup_cache,
+                                    );
+                                }))
+                                .is_err()
+                                {
+                                    return Err(anyhow::anyhow!(
+                                        "seccomp observer inline notification handler panicked"
+                                    ));
+                                }
+                            } else {
+                                notif_queue.push_batch(&mut notif_batch);
+                            }
                         }
-                        if (revents & libc::POLLHUP) != 0 && (revents & libc::POLLIN) == 0 {
-                            listener_fd = None;
-                        } else if (revents & (libc::POLLERR | libc::POLLNVAL)) != 0
+                        if (revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
                             && (revents & libc::POLLIN) == 0
                         {
-                            listener_fd = None;
+                            listener_active = false;
                         }
                     }
                     PollTag::Pidfd => {
@@ -375,25 +638,35 @@ pub(crate) fn run_observed(
         Ok(())
     })();
 
-    // 1. Drop listener_fd first so any blocked syscall in T_spawn/child returns ENOSYS.
+    // 1. Close notification queue and join all worker threads BEFORE dropping listener_fd
+    //    so no worker ever references a closed listener fd.
+    notif_queue.close();
+    let mut worker_panicked = false;
+    for handle in worker_handles {
+        if handle.join().is_err() {
+            worker_panicked = true;
+        }
+    }
+    // 2. Drop listener_fd so any blocked syscall in T_spawn/child returns ENOSYS.
     drop(listener_fd);
-    // 2. Join T_spawn BEFORE dropping shared pipe fds to prevent concurrent fd reuse races.
+    // 3. Join T_spawn BEFORE dropping shared pipe fds to prevent concurrent fd reuse races.
     if let Some(h) = t_spawn.take() {
         let _ = h.join();
     }
-    // 3. Recover child_pid if T_spawn forked before WakePipe was drained.
+    // 4. Recover child_pid if T_spawn forked before WakePipe was drained.
     if child_pid.is_none()
         && let Some(Ok(pid)) = bootstrap.take_fork_result()
     {
         child_pid = Some(pid);
     }
-    // 4. Drop remaining supervisor-held descriptors and reap direct child if still alive.
+    // 5. Drop remaining supervisor-held descriptors and reap direct child if still alive.
     drop(pidfd);
     drop(stdout_r);
     drop(stderr_r);
     drop(stdout_w);
     drop(stderr_w);
     drop(wake_pipe_r);
+    drop(jobserver);
 
     if let Some(pid) = child_pid
         && !direct_child_exited
@@ -403,6 +676,14 @@ pub(crate) fn run_observed(
 
     loop_res?;
 
+    if worker_panicked {
+        anyhow::bail!("seccomp observer worker thread panicked");
+    }
+
+    let state = Arc::try_unwrap(shared_state)
+        .ok()
+        .expect("all seccomp worker threads joined before unwrapping ObserverState")
+        .into_inner();
     let (outcome, mut stats) = state.finish(exit_code);
     stats.notifications_handled = notifications_handled;
 
@@ -737,6 +1018,209 @@ fn make_dirs_writable_recursive(dir: &Path) {
     }
 }
 
+const PRIVATE_JOBSERVER_FIFO_NAME: &str = ".shardc-jobserver-fifo";
+const MAX_PRIVATE_JOBSERVER_TOKENS: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct JobserverReplacement {
+    fifo_path: Option<PathBuf>,
+    pipe_fds: Option<(RawFd, RawFd)>,
+}
+
+struct PrivateJobserverGuard {
+    /// Anchor O_RDWR | O_NONBLOCK | O_CLOEXEC fd keeping the private FIFO open
+    /// for the lifetime of the observed child (prevents ENXIO/EOF races).
+    _fifo_anchor: Option<OwnedFd>,
+    /// Parent-held O_CLOEXEC pipe ends (cleared of FD_CLOEXEC in forked child
+    /// right before execve) for `--jobserver-auth=<r>,<w>` / `--jobserver-fds=<r>,<w>`.
+    _pipe_ends: Option<(OwnedFd, OwnedFd)>,
+}
+
+fn is_valid_jobserver_fd_pair(s: &str) -> bool {
+    let Some((r, w)) = s.split_once(',') else {
+        return false;
+    };
+    !r.is_empty()
+        && !w.is_empty()
+        && r.bytes().all(|b| b.is_ascii_digit())
+        && w.bytes().all(|b| b.is_ascii_digit())
+        && r.parse::<u32>().is_ok()
+        && w.parse::<u32>().is_ok()
+}
+
+fn detect_makeflags_jobserver_modes(env: &[(OsString, OsString)]) -> (bool, bool) {
+    let mut needs_fifo = false;
+    let mut needs_pipe = false;
+    for (k, v) in env {
+        let Some(k_str) = k.to_str() else {
+            continue;
+        };
+        if k_str != "CARGO_MAKEFLAGS" && k_str != "MAKEFLAGS" {
+            continue;
+        }
+        let Some(v_str) = v.to_str() else {
+            continue;
+        };
+        for tok in v_str.split_ascii_whitespace() {
+            if tok.starts_with("--jobserver-auth=fifo:") {
+                needs_fifo = true;
+            } else if let Some(pair) = tok
+                .strip_prefix("--jobserver-auth=")
+                .or_else(|| tok.strip_prefix("--jobserver-fds="))
+                && is_valid_jobserver_fd_pair(pair)
+            {
+                needs_pipe = true;
+            }
+        }
+    }
+    (needs_fifo, needs_pipe)
+}
+
+fn rewrite_makeflags_value(val: &str, repl: &JobserverReplacement) -> Option<String> {
+    let mut changed = false;
+    let mut rewritten = Vec::new();
+    for tok in val.split_ascii_whitespace() {
+        if tok.starts_with("--jobserver-auth=fifo:")
+            && let Some(ref p) = repl.fifo_path
+        {
+            rewritten.push(format!("--jobserver-auth=fifo:{}", p.display()));
+            changed = true;
+        } else if let Some(pair) = tok.strip_prefix("--jobserver-auth=")
+            && is_valid_jobserver_fd_pair(pair)
+            && let Some((pr, pw)) = repl.pipe_fds
+        {
+            rewritten.push(format!("--jobserver-auth={pr},{pw}"));
+            changed = true;
+        } else if let Some(pair) = tok.strip_prefix("--jobserver-fds=")
+            && is_valid_jobserver_fd_pair(pair)
+            && let Some((pr, pw)) = repl.pipe_fds
+        {
+            rewritten.push(format!("--jobserver-fds={pr},{pw}"));
+            changed = true;
+        } else {
+            rewritten.push(tok.to_string());
+        }
+    }
+    if changed {
+        Some(rewritten.join(" "))
+    } else {
+        None
+    }
+}
+
+fn write_all_fd_retry(fd: RawFd, data: &[u8]) -> io::Result<()> {
+    let mut written = 0usize;
+    while written < data.len() {
+        // SAFETY: `fd` is a valid open descriptor and `data[written..]` is valid.
+        let n = unsafe {
+            libc::write(
+                fd,
+                data[written..].as_ptr().cast::<libc::c_void>(),
+                data.len() - written,
+            )
+        };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "write() to private jobserver returned 0",
+            ));
+        }
+        written += n as usize;
+    }
+    Ok(())
+}
+
+fn setup_private_jobserver(
+    private_tmp_dir: &Path,
+    env: &[(OsString, OsString)],
+    tokens_opt: Option<usize>,
+) -> anyhow::Result<Option<(PrivateJobserverGuard, JobserverReplacement)>> {
+    let Some(raw_tokens) = tokens_opt.filter(|&n| n >= 1) else {
+        return Ok(None);
+    };
+    let tokens = raw_tokens.clamp(1, MAX_PRIVATE_JOBSERVER_TOKENS);
+    let token_count = tokens - 1;
+    let (needs_fifo, needs_pipe) = detect_makeflags_jobserver_modes(env);
+    if !needs_fifo && !needs_pipe {
+        return Ok(None);
+    }
+
+    let mut guard = PrivateJobserverGuard {
+        _fifo_anchor: None,
+        _pipe_ends: None,
+    };
+    let mut repl = JobserverReplacement {
+        fifo_path: None,
+        pipe_fds: None,
+    };
+
+    if needs_fifo {
+        let fifo_path = private_tmp_dir.join(PRIVATE_JOBSERVER_FIFO_NAME);
+        if fifo_path
+            .to_str()
+            .is_some_and(|s| !s.bytes().any(|b| b.is_ascii_whitespace()))
+        {
+            let c_fifo = CString::new(fifo_path.as_os_str().as_bytes())
+                .context("private jobserver fifo path contains NUL")?;
+            // SAFETY: `c_fifo` is a valid NUL-terminated path inside `private_tmp_dir`.
+            let mk_rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+            if mk_rc != 0 {
+                return Err(io::Error::last_os_error())
+                    .with_context(|| format!("mkfifo {} failed", fifo_path.display()));
+            }
+            // SAFETY: Open anchor fd with O_RDWR | O_NONBLOCK | O_CLOEXEC to keep FIFO alive.
+            let anchor_raw = unsafe {
+                libc::open(
+                    c_fifo.as_ptr(),
+                    libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                )
+            };
+            if anchor_raw < 0 {
+                return Err(io::Error::last_os_error()).with_context(|| {
+                    format!("open private jobserver fifo {} failed", fifo_path.display())
+                });
+            }
+            // SAFETY: `anchor_raw` is a newly opened descriptor owned by `PrivateJobserverGuard`.
+            let anchor_fd = unsafe { OwnedFd::from_raw_fd(anchor_raw) };
+            if token_count > 0 {
+                let buf = vec![b'+'; token_count];
+                write_all_fd_retry(anchor_fd.as_raw_fd(), &buf)
+                    .context("write tokens to private jobserver fifo")?;
+            }
+            guard._fifo_anchor = Some(anchor_fd);
+            repl.fifo_path = Some(fifo_path);
+        }
+    }
+
+    if needs_pipe {
+        let (read_opt, write_opt) = create_cloexec_pipe(false, false)?;
+        let read_fd = ensure_fd_ge_3(read_opt.expect("jobserver pipe read"))
+            .context("F_DUPFD_CLOEXEC on jobserver pipe read end")?;
+        let write_fd = ensure_fd_ge_3(write_opt.expect("jobserver pipe write"))
+            .context("F_DUPFD_CLOEXEC on jobserver pipe write end")?;
+        if token_count > 0 {
+            let buf = vec![b'+'; token_count];
+            write_all_fd_retry(write_fd.as_raw_fd(), &buf)
+                .context("write tokens to private jobserver pipe")?;
+        }
+        repl.pipe_fds = Some((read_fd.as_raw_fd(), write_fd.as_raw_fd()));
+        guard._pipe_ends = Some((read_fd, write_fd));
+    }
+
+    if repl.fifo_path.is_none() && repl.pipe_fds.is_none() {
+        return Ok(None);
+    }
+
+    Ok(Some((guard, repl)))
+}
+
 struct PreparedExecData {
     program: CString,
     argv: Vec<CString>,
@@ -745,7 +1229,11 @@ struct PreparedExecData {
 }
 
 impl PreparedExecData {
-    fn from_command(cmd: &ObservedCommand, private_tmp_dir: &Path) -> anyhow::Result<Self> {
+    fn from_command(
+        cmd: &ObservedCommand,
+        private_tmp_dir: &Path,
+        jobserver_repl: Option<&JobserverReplacement>,
+    ) -> anyhow::Result<Self> {
         let program = CString::new(cmd.program.as_os_str().as_bytes())
             .context("command program contains interior NUL")?;
 
@@ -762,10 +1250,23 @@ impl PreparedExecData {
             if k == OsStr::new("TMPDIR") || k == OsStr::new(ENV_IN_BUILD_SCRIPT_OBSERVER) {
                 continue;
             }
-            let mut bytes = Vec::with_capacity(k.len() + 1 + v.len());
+            let rewritten_val = if (k == OsStr::new("CARGO_MAKEFLAGS")
+                || k == OsStr::new("MAKEFLAGS"))
+                && let Some(repl) = jobserver_repl
+                && let Some(v_str) = v.to_str()
+            {
+                rewrite_makeflags_value(v_str, repl)
+            } else {
+                None
+            };
+            let val_bytes = rewritten_val
+                .as_deref()
+                .map(str::as_bytes)
+                .unwrap_or_else(|| v.as_bytes());
+            let mut bytes = Vec::with_capacity(k.len() + 1 + val_bytes.len());
             bytes.extend_from_slice(k.as_bytes());
             bytes.push(b'=');
-            bytes.extend_from_slice(v.as_bytes());
+            bytes.extend_from_slice(val_bytes);
             envp.push(CString::new(bytes).context("env entry contains interior NUL")?);
         }
 
@@ -883,6 +1384,7 @@ fn spawner_thread_exec(
     stderr_w: RawFd,
     wake_pipe_r: RawFd,
     wake_pipe_w: OwnedFd,
+    inherit_jobserver_fds: Option<(RawFd, RawFd)>,
 ) {
     let mut guard = SpawnerDropGuard {
         bootstrap: std::sync::Arc::clone(&bootstrap),
@@ -948,6 +1450,12 @@ fn spawner_thread_exec(
 
             if libc::chdir(exec_data.cwd.as_ptr()) != 0 {
                 libc::_exit(127);
+            }
+
+            if let Some((jr, jw)) = inherit_jobserver_fds {
+                if libc::fcntl(jr, libc::F_SETFD, 0) < 0 || libc::fcntl(jw, libc::F_SETFD, 0) < 0 {
+                    libc::_exit(127);
+                }
             }
 
             libc::execve(
@@ -1221,6 +1729,79 @@ fn read_tracee_dirfd(tid: u32, dirfd: i32) -> Option<FdTargetKind> {
     }
 }
 
+static SYSTEM_PAGE_SIZE: OnceLock<usize> = OnceLock::new();
+
+fn system_page_size() -> usize {
+    *SYSTEM_PAGE_SIZE.get_or_init(|| {
+        // SAFETY: `sysconf(_SC_PAGESIZE)` is thread-safe and takes a constant enum.
+        let sz = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if sz > 0 && (sz as usize).is_power_of_two() {
+            sz as usize
+        } else {
+            4096
+        }
+    })
+}
+
+/// Result of a single page-clamped `process_vm_readv` attempt.
+enum VmReadOutcome {
+    Read(usize),
+    /// Kernel/sandbox rejected `process_vm_readv` (`ENOSYS`, `EPERM`, `EACCES`);
+    /// caller must fall back to `/proc/{tid}/mem`.
+    FallbackToProcMem,
+    /// Unrecoverable read error (`EFAULT`, `ESRCH`, overflow, etc.).
+    Failed,
+}
+
+fn process_vm_read_page_clamped(tid: u32, remote_addr: u64, dst: &mut [u8]) -> VmReadOutcome {
+    if dst.is_empty() {
+        return VmReadOutcome::Read(0);
+    }
+    let Ok(pid) = libc::pid_t::try_from(tid) else {
+        return VmReadOutcome::Failed;
+    };
+    if pid <= 0 {
+        return VmReadOutcome::Failed;
+    }
+    let Ok(remote_usize) = usize::try_from(remote_addr) else {
+        return VmReadOutcome::Failed;
+    };
+    let page_size = system_page_size();
+    let page_rem = page_size - (remote_usize & (page_size - 1));
+    let want = dst.len().min(page_rem);
+    let local = libc::iovec {
+        iov_base: dst.as_mut_ptr().cast::<libc::c_void>(),
+        iov_len: want,
+    };
+    let remote = libc::iovec {
+        iov_base: remote_usize as *mut libc::c_void,
+        iov_len: want,
+    };
+    loop {
+        // SAFETY: `local` points to valid writable `dst[..want]`, `remote` points to tracee
+        // virtual memory clamped to a single page, and `liovcnt == riovcnt == 1`.
+        let n = unsafe { libc::process_vm_readv(pid, &local, 1, &remote, 1, 0) };
+        if n >= 0 {
+            let n = n as usize;
+            if n <= want {
+                return VmReadOutcome::Read(n);
+            }
+            return VmReadOutcome::Failed;
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        if matches!(
+            err.raw_os_error(),
+            Some(libc::ENOSYS | libc::EPERM | libc::EACCES)
+        ) {
+            return VmReadOutcome::FallbackToProcMem;
+        }
+        return VmReadOutcome::Failed;
+    }
+}
+
 fn read_tracee_cstr_from_file(mem_file: &File, ptr: u64, max_len: usize) -> Option<Vec<u8>> {
     if ptr == 0 {
         return None;
@@ -1254,8 +1835,33 @@ fn read_tracee_cstr(tid: u32, ptr: u64, max_len: usize) -> Option<Vec<u8>> {
         return None;
     }
     let _ = i64::try_from(ptr).ok()?;
-    let mem_file = File::open(format!("/proc/{tid}/mem")).ok()?;
-    read_tracee_cstr_from_file(&mem_file, ptr, max_len)
+
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    let mut chunk = [0u8; 256];
+
+    while offset < max_len {
+        let chunk_len = (max_len - offset).min(chunk.len());
+        let cur_addr = ptr.checked_add(offset as u64)?;
+        let _ = i64::try_from(cur_addr).ok()?;
+        match process_vm_read_page_clamped(tid, cur_addr, &mut chunk[..chunk_len]) {
+            VmReadOutcome::Read(0) => return None,
+            VmReadOutcome::Read(n) => {
+                if let Some(nul_pos) = chunk[..n].iter().position(|&b| b == 0) {
+                    out.extend_from_slice(&chunk[..nul_pos]);
+                    return Some(out);
+                }
+                out.extend_from_slice(&chunk[..n]);
+                offset += n;
+            }
+            VmReadOutcome::FallbackToProcMem => {
+                let mem_file = File::open(format!("/proc/{tid}/mem")).ok()?;
+                return read_tracee_cstr_from_file(&mem_file, ptr, max_len);
+            }
+            VmReadOutcome::Failed => return None,
+        }
+    }
+    None
 }
 
 fn read_tracee_bytes(tid: u32, ptr: u64, len: usize) -> Option<Vec<u8>> {
@@ -1263,14 +1869,26 @@ fn read_tracee_bytes(tid: u32, ptr: u64, len: usize) -> Option<Vec<u8>> {
         return None;
     }
     let _ = i64::try_from(ptr).ok()?;
-    if len > 0 {
-        let end = ptr.checked_add(len as u64)?;
-        let _ = i64::try_from(end).ok()?;
+    if len == 0 {
+        return Some(Vec::new());
     }
-    let mem_file = File::open(format!("/proc/{tid}/mem")).ok()?;
+    let end = ptr.checked_add(len as u64)?;
+    let _ = i64::try_from(end).ok()?;
+
     let mut buf = vec![0u8; len];
-    if len > 0 {
-        pread_exact_file(&mem_file, &mut buf, ptr)?;
+    let mut done = 0usize;
+    while done < len {
+        let cur_addr = ptr.checked_add(done as u64)?;
+        match process_vm_read_page_clamped(tid, cur_addr, &mut buf[done..]) {
+            VmReadOutcome::Read(0) => return None,
+            VmReadOutcome::Read(n) => done += n,
+            VmReadOutcome::FallbackToProcMem => {
+                let mem_file = File::open(format!("/proc/{tid}/mem")).ok()?;
+                pread_exact_file(&mem_file, &mut buf, ptr)?;
+                return Some(buf);
+            }
+            VmReadOutcome::Failed => return None,
+        }
     }
     Some(buf)
 }
@@ -1302,33 +1920,184 @@ fn read_sockaddr_endpoint(tid: u32, addr_ptr: u64, addrlen: u32) -> Option<Socke
     }
 }
 
-fn read_tracee_path_env(tid: u32, envp_ptr: u64) -> Option<String> {
+fn read_tracee_path_env_proc_mem(tid: u32, envp_ptr: u64) -> Option<String> {
     if envp_ptr == 0 {
         return None;
     }
     let _ = i64::try_from(envp_ptr).ok()?;
     let mem_file = File::open(format!("/proc/{tid}/mem")).ok()?;
-    let mut ptr_buf = [0u8; 8];
+    let mut chunk_buf = [0u8; ENVP_PTR_CHUNK_ENTRIES * 8];
     let mut prefix = [0u8; 5];
 
-    for idx in 0..MAX_ENVP_SCAN_ENTRIES {
-        let entry_addr = envp_ptr.checked_add((idx * 8) as u64)?;
-        let _ = i64::try_from(entry_addr).ok()?;
-        pread_exact_file(&mem_file, &mut ptr_buf, entry_addr)?;
-        let str_ptr = u64::from_ne_bytes(ptr_buf);
-        if str_ptr == 0 {
+    let mut idx = 0usize;
+    while idx < MAX_ENVP_SCAN_ENTRIES {
+        let chunk_addr = envp_ptr.checked_add((idx * 8) as u64)?;
+        let _ = i64::try_from(chunk_addr).ok()?;
+        let max_by_entries = (MAX_ENVP_SCAN_ENTRIES - idx).min(ENVP_PTR_CHUNK_ENTRIES) * 8;
+        let max_by_addr = usize::try_from((i64::MAX as u64).saturating_sub(chunk_addr))
+            .unwrap_or(usize::MAX)
+            & !7usize;
+        let want_bytes = max_by_entries.min(max_by_addr);
+        if want_bytes < 8 {
             return None;
         }
-        let _ = i64::try_from(str_ptr).ok()?;
-        // Tolerant non-exact pread of up to 5 bytes so short entries like "A=1\0" near
-        // page boundaries never fail.
-        let n = pread_retry(&mem_file, &mut prefix, str_ptr).ok()?;
-        if n < 5 || &prefix != b"PATH=" {
-            continue;
+        let n = pread_retry(&mem_file, &mut chunk_buf[..want_bytes], chunk_addr).ok()?;
+        let count = n / 8;
+        if count == 0 {
+            return None;
         }
-        let val_ptr = str_ptr.checked_add(5)?;
-        let val_bytes = read_tracee_cstr_from_file(&mem_file, val_ptr, MAX_TRACEE_PATH_BYTES)?;
-        return String::from_utf8(val_bytes).ok();
+        for slot in 0..count {
+            let str_ptr =
+                u64::from_ne_bytes(chunk_buf[slot * 8..(slot + 1) * 8].try_into().unwrap());
+            if str_ptr == 0 {
+                return None;
+            }
+            let _ = i64::try_from(str_ptr).ok()?;
+            // Tolerant non-exact pread of up to 5 bytes so short entries like "A=1\0" near
+            // page boundaries never fail.
+            let pn = pread_retry(&mem_file, &mut prefix, str_ptr).ok()?;
+            if pn < 5 || &prefix != b"PATH=" {
+                continue;
+            }
+            let val_ptr = str_ptr.checked_add(5)?;
+            let val_bytes = read_tracee_cstr_from_file(&mem_file, val_ptr, MAX_TRACEE_PATH_BYTES)?;
+            return String::from_utf8(val_bytes).ok();
+        }
+        idx += count;
+    }
+    None
+}
+
+fn read_tracee_path_env(tid: u32, envp_ptr: u64) -> Option<String> {
+    if envp_ptr == 0 {
+        return None;
+    }
+    let _ = i64::try_from(envp_ptr).ok()?;
+    let Ok(pid) = libc::pid_t::try_from(tid) else {
+        return None;
+    };
+    if pid <= 0 {
+        return None;
+    }
+
+    let page_size = system_page_size();
+    let mut chunk_buf = [0u8; ENVP_PTR_CHUNK_ENTRIES * 8];
+    let mut prefixes = [[0u8; 5]; ENVP_PTR_CHUNK_ENTRIES];
+    let mut ptrs = Vec::with_capacity(ENVP_PTR_CHUNK_ENTRIES);
+    let mut local_iovs = Vec::with_capacity(ENVP_PTR_CHUNK_ENTRIES);
+    let mut remote_iovs = Vec::with_capacity(ENVP_PTR_CHUNK_ENTRIES);
+    let mut want_lens = Vec::with_capacity(ENVP_PTR_CHUNK_ENTRIES);
+
+    let mut idx = 0usize;
+    while idx < MAX_ENVP_SCAN_ENTRIES {
+        let chunk_addr = envp_ptr.checked_add((idx * 8) as u64)?;
+        let _ = i64::try_from(chunk_addr).ok()?;
+        let max_by_entries = (MAX_ENVP_SCAN_ENTRIES - idx).min(ENVP_PTR_CHUNK_ENTRIES) * 8;
+        let max_by_addr = usize::try_from((i64::MAX as u64).saturating_sub(chunk_addr))
+            .unwrap_or(usize::MAX)
+            & !7usize;
+        let want_bytes = max_by_entries.min(max_by_addr);
+        if want_bytes < 8 {
+            return None;
+        }
+        let n = match process_vm_read_page_clamped(tid, chunk_addr, &mut chunk_buf[..want_bytes]) {
+            VmReadOutcome::Read(n) => n,
+            VmReadOutcome::FallbackToProcMem => {
+                return read_tracee_path_env_proc_mem(tid, envp_ptr);
+            }
+            VmReadOutcome::Failed => return None,
+        };
+        let count = n / 8;
+        if count == 0 {
+            return read_tracee_path_env_proc_mem(tid, envp_ptr);
+        }
+
+        ptrs.clear();
+        let mut hit_null = false;
+        for slot in 0..count {
+            let str_ptr =
+                u64::from_ne_bytes(chunk_buf[slot * 8..(slot + 1) * 8].try_into().unwrap());
+            if str_ptr == 0 {
+                hit_null = true;
+                break;
+            }
+            if i64::try_from(str_ptr).is_err() || usize::try_from(str_ptr).is_err() {
+                // Fall back to sequential scan so an earlier valid "PATH=" entry in this
+                // chunk is still found identically to `read_tracee_path_env_proc_mem`.
+                return read_tracee_path_env_proc_mem(tid, envp_ptr);
+            }
+            ptrs.push(str_ptr);
+        }
+
+        if !ptrs.is_empty() {
+            local_iovs.clear();
+            remote_iovs.clear();
+            want_lens.clear();
+            let mut total_expected = 0usize;
+
+            for (prefix_buf, &str_ptr) in prefixes.iter_mut().zip(ptrs.iter()) {
+                let p_usize = str_ptr as usize;
+                let page_rem = page_size - (p_usize & (page_size - 1));
+                let want_len = 5usize.min(page_rem);
+                // CRITICAL: BOTH `local_iov.iov_len` and `remote_iov.iov_len` MUST be
+                // `want_len`; Linux `process_vm_readv` packs remote bytes sequentially across
+                // local iovecs, so mismatched lengths would shift subsequent prefixes.
+                local_iovs.push(libc::iovec {
+                    iov_base: prefix_buf.as_mut_ptr().cast(),
+                    iov_len: want_len,
+                });
+                remote_iovs.push(libc::iovec {
+                    iov_base: p_usize as *mut libc::c_void,
+                    iov_len: want_len,
+                });
+                want_lens.push(want_len);
+                total_expected += want_len;
+            }
+
+            let read_res = loop {
+                // SAFETY: `local_iovs` points into disjoint `prefixes[..ptrs.len()]` slices of
+                // length `want_len <= 5`, and `remote_iovs` are kernel-validated tracee addresses
+                // clamped to a single page.
+                let rc = unsafe {
+                    libc::process_vm_readv(
+                        pid,
+                        local_iovs.as_ptr(),
+                        local_iovs.len() as libc::c_ulong,
+                        remote_iovs.as_ptr(),
+                        remote_iovs.len() as libc::c_ulong,
+                        0,
+                    )
+                };
+                if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                break rc;
+            };
+            if read_res < 0 || (read_res as usize) != total_expected {
+                return read_tracee_path_env_proc_mem(tid, envp_ptr);
+            }
+
+            for (slot, &str_ptr) in ptrs.iter().enumerate() {
+                let want_len = want_lens[slot];
+                if want_len < 5 {
+                    if &prefixes[slot][..want_len] == &b"PATH="[..want_len] {
+                        return read_tracee_path_env_proc_mem(tid, envp_ptr);
+                    }
+                    continue;
+                }
+                if &prefixes[slot] != b"PATH=" {
+                    continue;
+                }
+                let val_ptr = str_ptr.checked_add(5)?;
+                let val_bytes = read_tracee_cstr(tid, val_ptr, MAX_TRACEE_PATH_BYTES)?;
+                return String::from_utf8(val_bytes).ok();
+            }
+        }
+
+        if hit_null {
+            return None;
+        }
+        idx += count;
     }
     None
 }
@@ -1336,7 +2105,7 @@ fn read_tracee_path_env(tid: u32, envp_ptr: u64) -> Option<String> {
 fn validate_notif_or_discard(
     listener_fd: RawFd,
     notif_id: u64,
-    state: &mut ObserverState,
+    state: &SharedObserverState,
 ) -> bool {
     match notif_id_valid(listener_fd, notif_id) {
         Ok(true) => true,
@@ -1446,7 +2215,8 @@ fn dispatch_single_path(
     listener_fd: RawFd,
     notif_id: u64,
     tid: u32,
-    state: &mut ObserverState,
+    state: &SharedObserverState,
+    sup_cache: &SharedSupervisorCache,
     base_kind: PathBaseKind,
     path_ptr: u64,
     null_means_empty: bool,
@@ -1454,26 +2224,45 @@ fn dispatch_single_path(
     tty_ctx: TtyPathContext,
     restricted_openat2_resolve: bool,
 ) -> SyscallReply {
-    let tgid = read_tracee_tgid(tid).unwrap_or(tid);
+    let (tgid, pending_tgid) = sup_cache.lookup_tgid(tid, false);
     let resolved = read_tracee_path_with_base(tid, base_kind, path_ptr, null_means_empty);
 
     if !validate_notif_or_discard(listener_fd, notif_id, state) {
         return SyscallReply::Continue;
     }
+    sup_cache.commit_tgid(pending_tgid);
 
     match resolved {
         Ok(ResolvedTraceePath::NullEfaultNoOp | ResolvedTraceePath::NonFilesystemPseudo) => {
             SyscallReply::Continue
         }
-        Ok(ResolvedTraceePath::Path { base_dir, raw_path }) => state.observe_path_op_with_tty_ctx(
-            tgid,
-            tid,
-            &base_dir,
-            &raw_path,
-            kind,
-            tty_ctx,
-            restricted_openat2_resolve,
-        ),
+        Ok(ResolvedTraceePath::Path { base_dir, raw_path }) => {
+            if !restricted_openat2_resolve
+                && matches!(kind, AccessKind::ReadOrStat { .. } | AccessKind::DirListing)
+                && let Some(reply) = state.with_read_lock(|s| {
+                    s.try_fast_observe_path_op(
+                        tgid,
+                        &base_dir,
+                        &raw_path,
+                        kind,
+                        restricted_openat2_resolve,
+                    )
+                })
+            {
+                return reply;
+            }
+            state.with_lock(|s| {
+                s.observe_path_op_with_tty_ctx(
+                    tgid,
+                    tid,
+                    &base_dir,
+                    &raw_path,
+                    kind,
+                    tty_ctx,
+                    restricted_openat2_resolve,
+                )
+            })
+        }
         Err(msg) => {
             state.disqualify(DisqualificationReason::TraceeMemoryReadFailed(msg));
             SyscallReply::Continue
@@ -1486,7 +2275,8 @@ fn dispatch_at_path_maybe_empty(
     listener_fd: RawFd,
     notif_id: u64,
     tid: u32,
-    state: &mut ObserverState,
+    state: &SharedObserverState,
+    sup_cache: &SharedSupervisorCache,
     dirfd: i32,
     path_ptr: u64,
     null_means_empty: bool,
@@ -1495,7 +2285,7 @@ fn dispatch_at_path_maybe_empty(
     kind_if_nonempty: AccessKind,
     tty_ctx: TtyPathContext,
 ) -> SyscallReply {
-    let tgid = read_tracee_tgid(tid).unwrap_or(tid);
+    let (tgid, pending_tgid) = sup_cache.lookup_tgid(tid, false);
     let raw_bytes_res = if null_means_empty && path_ptr == 0 {
         Ok(Vec::new())
     } else if path_ptr == 0 {
@@ -1565,6 +2355,7 @@ fn dispatch_at_path_maybe_empty(
     if !validate_notif_or_discard(listener_fd, notif_id, state) {
         return SyscallReply::Continue;
     }
+    sup_cache.commit_tgid(pending_tgid);
 
     match prep_res {
         Ok(Prep::Pseudo | Prep::EmptyNoOp) => SyscallReply::Continue,
@@ -1572,15 +2363,33 @@ fn dispatch_at_path_maybe_empty(
             base_dir,
             raw_path,
             kind,
-        }) => state.observe_path_op_with_tty_ctx(
-            tgid,
-            tid,
-            &base_dir,
-            &raw_path,
-            kind,
-            tty_ctx,
-            restricted_resolve,
-        ),
+        }) => {
+            if !restricted_resolve
+                && matches!(kind, AccessKind::ReadOrStat { .. } | AccessKind::DirListing)
+                && let Some(reply) = state.with_read_lock(|s| {
+                    s.try_fast_observe_path_op(
+                        tgid,
+                        &base_dir,
+                        &raw_path,
+                        kind,
+                        restricted_resolve,
+                    )
+                })
+            {
+                return reply;
+            }
+            state.with_lock(|s| {
+                s.observe_path_op_with_tty_ctx(
+                    tgid,
+                    tid,
+                    &base_dir,
+                    &raw_path,
+                    kind,
+                    tty_ctx,
+                    restricted_resolve,
+                )
+            })
+        }
         Err(msg) => {
             state.disqualify(DisqualificationReason::TraceeMemoryReadFailed(msg));
             SyscallReply::Continue
@@ -1592,11 +2401,12 @@ fn dispatch_fd_only(
     listener_fd: RawFd,
     notif_id: u64,
     tid: u32,
-    state: &mut ObserverState,
+    state: &SharedObserverState,
+    sup_cache: &SharedSupervisorCache,
     fd: i32,
     kind: AccessKind,
 ) {
-    let tgid = read_tracee_tgid(tid).unwrap_or(tid);
+    let (tgid, pending_tgid) = sup_cache.lookup_tgid(tid, false);
     // Pure-fd syscalls (getdents*, fchmod, fchown, ftruncate, f*xattr, futimens/futimes)
     // operate strictly on open fds, never AT_FDCWD.
     let target = read_tracee_real_fd(tid, fd);
@@ -1604,11 +2414,23 @@ fn dispatch_fd_only(
     if !validate_notif_or_discard(listener_fd, notif_id, state) {
         return;
     }
+    sup_cache.commit_tgid(pending_tgid);
 
     match target {
         Some(FdTargetKind::NonFilesystemPseudo) => {}
         Some(FdTargetKind::FilesystemPath(p)) => {
-            state.observe_path_op(tgid, tid, Path::new("/"), &p, kind, false, false);
+            if matches!(kind, AccessKind::DirListing)
+                && state
+                    .with_read_lock(|s| {
+                        s.try_fast_observe_path_op(tgid, Path::new("/"), &p, kind, false)
+                    })
+                    .is_some()
+            {
+                return;
+            }
+            state.with_lock(|s| {
+                s.observe_path_op(tgid, tid, Path::new("/"), &p, kind, false, false);
+            });
         }
         None => {
             state.disqualify(DisqualificationReason::TraceeMemoryReadFailed(format!(
@@ -1623,7 +2445,8 @@ fn dispatch_dual_path(
     listener_fd: RawFd,
     notif_id: u64,
     tid: u32,
-    state: &mut ObserverState,
+    state: &SharedObserverState,
+    sup_cache: &SharedSupervisorCache,
     old_base_kind: PathBaseKind,
     old_ptr: u64,
     old_follow_symlinks: bool,
@@ -1631,13 +2454,14 @@ fn dispatch_dual_path(
     new_ptr: u64,
     is_rename: bool,
 ) {
-    let tgid = read_tracee_tgid(tid).unwrap_or(tid);
+    let (tgid, pending_tgid) = sup_cache.lookup_tgid(tid, false);
     let old_res = read_tracee_path_with_base(tid, old_base_kind, old_ptr, false);
     let new_res = read_tracee_path_with_base(tid, new_base_kind, new_ptr, false);
 
     if !validate_notif_or_discard(listener_fd, notif_id, state) {
         return;
     }
+    sup_cache.commit_tgid(pending_tgid);
 
     let (old_base, old_raw) = match old_res {
         Ok(ResolvedTraceePath::NullEfaultNoOp) => return,
@@ -1669,29 +2493,33 @@ fn dispatch_dual_path(
         }
     };
 
-    state.observe_dual_path_mutation(
-        tgid,
-        tid,
-        &old_base,
-        &old_raw,
-        old_follow_symlinks,
-        &new_base,
-        &new_raw,
-        is_rename,
-    );
+    state.with_lock(|s| {
+        s.observe_dual_path_mutation(
+            tgid,
+            tid,
+            &old_base,
+            &old_raw,
+            old_follow_symlinks,
+            &new_base,
+            &new_raw,
+            is_rename,
+        );
+    });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch_socket_addr(
     listener_fd: RawFd,
     notif_id: u64,
     tid: u32,
-    state: &mut ObserverState,
+    state: &SharedObserverState,
+    sup_cache: &SharedSupervisorCache,
     op_name: &'static str,
     is_bind: bool,
     addr_ptr: u64,
     addrlen: u32,
 ) {
-    let tgid = read_tracee_tgid(tid).unwrap_or(tid);
+    let (tgid, pending_tgid) = sup_cache.lookup_tgid(tid, false);
     let endpoint = read_sockaddr_endpoint(tid, addr_ptr, addrlen);
     let cwd = match endpoint {
         Some(SocketEndpoint::UnixPath(ref p)) if !p.is_absolute() => read_tracee_cwd(tid),
@@ -1701,6 +2529,7 @@ fn dispatch_socket_addr(
     if !validate_notif_or_discard(listener_fd, notif_id, state) {
         return;
     }
+    sup_cache.commit_tgid(pending_tgid);
 
     let Some(endpoint) = endpoint else {
         state.disqualify(DisqualificationReason::TraceeMemoryReadFailed(format!(
@@ -1714,7 +2543,9 @@ fn dispatch_socket_addr(
         )));
         return;
     };
-    state.observe_socket_op(tgid, tid, op_name, is_bind, &base_dir, endpoint);
+    state.with_lock(|s| {
+        s.observe_socket_op(tgid, tid, op_name, is_bind, &base_dir, endpoint);
+    });
 }
 
 fn open_flags_to_access(flags: libc::c_int, no_symlinks: bool) -> (AccessKind, TtyPathContext) {
@@ -1738,7 +2569,8 @@ fn open_flags_to_access(flags: libc::c_int, no_symlinks: bool) -> (AccessKind, T
 fn handle_notification(
     listener_fd: RawFd,
     notif: &libc::seccomp_notif,
-    state: &mut ObserverState,
+    state: &SharedObserverState,
+    sup_cache: &SharedSupervisorCache,
 ) -> SyscallReply {
     if notif.data.arch != AUDIT_ARCH_NATIVE {
         state.disqualify(DisqualificationReason::UnsupportedCompatSyscall(format!(
@@ -1772,18 +2604,21 @@ fn handle_notification(
     match nr {
         // Sockets
         libc::SYS_socket => {
-            let tgid = read_tracee_tgid(tid).unwrap_or(tid);
+            let (tgid, pending_tgid) = sup_cache.lookup_tgid(tid, false);
             if !validate_notif_or_discard(listener_fd, notif.id, state) {
                 return SyscallReply::Continue;
             }
-            state.observe_socket_op(
-                tgid,
-                tid,
-                "socket",
-                false,
-                Path::new("/"),
-                SocketEndpoint::OtherDomain(args[0] as i32),
-            );
+            sup_cache.commit_tgid(pending_tgid);
+            state.with_lock(|s| {
+                s.observe_socket_op(
+                    tgid,
+                    tid,
+                    "socket",
+                    false,
+                    Path::new("/"),
+                    SocketEndpoint::OtherDomain(args[0] as i32),
+                );
+            });
             SyscallReply::Continue
         }
         libc::SYS_connect => {
@@ -1792,6 +2627,7 @@ fn handle_notification(
                 notif.id,
                 tid,
                 state,
+                sup_cache,
                 "connect",
                 false,
                 args[1],
@@ -1805,6 +2641,7 @@ fn handle_notification(
                 notif.id,
                 tid,
                 state,
+                sup_cache,
                 "bind",
                 true,
                 args[1],
@@ -1818,6 +2655,7 @@ fn handle_notification(
                 notif.id,
                 tid,
                 state,
+                sup_cache,
                 "sendto",
                 false,
                 args[4],
@@ -1826,7 +2664,7 @@ fn handle_notification(
             SyscallReply::Continue
         }
         libc::SYS_sendmsg => {
-            let tgid = read_tracee_tgid(tid).unwrap_or(tid);
+            let (tgid, pending_tgid) = sup_cache.lookup_tgid(tid, false);
             let hdr_bytes = read_tracee_bytes(tid, args[1], std::mem::size_of::<RawUserMsghdr>());
             let endpoint = hdr_bytes.as_ref().and_then(|b| {
                 // SAFETY: `b` has exact size_of::<RawUserMsghdr>() bytes.
@@ -1842,6 +2680,7 @@ fn handle_notification(
             if !validate_notif_or_discard(listener_fd, notif.id, state) {
                 return SyscallReply::Continue;
             }
+            sup_cache.commit_tgid(pending_tgid);
             let Some(endpoint) = endpoint else {
                 state.disqualify(DisqualificationReason::TraceeMemoryReadFailed(
                     "failed reading RawUserMsghdr/sockaddr in sendmsg".to_string(),
@@ -1854,11 +2693,13 @@ fn handle_notification(
                 )));
                 return SyscallReply::Continue;
             };
-            state.observe_socket_op(tgid, tid, "sendmsg", false, &base_dir, endpoint);
+            state.with_lock(|s| {
+                s.observe_socket_op(tgid, tid, "sendmsg", false, &base_dir, endpoint);
+            });
             SyscallReply::Continue
         }
         libc::SYS_sendmmsg => {
-            let tgid = read_tracee_tgid(tid).unwrap_or(tid);
+            let (tgid, pending_tgid) = sup_cache.lookup_tgid(tid, false);
             let vlen = args[2] as u32;
             if vlen > MAX_SENDMMSG_VLEN {
                 if validate_notif_or_discard(listener_fd, notif.id, state) {
@@ -1870,14 +2711,17 @@ fn handle_notification(
             }
             if vlen == 0 {
                 if validate_notif_or_discard(listener_fd, notif.id, state) {
-                    state.observe_socket_op(
-                        tgid,
-                        tid,
-                        "sendmmsg",
-                        false,
-                        Path::new("/"),
-                        SocketEndpoint::UnnamedUnix,
-                    );
+                    sup_cache.commit_tgid(pending_tgid);
+                    state.with_lock(|s| {
+                        s.observe_socket_op(
+                            tgid,
+                            tid,
+                            "sendmmsg",
+                            false,
+                            Path::new("/"),
+                            SocketEndpoint::UnnamedUnix,
+                        );
+                    });
                 }
                 return SyscallReply::Continue;
             }
@@ -1918,6 +2762,7 @@ fn handle_notification(
             if !validate_notif_or_discard(listener_fd, notif.id, state) {
                 return SyscallReply::Continue;
             }
+            sup_cache.commit_tgid(pending_tgid);
             let Some(endpoints) = endpoints else {
                 state.disqualify(DisqualificationReason::TraceeMemoryReadFailed(
                     "failed reading mmsghdr array in sendmmsg".to_string(),
@@ -1930,12 +2775,14 @@ fn handle_notification(
                 )));
                 return SyscallReply::Continue;
             };
-            for ep in endpoints {
-                state.observe_socket_op(tgid, tid, "sendmmsg", false, &base_dir, ep);
-                if state.is_disqualified() {
-                    break;
+            state.with_lock(|s| {
+                for ep in endpoints {
+                    s.observe_socket_op(tgid, tid, "sendmmsg", false, &base_dir, ep);
+                    if s.is_disqualified() {
+                        break;
+                    }
                 }
-            }
+            });
             SyscallReply::Continue
         }
 
@@ -1949,6 +2796,7 @@ fn handle_notification(
                 notif.id,
                 tid,
                 state,
+                sup_cache,
                 dirfd,
                 args[1],
                 false,
@@ -1991,6 +2839,7 @@ fn handle_notification(
                 notif.id,
                 tid,
                 state,
+                sup_cache,
                 dirfd,
                 args[1],
                 false,
@@ -2012,6 +2861,7 @@ fn handle_notification(
                 notif.id,
                 tid,
                 state,
+                sup_cache,
                 dirfd,
                 args[1],
                 false,
@@ -2033,6 +2883,7 @@ fn handle_notification(
                 notif.id,
                 tid,
                 state,
+                sup_cache,
                 dirfd,
                 args[1],
                 allow_empty,
@@ -2049,6 +2900,7 @@ fn handle_notification(
             notif.id,
             tid,
             state,
+            sup_cache,
             args[0] as i32,
             args[1],
             false,
@@ -2067,6 +2919,7 @@ fn handle_notification(
                 notif.id,
                 tid,
                 state,
+                sup_cache,
                 args[0] as i32,
                 args[1],
                 false,
@@ -2083,6 +2936,7 @@ fn handle_notification(
             notif.id,
             tid,
             state,
+            sup_cache,
             args[0] as i32,
             args[1],
             false,
@@ -2098,6 +2952,7 @@ fn handle_notification(
             notif.id,
             tid,
             state,
+            sup_cache,
             PathBaseKind::Cwd,
             args[0],
             false,
@@ -2113,6 +2968,7 @@ fn handle_notification(
                 notif.id,
                 tid,
                 state,
+                sup_cache,
                 args[0] as i32,
                 AccessKind::DirListing,
             );
@@ -2125,6 +2981,7 @@ fn handle_notification(
             notif.id,
             tid,
             state,
+            sup_cache,
             args[0] as i32,
             args[1],
             false,
@@ -2140,6 +2997,7 @@ fn handle_notification(
             notif.id,
             tid,
             state,
+            sup_cache,
             args[1] as i32,
             args[2],
             false,
@@ -2160,6 +3018,7 @@ fn handle_notification(
                 notif.id,
                 tid,
                 state,
+                sup_cache,
                 args[0] as i32,
                 AccessKind::Mutation {
                     follow_symlinks: false,
@@ -2172,6 +3031,7 @@ fn handle_notification(
             notif.id,
             tid,
             state,
+            sup_cache,
             args[0] as i32,
             args[1],
             false,
@@ -2191,6 +3051,7 @@ fn handle_notification(
                 notif.id,
                 tid,
                 state,
+                sup_cache,
                 args[0] as i32,
                 args[1],
                 false,
@@ -2211,6 +3072,7 @@ fn handle_notification(
                 notif.id,
                 tid,
                 state,
+                sup_cache,
                 args[0] as i32,
                 args[1],
                 false,
@@ -2231,6 +3093,7 @@ fn handle_notification(
                     notif.id,
                     tid,
                     state,
+                    sup_cache,
                     dirfd,
                     AccessKind::Mutation {
                         follow_symlinks: false,
@@ -2244,6 +3107,7 @@ fn handle_notification(
                     notif.id,
                     tid,
                     state,
+                    sup_cache,
                     dirfd,
                     args[1],
                     false,
@@ -2261,6 +3125,7 @@ fn handle_notification(
             notif.id,
             tid,
             state,
+            sup_cache,
             PathBaseKind::Cwd,
             args[0],
             false,
@@ -2275,6 +3140,7 @@ fn handle_notification(
             notif.id,
             tid,
             state,
+            sup_cache,
             PathBaseKind::Cwd,
             args[0],
             false,
@@ -2295,7 +3161,7 @@ fn handle_notification(
             let allow_empty = (flags & libc::AT_EMPTY_PATH) != 0;
             let old_follow = (flags & libc::AT_SYMLINK_FOLLOW) != 0;
 
-            let tgid = read_tracee_tgid(tid).unwrap_or(tid);
+            let (tgid, pending_tgid) = sup_cache.lookup_tgid(tid, false);
             let old_resolved = if old_ptr == 0 {
                 Ok((ResolvedTraceePath::NullEfaultNoOp, false))
             } else {
@@ -2362,6 +3228,7 @@ fn handle_notification(
             if !validate_notif_or_discard(listener_fd, notif.id, state) {
                 return SyscallReply::Continue;
             }
+            sup_cache.commit_tgid(pending_tgid);
 
             let (old_base, old_raw, effective_old_follow) = match old_resolved {
                 Ok((ResolvedTraceePath::NullEfaultNoOp, _)) => return SyscallReply::Continue,
@@ -2393,16 +3260,18 @@ fn handle_notification(
                     return SyscallReply::Continue;
                 }
             };
-            state.observe_dual_path_mutation(
-                tgid,
-                tid,
-                &old_base,
-                &old_raw,
-                effective_old_follow,
-                &new_base,
-                &new_raw,
-                false,
-            );
+            state.with_lock(|s| {
+                s.observe_dual_path_mutation(
+                    tgid,
+                    tid,
+                    &old_base,
+                    &old_raw,
+                    effective_old_follow,
+                    &new_base,
+                    &new_raw,
+                    false,
+                );
+            });
             SyscallReply::Continue
         }
         nr if nr == SYS_RENAMEAT_NR || nr == libc::SYS_renameat2 => {
@@ -2411,6 +3280,7 @@ fn handle_notification(
                 notif.id,
                 tid,
                 state,
+                sup_cache,
                 PathBaseKind::At {
                     dirfd: args[0] as i32,
                     allow_empty_path: false,
@@ -2431,7 +3301,7 @@ fn handle_notification(
 
         // Exec
         libc::SYS_execve => {
-            let tgid = read_tracee_tgid(tid).unwrap_or(tid);
+            let (tgid, pending_tgid) = sup_cache.lookup_tgid(tid, true);
             let path_res = read_tracee_path_with_base(tid, PathBaseKind::Cwd, args[0], false);
             let tracee_cwd = read_tracee_cwd(tid);
             let child_path_env = read_tracee_path_env(tid, args[2]);
@@ -2439,17 +3309,20 @@ fn handle_notification(
             if !validate_notif_or_discard(listener_fd, notif.id, state) {
                 return SyscallReply::Continue;
             }
+            sup_cache.commit_tgid(pending_tgid);
             match path_res {
                 Ok(ResolvedTraceePath::NullEfaultNoOp) => {}
                 Ok(ResolvedTraceePath::Path { base_dir, raw_path }) => {
-                    state.observe_exec(
-                        tgid,
-                        tid,
-                        &base_dir,
-                        &raw_path,
-                        tracee_cwd.as_deref(),
-                        child_path_env.as_deref(),
-                    );
+                    state.with_lock(|s| {
+                        s.observe_exec(
+                            tgid,
+                            tid,
+                            &base_dir,
+                            &raw_path,
+                            tracee_cwd.as_deref(),
+                            child_path_env.as_deref(),
+                        );
+                    });
                 }
                 Ok(ResolvedTraceePath::NonFilesystemPseudo) => {
                     state.disqualify(DisqualificationReason::UnsupportedSandboxOrAsyncIo(
@@ -2464,7 +3337,7 @@ fn handle_notification(
             let dirfd = args[0] as i32;
             let flags = args[4] as libc::c_int;
             let allow_empty = (flags & libc::AT_EMPTY_PATH) != 0;
-            let tgid = read_tracee_tgid(tid).unwrap_or(tid);
+            let (tgid, pending_tgid) = sup_cache.lookup_tgid(tid, true);
             let path_res = read_tracee_path_with_base(
                 tid,
                 PathBaseKind::At {
@@ -2481,17 +3354,20 @@ fn handle_notification(
             if !validate_notif_or_discard(listener_fd, notif.id, state) {
                 return SyscallReply::Continue;
             }
+            sup_cache.commit_tgid(pending_tgid);
             match path_res {
                 Ok(ResolvedTraceePath::NullEfaultNoOp) => {}
                 Ok(ResolvedTraceePath::Path { base_dir, raw_path }) => {
-                    state.observe_exec(
-                        tgid,
-                        tid,
-                        &base_dir,
-                        &raw_path,
-                        tracee_cwd.as_deref(),
-                        child_path_env.as_deref(),
-                    );
+                    state.with_lock(|s| {
+                        s.observe_exec(
+                            tgid,
+                            tid,
+                            &base_dir,
+                            &raw_path,
+                            tracee_cwd.as_deref(),
+                            child_path_env.as_deref(),
+                        );
+                    });
                 }
                 Ok(ResolvedTraceePath::NonFilesystemPseudo) => {
                     state.disqualify(DisqualificationReason::UnsupportedSandboxOrAsyncIo(
@@ -2513,6 +3389,7 @@ fn handle_notification(
                 notif.id,
                 tid,
                 state,
+                sup_cache,
                 PathBaseKind::Cwd,
                 args[0],
                 false,
@@ -2527,6 +3404,7 @@ fn handle_notification(
             notif.id,
             tid,
             state,
+            sup_cache,
             PathBaseKind::Cwd,
             args[0],
             false,
@@ -2542,6 +3420,7 @@ fn handle_notification(
             notif.id,
             tid,
             state,
+            sup_cache,
             PathBaseKind::Cwd,
             args[0],
             false,
@@ -2557,6 +3436,7 @@ fn handle_notification(
             notif.id,
             tid,
             state,
+            sup_cache,
             PathBaseKind::Cwd,
             args[0],
             false,
@@ -2572,6 +3452,7 @@ fn handle_notification(
             notif.id,
             tid,
             state,
+            sup_cache,
             PathBaseKind::Cwd,
             args[0],
             false,
@@ -2588,6 +3469,7 @@ fn handle_notification(
                 notif.id,
                 tid,
                 state,
+                sup_cache,
                 args[0] as i32,
                 AccessKind::DirListing,
             );
@@ -2603,6 +3485,7 @@ fn handle_notification(
             notif.id,
             tid,
             state,
+            sup_cache,
             PathBaseKind::Cwd,
             args[0],
             false,
@@ -2618,6 +3501,7 @@ fn handle_notification(
             notif.id,
             tid,
             state,
+            sup_cache,
             PathBaseKind::Cwd,
             args[1],
             false,
@@ -2634,6 +3518,7 @@ fn handle_notification(
                 notif.id,
                 tid,
                 state,
+                sup_cache,
                 PathBaseKind::Cwd,
                 args[0],
                 false,
@@ -2653,6 +3538,7 @@ fn handle_notification(
                     notif.id,
                     tid,
                     state,
+                    sup_cache,
                     dirfd,
                     AccessKind::Mutation {
                         follow_symlinks: false,
@@ -2665,6 +3551,7 @@ fn handle_notification(
                     notif.id,
                     tid,
                     state,
+                    sup_cache,
                     dirfd,
                     args[1],
                     false,
@@ -2684,6 +3571,7 @@ fn handle_notification(
                 notif.id,
                 tid,
                 state,
+                sup_cache,
                 PathBaseKind::Cwd,
                 args[0],
                 false,
@@ -2700,6 +3588,7 @@ fn handle_notification(
                 notif.id,
                 tid,
                 state,
+                sup_cache,
                 PathBaseKind::Cwd,
                 args[0],
                 false,
@@ -2745,6 +3634,7 @@ mod tests {
             daemon_socket_parent_dir: None,
             outer_path_entries: Vec::new(),
             allow_tier2: true,
+            private_jobserver_tokens: None,
         }
     }
 
@@ -2810,5 +3700,471 @@ mod tests {
         assert!(!run.private_tmp_dir.exists());
         assert_eq!(run.stdout.len(), 70 * 4097);
         assert_eq!(run.stderr.len(), 70 * 4097);
+    }
+
+    #[test]
+    fn rewrite_makeflags_value_handles_fifo_pipe_and_passthrough() {
+        let fifo_path = PathBuf::from("/tmp/private-run/.shardc-jobserver-fifo");
+        let repl = JobserverReplacement {
+            fifo_path: Some(fifo_path.clone()),
+            pipe_fds: Some((11, 12)),
+        };
+
+        assert_eq!(
+            rewrite_makeflags_value("-j --jobserver-auth=fifo:/tmp/ext -s", &repl),
+            Some(format!("-j --jobserver-auth=fifo:{} -s", fifo_path.display()))
+        );
+        assert_eq!(
+            rewrite_makeflags_value(
+                "-j --jobserver-fds=7,8 --jobserver-auth=7,8 V=1",
+                &repl
+            ),
+            Some("-j --jobserver-fds=11,12 --jobserver-auth=11,12 V=1".to_string())
+        );
+        assert_eq!(
+            rewrite_makeflags_value("-j --jobserver-auth=-2,-2 -s", &repl),
+            None
+        );
+        assert_eq!(rewrite_makeflags_value("-j4 -s", &repl), None);
+
+        // Whitespace in private_tmp_dir skips FIFO creation while preserving non-whitespace pipe setup.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let space_dir = tmp.path().join("dir with space");
+        fs::create_dir_all(&space_dir).expect("create space_dir");
+        let env_fifo_only = vec![(
+            OsString::from("CARGO_MAKEFLAGS"),
+            OsString::from("-j --jobserver-auth=fifo:/tmp/outer-fifo"),
+        )];
+        assert!(
+            setup_private_jobserver(&space_dir, &env_fifo_only, Some(4))
+                .expect("setup_private_jobserver")
+                .is_none()
+        );
+        assert!(!space_dir.join(PRIVATE_JOBSERVER_FIFO_NAME).exists());
+    }
+
+    #[test]
+    fn supervisor_cache_validated_commit_refresh_and_cap() {
+        // SAFETY: SYS_gettid takes no arguments.
+        let cur_tid = unsafe { libc::syscall(libc::SYS_gettid) } as u32;
+        let pid = std::process::id();
+
+        let cache = SharedSupervisorCache::new();
+
+        let (tgid, pending) = cache.lookup_tgid(cur_tid, false);
+        assert_eq!(tgid, pid);
+        assert_eq!(pending, Some((cur_tid, pid)));
+        assert!(
+            cache.inner.lock().unwrap().tid_to_tgid.is_empty(),
+            "lookup_tgid must not insert before commit_tgid"
+        );
+
+        cache.commit_tgid(pending);
+        assert_eq!(
+            cache.inner.lock().unwrap().tid_to_tgid.get(&cur_tid),
+            Some(&pid)
+        );
+
+        let (tgid_hit, pending_hit) = cache.lookup_tgid(cur_tid, false);
+        assert_eq!(tgid_hit, pid);
+        assert_eq!(pending_hit, None);
+
+        let (tgid_refresh, pending_refresh) = cache.lookup_tgid(cur_tid, true);
+        assert_eq!(tgid_refresh, pid);
+        assert_eq!(pending_refresh, Some((cur_tid, pid)));
+
+        let cap_cache = SharedSupervisorCache::new();
+        for i in 0..MAX_TID_TGID_CACHE_ENTRIES as u32 {
+            cap_cache.commit_tgid(Some((1_000_000 + i, 2_000_000 + i)));
+        }
+        assert_eq!(
+            cap_cache.inner.lock().unwrap().tid_to_tgid.len(),
+            MAX_TID_TGID_CACHE_ENTRIES
+        );
+
+        // Updating an already-cached key at capacity does not trigger a clear.
+        cap_cache.commit_tgid(Some((1_000_000, 9_999_999)));
+        assert_eq!(
+            cap_cache.inner.lock().unwrap().tid_to_tgid.len(),
+            MAX_TID_TGID_CACHE_ENTRIES
+        );
+
+        // Inserting a new key at capacity clears the map before inserting.
+        cap_cache.commit_tgid(Some((3_000_000, 42)));
+        let cap_guard = cap_cache.inner.lock().unwrap();
+        assert_eq!(cap_guard.tid_to_tgid.len(), 1);
+        assert_eq!(cap_guard.tid_to_tgid.get(&3_000_000), Some(&42));
+    }
+
+    #[test]
+    fn notif_dispatch_queue_drains_all_batches_across_workers_before_close() {
+        let queue = Arc::new(NotifDispatchQueue::new());
+        let seen = Arc::new(Mutex::new(Vec::<u64>::new()));
+
+        let make_notif = |id: u64| -> libc::seccomp_notif {
+            // SAFETY: `libc::seccomp_notif` is a plain C struct whose all-zeros pattern is valid.
+            let mut notif: libc::seccomp_notif = unsafe { std::mem::zeroed() };
+            notif.id = id;
+            notif
+        };
+
+        let mut workers = Vec::with_capacity(4);
+        for _ in 0..4 {
+            let q = Arc::clone(&queue);
+            let out = Arc::clone(&seen);
+            workers.push(thread::spawn(move || {
+                while let Some(notif) = q.pop() {
+                    out.lock().unwrap().push(notif.id);
+                }
+            }));
+        }
+
+        let mut expected = Vec::new();
+        let mut next_id = 1u64;
+        let batch_sizes = [1usize, 5, 1, 17, 64, 3, 1, 32];
+        for size in batch_sizes {
+            let mut batch = Vec::with_capacity(size);
+            for _ in 0..size {
+                expected.push(next_id);
+                batch.push(make_notif(next_id));
+                next_id += 1;
+            }
+            queue.push_batch(&mut batch);
+            assert!(batch.is_empty(), "push_batch must drain caller Vec");
+        }
+
+        queue.close();
+        for handle in workers {
+            handle.join().expect("worker thread panicked");
+        }
+
+        let mut actual = seen.lock().unwrap().clone();
+        actual.sort_unstable();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn read_tracee_path_env_chunked_finds_path_across_chunk_boundary() {
+        // SAFETY: SYS_gettid takes no arguments.
+        let cur_tid = unsafe { libc::syscall(libc::SYS_gettid) } as u32;
+
+        // (a) NULL envp_ptr returns None.
+        assert_eq!(read_tracee_path_env(cur_tid, 0), None);
+
+        // (b) Short NULL-terminated envp (< 64 entries).
+        let short_strings = vec![
+            CString::new("A=1").expect("CString"),
+            CString::new("PATH=/short").expect("CString"),
+        ];
+        let mut short_ptrs: Vec<u64> = short_strings.iter().map(|s| s.as_ptr() as u64).collect();
+        short_ptrs.push(0);
+        assert_eq!(
+            read_tracee_path_env(cur_tid, short_ptrs.as_ptr() as u64),
+            Some("/short".to_string())
+        );
+
+        // (c) >70 entries with "PATH=/custom/bin" at index 68 (past the first 64-entry chunk).
+        let long_with_path: Vec<CString> = (0..75)
+            .map(|i| {
+                if i == 68 {
+                    CString::new("PATH=/custom/bin").expect("CString")
+                } else {
+                    CString::new(format!("VAR_{i}=val_{i}")).expect("CString")
+                }
+            })
+            .collect();
+        let mut long_with_path_ptrs: Vec<u64> =
+            long_with_path.iter().map(|s| s.as_ptr() as u64).collect();
+        long_with_path_ptrs.push(0);
+        assert_eq!(
+            read_tracee_path_env(cur_tid, long_with_path_ptrs.as_ptr() as u64),
+            Some("/custom/bin".to_string())
+        );
+
+        // (d) >70 entries without "PATH=" returns None.
+        let long_no_path: Vec<CString> = (0..75)
+            .map(|i| CString::new(format!("OTHER_{i}=val_{i}")).expect("CString"))
+            .collect();
+        let mut long_no_path_ptrs: Vec<u64> =
+            long_no_path.iter().map(|s| s.as_ptr() as u64).collect();
+        long_no_path_ptrs.push(0);
+        assert_eq!(
+            read_tracee_path_env(cur_tid, long_no_path_ptrs.as_ptr() as u64),
+            None
+        );
+    }
+
+    #[test]
+    fn process_vm_readv_reads_self_cstr_and_bytes_with_page_boundaries_and_errors() {
+        struct MmapRegion {
+            ptr: *mut libc::c_void,
+            len: usize,
+        }
+
+        impl MmapRegion {
+            fn new_rw(len: usize) -> Self {
+                // SAFETY: anonymous private mapping with a positive page-multiple length.
+                let ptr = unsafe {
+                    libc::mmap(
+                        std::ptr::null_mut(),
+                        len,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                        -1,
+                        0,
+                    )
+                };
+                assert_ne!(
+                    ptr,
+                    libc::MAP_FAILED,
+                    "mmap failed: {}",
+                    io::Error::last_os_error()
+                );
+                Self { ptr, len }
+            }
+
+            fn as_ptr(&self) -> *mut u8 {
+                self.ptr.cast::<u8>()
+            }
+        }
+
+        impl Drop for MmapRegion {
+            fn drop(&mut self) {
+                // SAFETY: `self.ptr` and `self.len` come from a successful `mmap`.
+                unsafe {
+                    libc::munmap(self.ptr, self.len);
+                }
+            }
+        }
+
+        // SAFETY: SYS_gettid takes no arguments.
+        let cur_tid = unsafe { libc::syscall(libc::SYS_gettid) } as u32;
+        let page_size = system_page_size();
+
+        // 1. Two contiguous readable pages: NUL-terminated string and raw bytes crossing boundary.
+        let region1 = MmapRegion::new_rw(page_size * 2);
+        let cstr_bytes = b"hello_across_page\0";
+        // SAFETY: `page_size - 8 + cstr_bytes.len() <= 2 * page_size`.
+        unsafe {
+            let cstr_start = region1.as_ptr().add(page_size - 8);
+            std::ptr::copy_nonoverlapping(cstr_bytes.as_ptr(), cstr_start, cstr_bytes.len());
+            assert_eq!(
+                read_tracee_cstr(cur_tid, cstr_start as u64, 64),
+                Some(b"hello_across_page".to_vec())
+            );
+
+            let raw_start = region1.as_ptr().add(page_size - 32);
+            let raw_pattern: Vec<u8> = (0u8..64).map(|i| i.wrapping_mul(3).wrapping_add(1)).collect();
+            std::ptr::copy_nonoverlapping(raw_pattern.as_ptr(), raw_start, raw_pattern.len());
+            assert_eq!(
+                read_tracee_bytes(cur_tid, raw_start as u64, raw_pattern.len()),
+                Some(raw_pattern)
+            );
+        }
+
+        // 2. Two pages with page 2 protected as PROT_NONE (guard page).
+        let region2 = MmapRegion::new_rw(page_size * 2);
+        // SAFETY: `region2` is `2 * page_size` bytes long; protecting the second page is valid.
+        let mprotect_rc = unsafe {
+            libc::mprotect(
+                region2.as_ptr().add(page_size).cast::<libc::c_void>(),
+                page_size,
+                libc::PROT_NONE,
+            )
+        };
+        assert_eq!(
+            mprotect_rc,
+            0,
+            "mprotect failed: {}",
+            io::Error::last_os_error()
+        );
+
+        // Short NUL-terminated string within 16 bytes of the guard page: an un-clamped
+        // 256-byte read would fault on page 2, whereas page clamping reads cleanly.
+        // SAFETY: `edge_start`..`edge_start + 5` lies within page 1 (`RW`).
+        unsafe {
+            let edge_bytes = b"edge\0";
+            let edge_start = region2.as_ptr().add(page_size - 10);
+            std::ptr::copy_nonoverlapping(edge_bytes.as_ptr(), edge_start, edge_bytes.len());
+            assert_eq!(
+                read_tracee_cstr(cur_tid, edge_start as u64, 256),
+                Some(b"edge".to_vec())
+            );
+
+            // Unterminated bytes running right up to the PROT_NONE guard page.
+            let unterm_start = region2.as_ptr().add(page_size - 12);
+            std::ptr::write_bytes(unterm_start, b'A', 12);
+            assert_eq!(read_tracee_cstr(cur_tid, unterm_start as u64, 256), None);
+
+            // String longer than `max_len`.
+            let long_bytes = b"toolong\0";
+            let long_start = region2.as_ptr();
+            std::ptr::copy_nonoverlapping(long_bytes.as_ptr(), long_start, long_bytes.len());
+            assert_eq!(read_tracee_cstr(cur_tid, long_start as u64, 4), None);
+
+            // `read_tracee_bytes` spanning into the PROT_NONE guard page.
+            let span_start = region2.as_ptr().add(page_size - 8);
+            assert_eq!(read_tracee_bytes(cur_tid, span_start as u64, 16), None);
+
+            // Zero-length read on valid non-null pointer vs null pointer.
+            assert_eq!(read_tracee_bytes(cur_tid, long_start as u64, 0), Some(Vec::new()));
+            assert_eq!(read_tracee_bytes(cur_tid, 0, 0), None);
+        }
+
+        // Error / boundary pointers.
+        assert_eq!(read_tracee_cstr(cur_tid, 0, 16), None);
+        assert_eq!(read_tracee_cstr(cur_tid, u64::MAX, 16), None);
+        assert_eq!(read_tracee_bytes(cur_tid, 0, 16), None);
+        assert_eq!(read_tracee_bytes(cur_tid, u64::MAX, 16), None);
+    }
+
+    #[test]
+    fn read_tracee_path_env_batched_vm_readv_matches_proc_mem_and_page_boundaries() {
+        struct MmapGuard {
+            ptr: *mut libc::c_void,
+            len: usize,
+        }
+
+        impl MmapGuard {
+            fn new_rw(len: usize) -> Self {
+                // SAFETY: anonymous private mapping with a positive page-multiple length.
+                let ptr = unsafe {
+                    libc::mmap(
+                        std::ptr::null_mut(),
+                        len,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                        -1,
+                        0,
+                    )
+                };
+                assert_ne!(
+                    ptr,
+                    libc::MAP_FAILED,
+                    "mmap failed: {}",
+                    io::Error::last_os_error()
+                );
+                Self { ptr, len }
+            }
+
+            fn as_ptr(&self) -> *mut u8 {
+                self.ptr.cast::<u8>()
+            }
+        }
+
+        impl Drop for MmapGuard {
+            fn drop(&mut self) {
+                // SAFETY: `self.ptr` and `self.len` come from a successful `mmap`.
+                unsafe {
+                    libc::munmap(self.ptr, self.len);
+                }
+            }
+        }
+
+        // SAFETY: SYS_gettid takes no arguments.
+        let cur_tid = unsafe { libc::syscall(libc::SYS_gettid) } as u32;
+
+        // 1. 75 entries spanning 2 chunks, including short entries and PATH= in chunk 2.
+        let mut multi_strings = Vec::with_capacity(ENVP_PTR_CHUNK_ENTRIES + 11);
+        for i in 0..(ENVP_PTR_CHUNK_ENTRIES + 11) {
+            let s = if i == 0 {
+                "A=1".to_string()
+            } else if i == 1 {
+                "PAT=x".to_string()
+            } else if i == ENVP_PTR_CHUNK_ENTRIES + 5 {
+                "PATH=/custom/bin:/usr/bin".to_string()
+            } else {
+                format!("VAR_{i}=value_{i}")
+            };
+            multi_strings.push(CString::new(s).expect("CString"));
+        }
+        let mut multi_ptrs: Vec<u64> = multi_strings.iter().map(|s| s.as_ptr() as u64).collect();
+        multi_ptrs.push(0);
+        assert_eq!(
+            read_tracee_path_env(cur_tid, multi_ptrs.as_ptr() as u64),
+            Some("/custom/bin:/usr/bin".to_string())
+        );
+        assert_eq!(
+            read_tracee_path_env_proc_mem(cur_tid, multi_ptrs.as_ptr() as u64),
+            Some("/custom/bin:/usr/bin".to_string())
+        );
+
+        // 2. envp without PATH= returns None.
+        let no_path_strings: Vec<CString> = (0..(ENVP_PTR_CHUNK_ENTRIES + 11))
+            .map(|i| CString::new(format!("OTHER_{i}=value_{i}")).expect("CString"))
+            .collect();
+        let mut no_path_ptrs: Vec<u64> =
+            no_path_strings.iter().map(|s| s.as_ptr() as u64).collect();
+        no_path_ptrs.push(0);
+        assert_eq!(
+            read_tracee_path_env(cur_tid, no_path_ptrs.as_ptr() as u64),
+            None
+        );
+        assert_eq!(
+            read_tracee_path_env_proc_mem(cur_tid, no_path_ptrs.as_ptr() as u64),
+            None
+        );
+
+        // 3. Page-boundary tests with a 2-page mmap region.
+        let page_size = system_page_size();
+        let region = MmapGuard::new_rw(page_size * 2);
+
+        // (a) Guard-page short entry before PATH= in the same chunk.
+        // SAFETY: `region` has length `2 * page_size`.
+        let mprotect_none_rc = unsafe {
+            libc::mprotect(
+                region.as_ptr().add(page_size).cast::<libc::c_void>(),
+                page_size,
+                libc::PROT_NONE,
+            )
+        };
+        assert_eq!(
+            mprotect_none_rc,
+            0,
+            "mprotect PROT_NONE failed: {}",
+            io::Error::last_os_error()
+        );
+        let short_entry = b"A=1\0";
+        // SAFETY: `page_size - 4 .. page_size` is inside page 1 (RW).
+        let short_ptr = unsafe {
+            let p = region.as_ptr().add(page_size - 4);
+            std::ptr::copy_nonoverlapping(short_entry.as_ptr(), p, short_entry.len());
+            p as u64
+        };
+        let after_short = CString::new("PATH=/after-short").expect("CString");
+        let guard_chunk_ptrs = [short_ptr, after_short.as_ptr() as u64, 0];
+        assert_eq!(
+            read_tracee_path_env(cur_tid, guard_chunk_ptrs.as_ptr() as u64),
+            Some("/after-short".to_string())
+        );
+
+        // (b) Page-straddling PATH= across two mapped pages.
+        // SAFETY: `region` has length `2 * page_size`.
+        let mprotect_rw_rc = unsafe {
+            libc::mprotect(
+                region.as_ptr().add(page_size).cast::<libc::c_void>(),
+                page_size,
+                libc::PROT_READ | libc::PROT_WRITE,
+            )
+        };
+        assert_eq!(
+            mprotect_rw_rc,
+            0,
+            "mprotect PROT_READ|PROT_WRITE failed: {}",
+            io::Error::last_os_error()
+        );
+        let straddle_entry = b"PATH=/across\0";
+        // SAFETY: `page_size - 2 .. page_size - 2 + 13` lies inside the 2-page RW mapping.
+        let straddle_ptr = unsafe {
+            let p = region.as_ptr().add(page_size - 2);
+            std::ptr::copy_nonoverlapping(straddle_entry.as_ptr(), p, straddle_entry.len());
+            p as u64
+        };
+        let other_entry = CString::new("FOO=bar").expect("CString");
+        let straddle_ptrs = [other_entry.as_ptr() as u64, straddle_ptr, 0];
+        assert_eq!(
+            read_tracee_path_env(cur_tid, straddle_ptrs.as_ptr() as u64),
+            Some("/across".to_string())
+        );
     }
 }

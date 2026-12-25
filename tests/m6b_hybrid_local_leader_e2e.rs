@@ -26,15 +26,19 @@ use shardc::proto::worker_service_server::{WorkerService, WorkerServiceServer};
 use shardc::proto::{
     BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse, BlobChunk,
     ConfirmDtltoOutputUploadRequest, ConfirmDtltoOutputUploadResponse,
-    ConfirmPresignedUploadsRequest, ConfirmPresignedUploadsResponse, CoordinatorToWorker,
+    ConfirmPresignedUploadsRequest, ConfirmPresignedUploadsResponse, ConfirmRlibSplitUploadRequest,
+    ConfirmRlibSplitUploadResponse, CoordinatorToWorker,
     DownloadBlobRequest, DtltoTransientChunk, DtltoTransientUploadResponse, FindMissingBlobsRequest,
     FindMissingBlobsResponse, GetPresignedDownloadUrlsRequest, GetPresignedDownloadUrlsResponse,
+    LookupRlibSplitCacheRequest, LookupRlibSplitCacheResponse,
     MAX_GRPC_MESSAGE_BYTES, ReleaseSessionLeaseRequest, ReleaseSessionLeaseResponse,
     RenewSessionLeaseRequest, RenewSessionLeaseResponse, RequestDtltoOutputUploadUrlRequest,
     RequestDtltoOutputUploadUrlResponse, RequestPresignedUploadUrlsRequest,
-    RequestPresignedUploadUrlsResponse, ThinLtoBackendDone, ThinLtoBackendTask,
+    RequestPresignedUploadUrlsResponse, RequestRlibSplitUploadPlanRequest,
+    RequestRlibSplitUploadPlanResponse, ThinLtoBackendDone, ThinLtoBackendTask,
     ThinLtoBatchInputsReady, ThinLtoBatchSubmit, ThinLtoJobResult, ThinLtoRequestBlobs,
-    UploadBlobLiveAck, UploadBlobResponse, WorkerToCoordinator, coordinator_to_worker,
+    UploadBlobLiveAck, UploadBlobResponse, VerifyAndPinJobDwoOutputsRequest,
+    VerifyAndPinJobDwoOutputsResponse, WorkerToCoordinator, coordinator_to_worker,
     worker_to_coordinator,
 };
 use shardc::stub::STUB_MAGIC;
@@ -111,6 +115,7 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "SHARDC_TRACE_FILE",
     "SHARDC_THINLTO_LEADER",
     "SHARDC_THINLTO_SCOPE",
+    "SHARDC_THINLTO_CODEGEN_UNITS",
     "SHARDC_WORKER_MAX_JOBS",
     "SHARDC_WORKER_JOB_TIMEOUT_SECS",
     "SHARDC_WORKER_AUTO_INSTALL",
@@ -1298,6 +1303,66 @@ impl DtltoService for ProxyDtltoService {
             .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
         client.confirm_dtlto_output_upload(out).await
     }
+
+    async fn verify_and_pin_job_dwo_outputs(
+        &self,
+        request: Request<VerifyAndPinJobDwoOutputsRequest>,
+    ) -> Result<Response<VerifyAndPinJobDwoOutputsResponse>, Status> {
+        let auth = request.metadata().get("authorization").cloned();
+        let mut out = Request::new(request.into_inner());
+        if let Some(val) = auth {
+            out.metadata_mut().insert("authorization", val);
+        }
+        let mut client = DtltoServiceClient::new(self.upstream.clone())
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+        client.verify_and_pin_job_dwo_outputs(out).await
+    }
+
+    async fn request_rlib_split_upload_plan(
+        &self,
+        request: Request<RequestRlibSplitUploadPlanRequest>,
+    ) -> Result<Response<RequestRlibSplitUploadPlanResponse>, Status> {
+        let auth = request.metadata().get("authorization").cloned();
+        let mut out = Request::new(request.into_inner());
+        if let Some(val) = auth {
+            out.metadata_mut().insert("authorization", val);
+        }
+        let mut client = DtltoServiceClient::new(self.upstream.clone())
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+        client.request_rlib_split_upload_plan(out).await
+    }
+
+    async fn confirm_rlib_split_upload(
+        &self,
+        request: Request<ConfirmRlibSplitUploadRequest>,
+    ) -> Result<Response<ConfirmRlibSplitUploadResponse>, Status> {
+        let auth = request.metadata().get("authorization").cloned();
+        let mut out = Request::new(request.into_inner());
+        if let Some(val) = auth {
+            out.metadata_mut().insert("authorization", val);
+        }
+        let mut client = DtltoServiceClient::new(self.upstream.clone())
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+        client.confirm_rlib_split_upload(out).await
+    }
+
+    async fn lookup_rlib_split_cache(
+        &self,
+        request: Request<LookupRlibSplitCacheRequest>,
+    ) -> Result<Response<LookupRlibSplitCacheResponse>, Status> {
+        let auth = request.metadata().get("authorization").cloned();
+        let mut out = Request::new(request.into_inner());
+        if let Some(val) = auth {
+            out.metadata_mut().insert("authorization", val);
+        }
+        let mut client = DtltoServiceClient::new(self.upstream.clone())
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+        client.lookup_rlib_split_cache(out).await
+    }
 }
 
 struct ClientTestEnv {
@@ -1438,7 +1503,7 @@ fn write_client_config(
     write_file(
         &cfg_path,
         &format!(
-            "[client]\ncoordinator_url = \"{coord_url}\"\nauth_token_file = \"{}\"\nallow_insecure_http_token = true\nthin_target = true\nthin_binaries = \"off\"\nlocal_ac_enabled = false\ncache_linked_binaries = false\n",
+            "[client]\ncoordinator_url = \"{coord_url}\"\nauth_token_file = \"{}\"\nallow_insecure_http_token = true\nthin_target = true\nthin_binaries = \"off\"\nthinlto_scope = \"full\"\nlocal_ac_enabled = false\ncache_linked_binaries = false\n",
             token_path.display()
         ),
     );

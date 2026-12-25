@@ -41,6 +41,7 @@ use shardc::proto::{
     BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse, BlobChunk,
     CANONICAL_PREFIX, ClusterStatus, ConfirmDtltoOutputUploadRequest,
     ConfirmDtltoOutputUploadResponse, ConfirmPresignedUploadsRequest, ConfirmPresignedUploadsResponse,
+    ConfirmRlibSplitUploadRequest, ConfirmRlibSplitUploadResponse,
     CoordinatorToWorker, DownloadBlobRequest, DtltoClangBackend, DtltoJobTelemetry,
     DtltoLeaderParkAck, DtltoLeaderParkRequest, DtltoLeaderResumeGrant, DtltoLeaderResumeRequest,
     DtltoTransientChunk, DtltoTransientUploadResponse, EMPTY_BLAKE3_HEX, ExecuteCRequest,
@@ -48,16 +49,19 @@ use shardc::proto::{
     FindMissingBlobsRequest, FindMissingBlobsResponse, GetActionResultRequest,
     GetActionResultResponse, GetCObjectResultRequest, GetCObjectResultResponse,
     GetClusterStatusRequest, GetPresignedDownloadUrlsRequest, GetPresignedDownloadUrlsResponse,
-    GlibcVersion, InputFile, InputKind, JobCompleted, LinkMode, MAX_GRPC_MESSAGE_BYTES,
+    GlibcVersion, InputFile, InputKind, JobCompleted, LinkMode, LookupRlibSplitCacheRequest,
+    LookupRlibSplitCacheResponse, MAX_GRPC_MESSAGE_BYTES,
     PrepareActionRequest, PrepareActionResponse, PutCObjectResultRequest,
     PutCObjectResultResponse, ReleaseSessionLeaseRequest, ReleaseSessionLeaseResponse,
     RenewSessionLeaseRequest, RenewSessionLeaseResponse, RequestDtltoOutputUploadUrlRequest,
     RequestDtltoOutputUploadUrlResponse, RequestPresignedUploadUrlsRequest,
-    RequestPresignedUploadUrlsResponse, ThinLtoBackendDone, ThinLtoBackendTask,
+    RequestPresignedUploadUrlsResponse, RequestRlibSplitUploadPlanRequest,
+    RequestRlibSplitUploadPlanResponse, ThinLtoBackendDone, ThinLtoBackendTask,
     ThinLtoBatchInputsReady, ThinLtoBatchSubmit, ThinLtoImportInput,
     ThinLtoJobResult, ThinLtoJobSpec, ThinLtoMode, ThinLtoRequestBlobs, UploadBlobLiveAck,
-    UploadBlobResponse, VerifyAndPinOutputsRequest, VerifyAndPinOutputsResponse, WorkerRegister,
-    WorkerToCoordinator, coordinator_to_worker, execute_event, worker_to_coordinator,
+    UploadBlobResponse, VerifyAndPinJobDwoOutputsRequest, VerifyAndPinJobDwoOutputsResponse,
+    VerifyAndPinOutputsRequest, VerifyAndPinOutputsResponse, WorkerRegister, WorkerToCoordinator,
+    coordinator_to_worker, execute_event, worker_to_coordinator,
 };
 use shardc::transport::{AuthTokenSecret, BearerAuthInterceptor};
 use shardc::worker::bwrap::{BwrapDtltoError, WorkerSandboxMode, probe_bwrap_sandbox_with_seccomp};
@@ -150,6 +154,8 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "SHARDC_THIN_TARGET_LOCAL_OVERFLOW",
     "SHARDC_THIN_TARGET_MAX_LOCAL_HYDRATE_BYTES",
     "SHARDC_THIN_TARGET_MAX_EXTERNAL_STATIC_BYTES",
+    "SHARDC_THINLTO_SCOPE",
+    "SHARDC_THINLTO_CODEGEN_UNITS",
     "SHARDC_DIRECT_FETCH",
     "SHARDC_BUILD_ID",
     "SHARDC_AUTH_TOKEN",
@@ -1549,6 +1555,66 @@ impl DtltoService for ProxyDtltoService {
             .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
         client.confirm_dtlto_output_upload(out).await
     }
+
+    async fn verify_and_pin_job_dwo_outputs(
+        &self,
+        request: Request<VerifyAndPinJobDwoOutputsRequest>,
+    ) -> Result<Response<VerifyAndPinJobDwoOutputsResponse>, Status> {
+        let auth = request.metadata().get("authorization").cloned();
+        let mut out = Request::new(request.into_inner());
+        if let Some(val) = auth {
+            out.metadata_mut().insert("authorization", val);
+        }
+        let mut client = DtltoServiceClient::new(self.upstream.clone())
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+        client.verify_and_pin_job_dwo_outputs(out).await
+    }
+
+    async fn request_rlib_split_upload_plan(
+        &self,
+        request: Request<RequestRlibSplitUploadPlanRequest>,
+    ) -> Result<Response<RequestRlibSplitUploadPlanResponse>, Status> {
+        let auth = request.metadata().get("authorization").cloned();
+        let mut out = Request::new(request.into_inner());
+        if let Some(val) = auth {
+            out.metadata_mut().insert("authorization", val);
+        }
+        let mut client = DtltoServiceClient::new(self.upstream.clone())
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+        client.request_rlib_split_upload_plan(out).await
+    }
+
+    async fn confirm_rlib_split_upload(
+        &self,
+        request: Request<ConfirmRlibSplitUploadRequest>,
+    ) -> Result<Response<ConfirmRlibSplitUploadResponse>, Status> {
+        let auth = request.metadata().get("authorization").cloned();
+        let mut out = Request::new(request.into_inner());
+        if let Some(val) = auth {
+            out.metadata_mut().insert("authorization", val);
+        }
+        let mut client = DtltoServiceClient::new(self.upstream.clone())
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+        client.confirm_rlib_split_upload(out).await
+    }
+
+    async fn lookup_rlib_split_cache(
+        &self,
+        request: Request<LookupRlibSplitCacheRequest>,
+    ) -> Result<Response<LookupRlibSplitCacheResponse>, Status> {
+        let auth = request.metadata().get("authorization").cloned();
+        let mut out = Request::new(request.into_inner());
+        if let Some(val) = auth {
+            out.metadata_mut().insert("authorization", val);
+        }
+        let mut client = DtltoServiceClient::new(self.upstream.clone())
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+        client.lookup_rlib_split_cache(out).await
+    }
 }
 
 #[derive(Clone)]
@@ -1919,7 +1985,7 @@ fn write_client_config(dir: &Path, coord_url: &str, tenant_secret: &AuthTokenSec
     write_file(
         &cfg_path,
         &format!(
-            "[client]\ncoordinator_url = \"{coord_url}\"\nauth_token_file = \"{}\"\nallow_insecure_http_token = true\nthin_target = true\nthin_binaries = \"off\"\nlocal_ac_enabled = false\n",
+            "[client]\ncoordinator_url = \"{coord_url}\"\nauth_token_file = \"{}\"\nallow_insecure_http_token = true\nthin_target = true\nthin_binaries = \"off\"\nthinlto_scope = \"full\"\nlocal_ac_enabled = false\n",
             token_path.display()
         ),
     );
@@ -2544,6 +2610,8 @@ async fn m5_kvm_link_leader_vsock_bridge_enforces_trust_boundary_parks_zero_slot
                 imports: Vec::new(),
                 primary_bc_raw_size: 0,
                 cluster_affinity_digest: String::new(),
+                dwo_file_name: String::new(),
+                canonical_index_digest: String::new(),
             }],
             input_sizes: Vec::new(),
         };
@@ -2644,6 +2712,8 @@ async fn m5_kvm_link_leader_vsock_bridge_enforces_trust_boundary_parks_zero_slot
                 imports: Vec::new(),
                 primary_bc_raw_size: 0,
                 cluster_affinity_digest: String::new(),
+                dwo_file_name: String::new(),
+                canonical_index_digest: String::new(),
             }],
             input_sizes: Vec::new(),
         };
@@ -2719,6 +2789,7 @@ async fn m5_kvm_link_leader_vsock_bridge_enforces_trust_boundary_parks_zero_slot
                             fallback_reason:
                                 "Bearer supersecrettoken12345 \x1b[31merr\x1b[0m https://alice:s3cret@example.com/p"
                                     .to_string(),
+                            ..Default::default()
                         }),
                     })),
                 },
@@ -2945,7 +3016,7 @@ async fn m5_kvm_link_leader_vsock_bridge_enforces_trust_boundary_parks_zero_slot
             .unwrap();
         assert_output_ok(&cold_out, "KVM cold transparent -C lto=thin build");
 
-        let app_bin = ws.path().join("target/shardc/release/bin_app");
+        let app_bin = ws.path().join("target/shardc-full/release/bin_app");
         assert_is_elf64_executable_0755(&app_bin);
         assert_eq!(run_binary_stdout(&app_bin).await, "m5-cold:40");
 
@@ -3210,7 +3281,7 @@ async fn m5_kvm_link_leader_vsock_bridge_enforces_trust_boundary_parks_zero_slot
             .unwrap();
         assert_output_ok(&fb_out, "KVM whole-link fallback build");
 
-        let app_bin = ws.path().join("target/shardc/release/bin_app");
+        let app_bin = ws.path().join("target/shardc-full/release/bin_app");
         assert_is_elf64_executable_0755(&app_bin);
         assert_eq!(run_binary_stdout(&app_bin).await, "m5-fb:40");
 

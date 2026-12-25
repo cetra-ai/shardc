@@ -715,6 +715,7 @@ async fn m2a1_peer_worker_executes_real_thinlto_backend_task_via_batch_download_
         tenant_id: String::new(),
         min_memory_bytes: 0,
         s3_download_plans: Vec::new(),
+        dwo_file_name: String::new(),
     };
     out_tx
         .send(Ok(CoordinatorToWorker {
@@ -820,6 +821,7 @@ async fn m2a1_peer_worker_rejects_invalid_flags_missing_clang_non_linux_ns_cance
             tenant_id: String::new(),
             min_memory_bytes: 0,
             s3_download_plans: Vec::new(),
+            dwo_file_name: String::new(),
         };
 
         // 1. Disallowed flag (-Xclang) -> ok=false.
@@ -1047,6 +1049,7 @@ async fn m2a1_peer_worker_rejects_invalid_flags_missing_clang_non_linux_ns_cance
             tenant_id: String::new(),
             min_memory_bytes: 0,
             s3_download_plans: Vec::new(),
+            dwo_file_name: String::new(),
         };
         out_tx
             .send(Ok(CoordinatorToWorker {
@@ -1081,6 +1084,7 @@ async fn m2a1_peer_worker_rejects_invalid_flags_missing_clang_non_linux_ns_cance
             tenant_id: String::new(),
             min_memory_bytes: 0,
             s3_download_plans: Vec::new(),
+            dwo_file_name: String::new(),
         };
         out_tx
             .send(Ok(CoordinatorToWorker {
@@ -1168,5 +1172,6 @@ fn cancel_task_for_sentinel(llvm_major: u32) -> ThinLtoBackendTask {
         tenant_id: String::new(),
         min_memory_bytes: 0,
         s3_download_plans: Vec::new(),
+        dwo_file_name: String::new(),
     }
 }

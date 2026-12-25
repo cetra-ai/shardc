@@ -670,6 +670,7 @@ mod linux_ops {
                 dtlto_clang_backends,
                 supports_dtlto_leader: true,
                 supports_dtlto_peer,
+                supports_dtlto_split_debuginfo: false,
             })
         }
 
@@ -1383,6 +1384,7 @@ mod tests {
                 dtlto_clang_backends: Vec::new(),
                 supports_dtlto_leader: true,
                 supports_dtlto_peer: false,
+                supports_dtlto_split_debuginfo: false,
             })
         }
 

@@ -72,7 +72,7 @@ pub struct Cli {
     pub thin_target: bool,
     #[arg(long, global = false, conflicts_with = "thin_target")]
     pub no_thin_target: bool,
-    /// Control which crates emit ThinLTO bitcode (`full` = all crates, `workspace` = workspace + allowlisted crates only, `workspace-libs` = workspace libraries + allowlisted crates only, `allowlist` = allowlisted crates only).
+    /// Control which crates emit ThinLTO bitcode (`workspace-libs` = workspace libraries + allowlisted crates only [default], `full-libs` = all third-party + workspace libs keep ThinLTO bitcode while `bin` crates with `-C linker-plugin-lto` compile native `.o` and link via DTLTO, `full` = all crates including `bin` CGUs, `workspace` = workspace + allowlisted crates only, `allowlist` = allowlisted crates only).
     #[arg(long, value_enum, global = false)]
     pub thinlto_scope: Option<crate::config::ThinLtoScope>,
     /// Control where the ThinLTO DTLTO leader runs (`remote` = remote worker, `local` = local Linux workstation, `auto` = local when eligible).
@@ -81,6 +81,12 @@ pub struct Cli {
     /// Additional crate name to keep ThinLTO enabled on when `--thinlto-scope` is `workspace`, `workspace-libs`, or `allowlist` (repeatable or comma-separated).
     #[arg(long = "thinlto-crate", global = false)]
     pub thinlto_crates: Vec<String>,
+    /// Override `-C codegen-units=N` on ThinLTO-enabled `lib`/`rlib` crates (`auto` = lift explicit `<32` to `32` [default], `off`/`0`/`none` = disable, `2..=256` = force floor `N` even when absent).
+    #[arg(long, global = false, value_name = "N|auto|off")]
+    pub thinlto_codegen_units: Option<crate::config::ThinLtoCodegenUnits>,
+    /// Control transparent Linux `-C split-debuginfo=unpacked` activation on debuginfo builds (`auto` = enabled unless `--thinlto-leader local|auto` link, `unpacked` = force, `off` = disable).
+    #[arg(long, value_enum, global = false)]
+    pub split_debuginfo: Option<crate::config::SplitDebuginfoMode>,
     #[arg(long, global = false)]
     pub tls_ca_cert: Option<PathBuf>,
     #[arg(long, global = false)]
@@ -3687,6 +3693,9 @@ mod tests {
         }
 
         for (flag, expected_scope) in [
+            ("full-libs", crate::config::ThinLtoScope::FullLibs),
+            ("full_libs", crate::config::ThinLtoScope::FullLibs),
+            ("full", crate::config::ThinLtoScope::Full),
             ("workspace-libs", crate::config::ThinLtoScope::WorkspaceLibs),
             ("workspace_libs", crate::config::ThinLtoScope::WorkspaceLibs),
             ("allowlist", crate::config::ThinLtoScope::Allowlist),
@@ -3751,6 +3760,60 @@ mod tests {
     }
 
     #[test]
+    fn cli_parses_thinlto_codegen_units_and_rejects_out_of_range() {
+        for (raw, expected) in [
+            ("auto", crate::config::ThinLtoCodegenUnits::Auto),
+            ("off", crate::config::ThinLtoCodegenUnits::Off),
+            ("none", crate::config::ThinLtoCodegenUnits::Off),
+            ("0", crate::config::ThinLtoCodegenUnits::Off),
+            ("64", crate::config::ThinLtoCodegenUnits::Fixed(64)),
+        ] {
+            let inv = parse_invocation(
+                &args(&[
+                    "shardc",
+                    "--thinlto-codegen-units",
+                    raw,
+                    "cargo",
+                    "build",
+                    "--release",
+                ]),
+                false,
+            )
+            .unwrap();
+            match inv {
+                Invocation::Command(cli) => {
+                    assert_eq!(cli.thinlto_codegen_units, Some(expected));
+                    match cli.command {
+                        Command::Cargo { args } => {
+                            assert_eq!(args, vec!["build", "--release"]);
+                        }
+                        other => panic!("expected Command::Cargo, got {other:?}"),
+                    }
+                }
+                other => panic!("expected Invocation::Command, got {other:?}"),
+            }
+        }
+
+        for bad in ["1", "257", "bogus"] {
+            assert!(
+                parse_invocation(
+                    &args(&[
+                        "shardc",
+                        "--thinlto-codegen-units",
+                        bad,
+                        "cargo",
+                        "build",
+                        "--release",
+                    ]),
+                    false,
+                )
+                .is_err(),
+                "expected --thinlto-codegen-units {bad} to fail"
+            );
+        }
+    }
+
+    #[test]
     fn parse_invocation_recognizes_local_dtlto_cc_and_ld_shims() {
         let inv_cc = parse_invocation(
             &args(&[
@@ -3797,6 +3860,56 @@ mod tests {
                 assert_eq!(args, vec!["dist-file.json"]);
             }
             other => panic!("expected InternalDtltoDistributor, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_split_debuginfo_before_cargo_preserving_passthrough() {
+        let inv_default =
+            parse_invocation(&args(&["shardc", "cargo", "build"]), false).unwrap();
+        match inv_default {
+            Invocation::Command(cli) => {
+                assert_eq!(cli.split_debuginfo, None);
+            }
+            other => panic!("expected Invocation::Command, got {other:?}"),
+        }
+
+        let inv_off = parse_invocation(
+            &args(&["shardc", "--split-debuginfo=off", "cargo", "build"]),
+            false,
+        )
+        .unwrap();
+        match inv_off {
+            Invocation::Command(cli) => {
+                assert_eq!(
+                    cli.split_debuginfo,
+                    Some(crate::config::SplitDebuginfoMode::Off)
+                );
+                match cli.command {
+                    Command::Cargo { args } => assert_eq!(args, vec!["build"]),
+                    other => panic!("expected Command::Cargo, got {other:?}"),
+                }
+            }
+            other => panic!("expected Invocation::Command, got {other:?}"),
+        }
+
+        let inv_unpacked = parse_invocation(
+            &args(&["shardc", "--split-debuginfo", "unpacked", "cargo", "build"]),
+            false,
+        )
+        .unwrap();
+        match inv_unpacked {
+            Invocation::Command(cli) => {
+                assert_eq!(
+                    cli.split_debuginfo,
+                    Some(crate::config::SplitDebuginfoMode::Unpacked)
+                );
+                match cli.command {
+                    Command::Cargo { args } => assert_eq!(args, vec!["build"]),
+                    other => panic!("expected Command::Cargo, got {other:?}"),
+                }
+            }
+            other => panic!("expected Invocation::Command, got {other:?}"),
         }
     }
 }

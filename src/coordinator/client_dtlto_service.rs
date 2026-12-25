@@ -849,6 +849,8 @@ mod tests {
                         imports: Vec::new(),
                         primary_bc_raw_size: bc_miss.len() as u64,
                         cluster_affinity_digest: String::new(),
+                        dwo_file_name: String::new(),
+                        canonical_index_digest: String::new(),
                     }],
                     input_sizes: vec![
                         DtltoInputSize {
@@ -1032,6 +1034,8 @@ mod tests {
             imports: Vec::new(),
             primary_bc_raw_size: 128,
             cluster_affinity_digest: String::new(),
+            dwo_file_name: String::new(),
+            canonical_index_digest: String::new(),
         };
         let hit_spec_b = ThinLtoJobSpec {
             job_index: 1,
@@ -1042,6 +1046,8 @@ mod tests {
             imports: Vec::new(),
             primary_bc_raw_size: 128,
             cluster_affinity_digest: String::new(),
+            dwo_file_name: String::new(),
+            canonical_index_digest: String::new(),
         };
         let ka = crate::dtlto_validate::compute_dtlto_object_cache_key(
             "tenant-a",
@@ -1066,6 +1072,7 @@ mod tests {
                 &ka,
                 &local_obj_digest,
                 local_obj.len() as u64,
+                None,
                 1000,
                 100_000_000,
             )
@@ -1077,6 +1084,7 @@ mod tests {
                 &kb,
                 &s3_obj_digest,
                 s3_obj.len() as u64,
+                None,
                 1000,
                 100_000_000,
             )
@@ -1101,6 +1109,8 @@ mod tests {
             imports: Vec::new(),
             primary_bc_raw_size: bc_miss.len() as u64,
             cluster_affinity_digest: String::new(),
+            dwo_file_name: String::new(),
+            canonical_index_digest: String::new(),
         });
 
         let (tx, rx) = mpsc::channel::<ClientDtltoToCoordinator>(8);
@@ -1250,6 +1260,8 @@ mod tests {
                     oom_killed: false,
                     oom_limit_bytes: 0,
                     obj_is_transient_s3: false,
+                    dwo_digest: String::new(),
+                    dwo_raw_size: 0,
                 },
             )),
         })
@@ -1383,6 +1395,8 @@ mod tests {
                     imports: Vec::new(),
                     primary_bc_raw_size: bc_bytes.len() as u64,
                     cluster_affinity_digest: String::new(),
+                    dwo_file_name: String::new(),
+                    canonical_index_digest: String::new(),
                 }],
                 input_sizes: vec![
                     DtltoInputSize {

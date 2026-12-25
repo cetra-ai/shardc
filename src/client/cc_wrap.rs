@@ -211,6 +211,116 @@ pub(crate) fn is_shardc_cc_wrapper_path(
     false
 }
 
+fn is_shardc_cc_wrapper_no_config(
+    candidate: &Path,
+    invoked_arg0: Option<&Path>,
+    cwd: &Path,
+    self_exe: &Path,
+) -> bool {
+    let base_lower = candidate
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| crate::platform::strip_exe_suffix(n).to_ascii_lowercase());
+    if matches!(base_lower.as_deref(), Some("shardc-cc" | "shardc-cxx")) {
+        return true;
+    }
+    if let Some(arg0) = invoked_arg0
+        && !arg0.as_os_str().is_empty()
+    {
+        let arg0_lossy = arg0.to_string_lossy();
+        if arg0_lossy.contains('/') || arg0_lossy.contains('\\') {
+            let arg0_abs = lexical_normalize(&cwd.join(arg0));
+            if candidate == arg0_abs || lexical_normalize(candidate) == arg0_abs {
+                return true;
+            }
+            if let Some(arg0_parent) = arg0_abs.parent()
+                && arg0_parent.file_name().and_then(|n| n.to_str()) == Some(CC_WRAP_SUBDIR)
+            {
+                if candidate.parent().map(lexical_normalize).as_deref() == Some(arg0_parent) {
+                    return true;
+                }
+                if let (Some(cand_parent), Ok(canon_arg0_parent)) = (
+                    candidate
+                        .parent()
+                        .and_then(|p| crate::platform::canonicalize_clean(p).ok()),
+                    crate::platform::canonicalize_clean(arg0_parent),
+                ) && cand_parent == canon_arg0_parent
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    if !self_exe.as_os_str().is_empty() {
+        if candidate == self_exe || lexical_normalize(candidate) == lexical_normalize(self_exe) {
+            return true;
+        }
+        // Check canonical equality before files_match_by_identity_or_hash to avoid
+        // unnecessary openat syscalls on symlinks to self_exe inside build_script_observer.
+        if let (Ok(canon_cand), Ok(canon_self)) = (
+            crate::platform::canonicalize_clean(candidate),
+            crate::platform::canonicalize_clean(self_exe),
+        ) && canon_cand == canon_self
+        {
+            return true;
+        }
+        if crate::platform::files_match_by_identity_or_hash(candidate, self_exe) {
+            return true;
+        }
+    }
+    if cfg!(windows) && crate::platform::is_likely_shardc_binary(candidate) {
+        return true;
+    }
+    false
+}
+
+/// Resolves the real C or C++ compiler on `PATH` without loading `Config`.
+/// Skips `self_exe` (by path, canonical path, and identity/hash), `shardc-cc`/`shardc-cxx`,
+/// any sibling shim in the `cc-wrap` directory of `invoked_arg0`, and competing wrappers.
+pub fn resolve_real_compiler_no_config(
+    is_cxx: bool,
+    cwd: &Path,
+    invoked_arg0: Option<&Path>,
+    self_exe: &Path,
+    path_env: Option<&OsStr>,
+) -> anyhow::Result<PathBuf> {
+    let candidates: &[&str] = if is_cxx {
+        &["c++", "g++", "clang++"]
+    } else {
+        &["cc", "gcc", "clang"]
+    };
+    let Some(path_val) = path_env.filter(|s| !s.is_empty()) else {
+        anyhow::bail!(
+            "failed to locate real {} compiler: PATH is empty",
+            if is_cxx { "C++" } else { "C" }
+        );
+    };
+    let dirs: Vec<PathBuf> = std::env::split_paths(path_val).collect();
+    for name in candidates {
+        for dir in &dirs {
+            let base = if dir.as_os_str().is_empty() {
+                cwd.to_path_buf()
+            } else if dir.is_relative() {
+                cwd.join(dir)
+            } else {
+                dir.clone()
+            };
+            let candidate = lexical_normalize(&base.join(name));
+            if is_executable_file(&candidate)
+                && !crate::client::cargo_cmd::is_competing_wrapper_path(&candidate)
+                && !is_shardc_cc_wrapper_no_config(&candidate, invoked_arg0, cwd, self_exe)
+            {
+                return Ok(candidate);
+            }
+        }
+    }
+    anyhow::bail!(
+        "failed to locate real {} compiler on PATH (tried {})",
+        if is_cxx { "C++" } else { "C" },
+        candidates.join(", ")
+    )
+}
+
 fn is_wrapper_compiler_path(
     candidate: &Path,
     client_bin_dir: &Path,
@@ -342,6 +452,24 @@ fn is_darwin_deployment_cli_flag(arg: &str) -> bool {
     arg.starts_with("-mmacosx-version-min=")
         || arg.starts_with("-mmacos-version-min=")
         || arg.starts_with("-mtargetos=macos")
+}
+
+/// Returns `true` when `input_path` is an ephemeral configure/CMake feature-probe
+/// source file (`conftest.*`, `CMakeTmp`, or `cmTC_*`) that should always pass
+/// through directly to the local compiler.
+fn is_ephemeral_probe_input(input_path: &Path) -> bool {
+    if input_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|stem| stem == "conftest")
+    {
+        return true;
+    }
+    input_path.components().any(|comp| {
+        comp.as_os_str()
+            .to_str()
+            .is_some_and(|s| s == "CMakeTmp" || s.starts_with("cmTC_"))
+    })
 }
 
 /// Classifies a C/C++/Objective-C compiler invocation as eligible for `-E`
@@ -547,6 +675,9 @@ pub fn classify_cc_args(
         .unwrap_or("");
     if !matches!(ext, "c" | "cc" | "cpp" | "cxx" | "C" | "m" | "mm") {
         return CcClassification::PassThrough("non-C/C++ input extension");
+    }
+    if is_ephemeral_probe_input(&input_path) {
+        return CcClassification::PassThrough("ephemeral configure probe");
     }
     if has_md_or_mmd && depfile_path.is_none() {
         return CcClassification::PassThrough("-MD/-MMD without -MF");
@@ -1353,9 +1484,11 @@ fn normalize_darwin_triple(raw: &str) -> Option<(&'static str, Option<String>)> 
 }
 
 fn normalize_linux_host_triple(raw: &str) -> Option<&'static str> {
-    if raw == "x86_64-linux-gnu" || (raw.starts_with("x86_64-") && raw.ends_with("-linux-gnu")) {
+    if matches!(raw, "x86_64-linux-gnu" | "x86_64-redhat-linux")
+        || (raw.starts_with("x86_64-") && raw.ends_with("-linux-gnu"))
+    {
         Some("x86_64-unknown-linux-gnu")
-    } else if raw == "aarch64-linux-gnu"
+    } else if matches!(raw, "aarch64-linux-gnu" | "aarch64-redhat-linux")
         || (raw.starts_with("aarch64-") && raw.ends_with("-linux-gnu"))
     {
         Some("aarch64-unknown-linux-gnu")
@@ -1364,20 +1497,611 @@ fn normalize_linux_host_triple(raw: &str) -> Option<&'static str> {
     }
 }
 
+fn is_gcc_compiler_banner(version_banner: &str) -> bool {
+    let lower = version_banner.to_ascii_lowercase();
+    !lower.contains("clang")
+        && (lower.contains("gcc")
+            || lower.contains("g++")
+            || lower.contains("free software foundation"))
+}
+
+fn is_c_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$')
+}
+
+/// Returns `true` iff `ident` appears as a whole C identifier token in `haystack`.
+fn contains_c_ident(haystack: &[u8], ident: &[u8]) -> bool {
+    if ident.is_empty() || haystack.len() < ident.len() {
+        return false;
+    }
+    let mut pos = 0;
+    while let Some(rel) = haystack[pos..].windows(ident.len()).position(|w| w == ident) {
+        let start = pos + rel;
+        let end = start + ident.len();
+        let left_ok = start == 0 || !is_c_ident_byte(haystack[start - 1]);
+        let right_ok = end == haystack.len() || !is_c_ident_byte(haystack[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        pos = start + 1;
+    }
+    false
+}
+
+/// Returns `true` if `haystack` already contains an explicit `typedef ... <ident>;`
+/// declaration on a single statement (e.g. from C++ or custom compat headers).
+fn has_existing_typedef_for_ident(haystack: &[u8], ident: &[u8]) -> bool {
+    // Look for whole-token `typedef` followed by ASCII whitespace and within 64 bytes
+    // (without `;`) by whole-token `ident` + optional whitespace + `;`.
+    let needle = b"typedef";
+    let mut pos = 0;
+    while let Some(rel) = haystack[pos..].windows(needle.len()).position(|w| w == needle) {
+        let start = pos + rel;
+        let after_kw = start + needle.len();
+        let left_ok = start == 0 || !is_c_ident_byte(haystack[start - 1]);
+        let right_ws = haystack
+            .get(after_kw)
+            .is_some_and(u8::is_ascii_whitespace);
+        if left_ok && right_ws {
+            let window_end = (after_kw + 64).min(haystack.len());
+            let slice = &haystack[after_kw..window_end];
+            if let Some(semi) = slice.iter().position(|&b| b == b';') {
+                let stmt = &slice[..semi];
+                let trimmed_end = stmt
+                    .iter()
+                    .rposition(|b| !b.is_ascii_whitespace())
+                    .map(|i| i + 1)
+                    .unwrap_or(0);
+                let trimmed = &stmt[..trimmed_end];
+                if trimmed.len() >= ident.len()
+                    && trimmed.ends_with(ident)
+                    && (trimmed.len() == ident.len()
+                        || !is_c_ident_byte(trimmed[trimmed.len() - ident.len() - 1]))
+                {
+                    return true;
+                }
+            }
+        }
+        pos = start + 1;
+    }
+    false
+}
+
+/// Builds a single-line `__extension__ typedef` compatibility preamble for Linux C
+/// translation units preprocessed by GCC whose glibc headers emit GCC-only TS 18661-3
+/// keywords (`_Float32`, `_Float64`, `_Float32x`, `_Float64x`, `_Float128`) rejected
+/// by Clang in `-x cpp-output` mode. Emitted before line 1 (`# 1 "..."`) so all
+/// subsequent line numbers in diagnostics and DWARF debug info remain unchanged.
+fn build_gcc_to_clang_compat_preamble(
+    target_triple: &str,
+    language: &str,
+    normalized_preprocessed: &[u8],
+) -> Vec<u8> {
+    if language != "c" {
+        return Vec::new();
+    }
+    let f128_typedef: &[u8] = match target_triple {
+        "x86_64-unknown-linux-gnu" => b"__extension__ typedef __float128 _Float128;",
+        "aarch64-unknown-linux-gnu" => b"__extension__ typedef long double _Float128;",
+        _ => return Vec::new(),
+    };
+    let specs: &[(&[u8], &[u8])] = &[
+        (b"_Float32", b"__extension__ typedef float _Float32;"),
+        (b"_Float64", b"__extension__ typedef double _Float64;"),
+        (b"_Float32x", b"__extension__ typedef double _Float32x;"),
+        (b"_Float64x", b"__extension__ typedef long double _Float64x;"),
+        (b"_Float128", f128_typedef),
+    ];
+    let mut out = Vec::new();
+    for &(ident, decl) in specs {
+        if contains_c_ident(normalized_preprocessed, ident)
+            && !has_existing_typedef_for_ident(normalized_preprocessed, ident)
+        {
+            if !out.is_empty() {
+                out.push(b' ');
+            }
+            out.extend_from_slice(decl);
+        }
+    }
+    if !out.is_empty() {
+        out.push(b'\n');
+    }
+    out
+}
+
+fn has_explicit_std_flag(flags: &[String]) -> bool {
+    flags
+        .iter()
+        .any(|f| f == "-ansi" || f.starts_with("-std=") || f.starts_with("--std="))
+}
+
+/// Returns `true` iff `needle` appears in `input` on a non-`#define` line.
+///
+/// Under `-g3` (used by e.g. `tikv-jemalloc-sys`), `gcc -E` dumps every `#define` from
+/// system headers (including `#define __va_arg_pack() __builtin_va_arg_pack ()` from glibc
+/// `<sys/cdefs.h>`) even when `_FORTIFY_SOURCE=0` eliminates every executable call. Because
+/// remote Clang compiles with `-x cpp-output` / `-x c++-cpp-output` and ignores `#define`
+/// directives, scanning `#define` lines causes false-positive local fallbacks.
+fn contains_non_define_subslice(input: &[u8], needle: &[u8]) -> bool {
+    if !contains_subslice(input, needle) {
+        return false;
+    }
+    let mut in_continued_define = false;
+    for raw_line in input.split(|&b| b == b'\n') {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        let ends_with_backslash = line
+            .iter()
+            .rev()
+            .find(|&&b| !matches!(b, b' ' | b'\t' | b'\x0b' | b'\x0c'))
+            == Some(&b'\\');
+        if in_continued_define {
+            in_continued_define = ends_with_backslash;
+            continue;
+        }
+        let trimmed_start = {
+            let mut s = line;
+            while let Some((&first, rest)) = s.split_first() {
+                if matches!(first, b' ' | b'\t' | b'\x0b' | b'\x0c') {
+                    s = rest;
+                } else {
+                    break;
+                }
+            }
+            s
+        };
+        if let Some(after_hash) = trimmed_start.strip_prefix(b"#") {
+            let mut rest = after_hash;
+            while let Some((&first, tail)) = rest.split_first() {
+                if matches!(first, b' ' | b'\t' | b'\x0b' | b'\x0c') {
+                    rest = tail;
+                } else {
+                    break;
+                }
+            }
+            if let Some(after_def) = rest.strip_prefix(b"define")
+                && after_def
+                    .first()
+                    .is_none_or(|&b| matches!(b, b' ' | b'\t' | b'\x0b' | b'\x0c'))
+            {
+                in_continued_define = ends_with_backslash;
+                continue;
+            }
+        }
+        if contains_subslice(line, needle) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` when GCC-preprocessed input references GCC-private header builtins that
+/// remote Clang either rejects (`__builtin_ia32_*`, `__builtin_aarch64_*` from GCC's private
+/// SIMD intrinsic headers, `__builtin_va_arg_pack` from glibc `_FORTIFY_SOURCE` headers) or
+/// would silently lower to an undefined external call in C (`__builtin_c23_va_start` from
+/// GCC 15's `<stdarg.h>`). Bailing out upfront avoids both wasted remote round-trips and
+/// silent miscompilation.
+fn has_gcc_only_remote_clang_incompatible_builtins(input: &[u8]) -> bool {
+    contains_non_define_subslice(input, b"__builtin_c23_")
+        || contains_non_define_subslice(input, b"__builtin_ia32_")
+        || contains_non_define_subslice(input, b"__builtin_aarch64_")
+        || contains_non_define_subslice(input, b"__builtin_va_arg_pack")
+}
+
+fn args_explicitly_configure_fortify_source(args: &[String]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "-D" {
+            if args
+                .get(i + 1)
+                .is_some_and(|v| v == "_FORTIFY_SOURCE" || v.starts_with("_FORTIFY_SOURCE="))
+            {
+                return true;
+            }
+            i += 2;
+            continue;
+        }
+        if arg == "-U" {
+            if args.get(i + 1).is_some_and(|v| v == "_FORTIFY_SOURCE") {
+                return true;
+            }
+            i += 2;
+            continue;
+        }
+        if SEPARATE_VALUE_FLAGS.contains(&arg) {
+            i += 2;
+            continue;
+        }
+        if arg == "-D_FORTIFY_SOURCE"
+            || arg.starts_with("-D_FORTIFY_SOURCE=")
+            || arg == "-U_FORTIFY_SOURCE"
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn build_repreprocess_args_without_depfiles(
+    args: &[String],
+    inv: &CcInvocation,
+    supports_macro_prefix_map: bool,
+    roots: &[(String, Cow<'static, str>)],
+    prepend_flags: &[String],
+    append_flags: &[String],
+) -> Vec<String> {
+    let pp_args = build_preprocess_args(args, inv, supports_macro_prefix_map, roots);
+    let mut out = Vec::with_capacity(prepend_flags.len() + pp_args.len() + append_flags.len());
+    out.extend(prepend_flags.iter().cloned());
+    let mut i = 0;
+    while i < pp_args.len() {
+        let arg = pp_args[i].as_str();
+        if matches!(arg, "-MD" | "-MMD" | "-MP" | "-MG" | "-MV") {
+            i += 1;
+            continue;
+        }
+        if matches!(arg, "-MF" | "-MT" | "-MQ") {
+            i += 2;
+            continue;
+        }
+        if (arg.starts_with("-MF") || arg.starts_with("-MT") || arg.starts_with("-MQ"))
+            && arg.len() > 3
+        {
+            i += 1;
+            continue;
+        }
+        if SEPARATE_VALUE_FLAGS.contains(&arg) {
+            out.push(pp_args[i].clone());
+            if let Some(val) = pp_args.get(i + 1) {
+                out.push(val.clone());
+            }
+            i += 2;
+            continue;
+        }
+        out.push(pp_args[i].clone());
+        i += 1;
+    }
+    out.extend(append_flags.iter().cloned());
+    out
+}
+
+fn build_repreprocess_roots_with_shim(
+    roots: &[(String, Cow<'static, str>)],
+    shim_dir: &Path,
+) -> Vec<(String, Cow<'static, str>)> {
+    let mut out = roots.to_vec();
+    let ph = Cow::Borrowed("/__mr_intrin_shim__");
+    let mut push_shim_root = |p: &Path| {
+        let raw = p.to_string_lossy();
+        let trimmed = raw.trim_end_matches(['/', '\\']);
+        if !trimmed.is_empty() && !out.iter().any(|(existing, _)| existing == trimmed) {
+            out.push((trimmed.to_string(), ph.clone()));
+        }
+    };
+    let norm = lexical_normalize(shim_dir);
+    push_shim_root(&norm);
+    if let Ok(canon) = crate::platform::canonicalize_clean(&norm)
+        && canon != norm
+    {
+        push_shim_root(&canon);
+    }
+    out.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+    out
+}
+
+fn coalesce_deferred_x86_intrin_markers(normalized_pp: &[u8]) -> (Vec<u8>, bool) {
+    const DEFERRED_INTRIN_SHIM_MARKER: &[u8] = b"__SHARDC_DEFER_X86_INTRIN__ ";
+
+    let mut headers: Vec<&'static str> = Vec::new();
+    let mut first_marker_line: Option<usize> = None;
+    for (idx, line_with_nl) in normalized_pp.split_inclusive(|&b| b == b'\n').enumerate() {
+        let without_nl = line_with_nl.strip_suffix(b"\n").unwrap_or(line_with_nl);
+        let line = without_nl.strip_suffix(b"\r").unwrap_or(without_nl);
+        if let Some(rest) = line.strip_prefix(DEFERRED_INTRIN_SHIM_MARKER)
+            && let Ok(name) = std::str::from_utf8(rest)
+        {
+            let name = name.trim();
+            if let Some(&canon) = crate::coordinator::validate::ALLOWED_DEFERRED_X86_INTRIN_HEADERS
+                .iter()
+                .find(|&&h| h == name)
+            {
+                if first_marker_line.is_none() {
+                    first_marker_line = Some(idx);
+                }
+                if !headers.contains(&canon) {
+                    headers.push(canon);
+                }
+            }
+        }
+    }
+    let Some(first_idx) = first_marker_line else {
+        return (normalized_pp.to_vec(), false);
+    };
+
+    let mut out = Vec::with_capacity(normalized_pp.len());
+    for (idx, line_with_nl) in normalized_pp.split_inclusive(|&b| b == b'\n').enumerate() {
+        let has_nl = line_with_nl.ends_with(b"\n");
+        let without_nl = line_with_nl.strip_suffix(b"\n").unwrap_or(line_with_nl);
+        let line = without_nl.strip_suffix(b"\r").unwrap_or(without_nl);
+        if idx == first_idx {
+            out.extend_from_slice(crate::coordinator::validate::X86_INTRIN_SPLICE_PREFIX);
+            out.extend_from_slice(headers.join(",").as_bytes());
+            out.extend_from_slice(crate::coordinator::validate::X86_INTRIN_SPLICE_SUFFIX);
+            if has_nl {
+                out.push(b'\n');
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix(DEFERRED_INTRIN_SHIM_MARKER)
+            && let Ok(name) = std::str::from_utf8(rest)
+            && crate::coordinator::validate::ALLOWED_DEFERRED_X86_INTRIN_HEADERS
+                .iter()
+                .any(|&h| h == name.trim())
+        {
+            if has_nl {
+                out.push(b'\n');
+            }
+            continue;
+        }
+        out.extend_from_slice(line_with_nl);
+    }
+    (out, true)
+}
+
+fn is_linux_x86_64_gcc_remote_candidate(inv: &CcInvocation, identity: &CompilerIdentity) -> bool {
+    if !is_gcc_compiler_banner(&identity.version_banner)
+        || !matches!(inv.language_mode.as_str(), "c" | "c++")
+        || inv.explicit_arch.is_some()
+    {
+        return false;
+    }
+    match inv.explicit_target.as_deref() {
+        Some(t) => t == "x86_64-unknown-linux-gnu",
+        None => {
+            normalize_linux_host_triple(&identity.target_triple) == Some("x86_64-unknown-linux-gnu")
+        }
+    }
+}
+
+fn gcc_has_fixable_remote_clang_builtins(
+    args: &[String],
+    normalized_pp: &[u8],
+) -> (bool, bool) {
+    if contains_non_define_subslice(normalized_pp, b"__builtin_c23_")
+        || contains_non_define_subslice(normalized_pp, b"__builtin_aarch64_")
+    {
+        return (false, false);
+    }
+    let has_va_arg_pack = contains_non_define_subslice(normalized_pp, b"__builtin_va_arg_pack");
+    if has_va_arg_pack && args_explicitly_configure_fortify_source(args) {
+        return (false, false);
+    }
+    let needs_intrin = contains_non_define_subslice(normalized_pp, b"__builtin_ia32_");
+    (needs_intrin, has_va_arg_pack)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_repreprocess_gcc_for_remote_clang(
+    real_compiler: &Path,
+    args: &[String],
+    inv: &CcInvocation,
+    identity: &CompilerIdentity,
+    cwd: &Path,
+    roots: &[(String, Cow<'static, str>)],
+    needs_intrin: bool,
+    needs_fortify: bool,
+) -> Option<Vec<u8>> {
+    let mut prepend_flags = Vec::new();
+    if needs_fortify {
+        prepend_flags.push("-U_FORTIFY_SOURCE".to_string());
+        prepend_flags.push("-D_FORTIFY_SOURCE=0".to_string());
+    }
+    let mut append_flags = Vec::new();
+    let mut _shim_guard: Option<tempfile::TempDir> = None;
+    let mut re_roots_owned: Option<Vec<(String, Cow<'static, str>)>> = None;
+
+    if needs_intrin {
+        let td = tempfile::Builder::new()
+            .prefix("shardc-intrin-shim-")
+            .tempdir()
+            .ok()?;
+        for &h in crate::coordinator::validate::ALLOWED_DEFERRED_X86_INTRIN_HEADERS {
+            let content = if h == "mmintrin.h" {
+                "#ifndef __SHARDC_SHIM_MMINTRIN_H__\n\
+                 #define __SHARDC_SHIM_MMINTRIN_H__\n\
+                 __SHARDC_DEFER_X86_INTRIN__ mmintrin.h\n\
+                 #endif\n"
+                    .to_string()
+            } else {
+                let guard = h.to_ascii_uppercase().replace('.', "_");
+                format!(
+                    "#ifndef __SHARDC_SHIM_{guard}__\n\
+                     #define __SHARDC_SHIM_{guard}__\n\
+                     #include <mm_malloc.h>\n\
+                     #ifndef _MM_HINT_T0\n\
+                     #define _MM_HINT_T0 3\n\
+                     #define _MM_HINT_T1 2\n\
+                     #define _MM_HINT_T2 1\n\
+                     #define _MM_HINT_NTA 0\n\
+                     #define _MM_HINT_ET0 7\n\
+                     #define _MM_HINT_ET1 6\n\
+                     #endif\n\
+                     #ifndef _MM_SHUFFLE\n\
+                     #define _MM_SHUFFLE(fp3,fp2,fp1,fp0) (((fp3) << 6) | ((fp2) << 4) | ((fp1) << 2) | (fp0))\n\
+                     #endif\n\
+                     #ifndef _mm_prefetch\n\
+                     #define _mm_prefetch(P, I) (__builtin_prefetch((const void *)(P), ((I) >> 2) & 1, (I) & 0x3))\n\
+                     #endif\n\
+                     __SHARDC_DEFER_X86_INTRIN__ {h}\n\
+                     #endif\n"
+                )
+            };
+            std::fs::write(td.path().join(h), content).ok()?;
+        }
+        append_flags.push("-isystem".to_string());
+        append_flags.push(td.path().to_string_lossy().into_owned());
+        re_roots_owned = Some(build_repreprocess_roots_with_shim(roots, td.path()));
+        _shim_guard = Some(td);
+    }
+
+    let re_roots_slice = re_roots_owned.as_deref().unwrap_or(roots);
+    let pp_args = build_repreprocess_args_without_depfiles(
+        args,
+        inv,
+        identity.supports_macro_prefix_map,
+        re_roots_slice,
+        &prepend_flags,
+        &append_flags,
+    );
+    let mut cmd = tokio::process::Command::new(real_compiler);
+    cmd.args(&pp_args)
+        .current_dir(cwd)
+        .env_remove("SHARDC_AUTH_TOKEN")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let out = cmd.output().await;
+    drop(_shim_guard);
+    let out = out.ok()?;
+    if !out.status.success() || stderr_mentions_date_time(&out.stderr) {
+        return None;
+    }
+
+    let re_norm = normalize_preprocessed_lines(&out.stdout, re_roots_slice);
+    let rewritten = if needs_intrin {
+        let (coalesced, _found) = coalesce_deferred_x86_intrin_markers(&re_norm);
+        coalesced
+    } else {
+        re_norm
+    };
+    if has_gcc_only_remote_clang_incompatible_builtins(&rewritten) {
+        return None;
+    }
+    Some(rewritten)
+}
+
+/// Strips GCC 11+ glibc `__attr_dealloc` expansions (`__attribute__ ((__malloc__ (dealloc, N)))`)
+/// that Clang <= 19 rejects with `error: '__malloc__' attribute takes no arguments`.
+/// Replaces each matched span in-place with ASCII spaces (preserving `\n` bytes) so all
+/// source line numbers and DWARF debug info remain unchanged. Leaves 0-argument
+/// `__attribute__ ((__malloc__))` intact.
+fn scrub_gcc_dealloc_malloc_attrs<'a>(input: &'a [u8]) -> Cow<'a, [u8]> {
+    const ATTR_KW: &[u8] = b"__attribute__";
+    const MALLOC_KW: &[u8] = b"__malloc__";
+    if input.len() < ATTR_KW.len() + MALLOC_KW.len() + 6 {
+        return Cow::Borrowed(input);
+    }
+
+    let skip_ws = |mut i: usize| -> usize {
+        while i < input.len() && input[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        i
+    };
+
+    let mut owned: Option<Vec<u8>> = None;
+    let mut pos = 0;
+    while pos + ATTR_KW.len() <= input.len() {
+        let Some(rel) = input[pos..]
+            .windows(ATTR_KW.len())
+            .position(|w| w == ATTR_KW)
+        else {
+            break;
+        };
+        let start = pos + rel;
+        let after_attr = start + ATTR_KW.len();
+        let left_ok = start == 0 || !is_c_ident_byte(input[start - 1]);
+        let right_ok = after_attr == input.len() || !is_c_ident_byte(input[after_attr]);
+        if !left_ok || !right_ok {
+            pos = start + 1;
+            continue;
+        }
+
+        let mut i = skip_ws(after_attr);
+        if input.get(i) != Some(&b'(') {
+            pos = after_attr;
+            continue;
+        }
+        i = skip_ws(i + 1);
+        if input.get(i) != Some(&b'(') {
+            pos = after_attr;
+            continue;
+        }
+        i = skip_ws(i + 1);
+        if !input[i..].starts_with(MALLOC_KW)
+            || input
+                .get(i + MALLOC_KW.len())
+                .is_some_and(|&b| is_c_ident_byte(b))
+        {
+            pos = after_attr;
+            continue;
+        }
+        i = skip_ws(i + MALLOC_KW.len());
+        // Must have an argument list `(...)`; leave 0-arg `__attribute__((__malloc__))` untouched.
+        if input.get(i) != Some(&b'(') {
+            pos = after_attr;
+            continue;
+        }
+        i += 1;
+        let arg_limit = (i + 128).min(input.len());
+        let mut closed_arg = false;
+        while i < arg_limit {
+            match input[i] {
+                b')' => {
+                    closed_arg = true;
+                    i += 1;
+                    break;
+                }
+                b'(' | b';' | b'{' | b'}' => break,
+                _ => i += 1,
+            }
+        }
+        if !closed_arg {
+            pos = after_attr;
+            continue;
+        }
+        i = skip_ws(i);
+        if input.get(i) != Some(&b')') {
+            pos = after_attr;
+            continue;
+        }
+        i = skip_ws(i + 1);
+        if input.get(i) != Some(&b')') {
+            pos = after_attr;
+            continue;
+        }
+        let end = i + 1;
+        let buf = owned.get_or_insert_with(|| input.to_vec());
+        for b in &mut buf[start..end] {
+            if *b != b'\n' {
+                *b = b' ';
+            }
+        }
+        pos = end;
+    }
+
+    match owned {
+        Some(v) => Cow::Owned(v),
+        None => Cow::Borrowed(input),
+    }
+}
+
 /// Builds a pre-validated remote `ExecuteCRequest` when the invocation targets an
 /// allowlisted Darwin or Linux target with remote-safe flags, or returns `None`
 /// to stay on the local compiler.
 #[allow(clippy::too_many_arguments)]
-pub fn build_remote_c_request(
+pub fn build_remote_c_request<'a>(
     args: &[String],
     inv: &CcInvocation,
     identity: &CompilerIdentity,
     roots: &[(String, Cow<'static, str>)],
     env: &HashMap<String, String>,
-    normalized_preprocessed: &[u8],
+    normalized_preprocessed: &'a [u8],
     output_rel_path: &str,
     no_cache: bool,
-) -> Option<crate::proto::ExecuteCRequest> {
+) -> Option<(crate::proto::ExecuteCRequest, Cow<'a, [u8]>)> {
     for var in [
         "IPHONEOS_DEPLOYMENT_TARGET",
         "TVOS_DEPLOYMENT_TARGET",
@@ -1465,7 +2189,76 @@ pub fn build_remote_c_request(
         idx += 1;
     }
 
-    let preprocessed_digest = blake3::hash(normalized_preprocessed).to_hex().to_string();
+    let remote_preprocessed: Cow<'a, [u8]> = if is_gcc_compiler_banner(&identity.version_banner)
+        && matches!(inv.language_mode.as_str(), "c" | "c++")
+        && matches!(
+            target_triple.as_str(),
+            "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu"
+        ) {
+        if has_gcc_only_remote_clang_incompatible_builtins(normalized_preprocessed) {
+            tracing::debug!(
+                "GCC-preprocessed input uses GCC-private builtins incompatible with remote Clang; falling back locally"
+            );
+            return None;
+        }
+        if inv.language_mode == "c" {
+            if !has_explicit_std_flag(&remote_compile_flags)
+                && (contains_subslice(normalized_preprocessed, b"typeof(nullptr)")
+                    || contains_subslice(normalized_preprocessed, b"__typeof__(nullptr)"))
+            {
+                remote_compile_flags.push("-std=gnu23".to_string());
+            }
+            // Never allow an unknown GCC builtin to silently compile into an undefined
+            // external symbol call on remote Clang; turn it into a hard error so we fall
+            // back cleanly to local GCC.
+            remote_compile_flags.push("-Werror=implicit-function-declaration".to_string());
+        }
+        // Suppress benign GCC-vs-Clang cross-compiler warning noise (unknown GCC -Wno-*
+        // flags, gnu_printf format attribute, macro-expanded parenthesized equality, and
+        // `-g3` builtin macro redefinitions in preprocessed `.i`) so build scripts stay
+        // clean and under build-script stderr cache caps.
+        for warn_flag in [
+            "-Wno-unknown-warning-option",
+            "-Wno-ignored-attributes",
+            "-Wno-parentheses-equality",
+            "-Wno-macro-redefined",
+            "-Wno-builtin-macro-redefined",
+        ] {
+            if !remote_compile_flags.iter().any(|f| f == warn_flag) {
+                remote_compile_flags.push(warn_flag.to_string());
+            }
+        }
+        let scrubbed = scrub_gcc_dealloc_malloc_attrs(normalized_preprocessed);
+        let preamble = build_gcc_to_clang_compat_preamble(
+            &target_triple,
+            &inv.language_mode,
+            scrubbed.as_ref(),
+        );
+        if preamble.is_empty() {
+            scrubbed
+        } else {
+            let mut combined = Vec::with_capacity(preamble.len() + scrubbed.len());
+            combined.extend_from_slice(&preamble);
+            combined.extend_from_slice(scrubbed.as_ref());
+            Cow::Owned(combined)
+        }
+    } else {
+        Cow::Borrowed(normalized_preprocessed)
+    };
+
+    if crate::coordinator::validate::find_trusted_x86_intrin_splice_directive(
+        &target_triple,
+        &inv.language_mode,
+        remote_preprocessed.as_ref(),
+    )
+    .is_err()
+    {
+        return None;
+    }
+
+    let preprocessed_digest = blake3::hash(remote_preprocessed.as_ref())
+        .to_hex()
+        .to_string();
     let req = crate::proto::ExecuteCRequest {
         protocol_version: crate::proto::PROTOCOL_VERSION,
         target_triple,
@@ -1473,7 +2266,7 @@ pub fn build_remote_c_request(
         language: inv.language_mode.clone(),
         compile_flags: remote_compile_flags,
         preprocessed_digest,
-        preprocessed_size_bytes: normalized_preprocessed.len() as u64,
+        preprocessed_size_bytes: remote_preprocessed.len() as u64,
         inline_preprocessed: None,
         output_rel_path: output_rel_path.to_string(),
         no_cache,
@@ -1491,7 +2284,7 @@ pub fn build_remote_c_request(
         return None;
     }
 
-    Some(req)
+    Some((req, remote_preprocessed))
 }
 
 fn write_stdio(stdout: &[u8], stderr: &[u8]) -> std::io::Result<()> {
@@ -1734,6 +2527,336 @@ async fn maybe_record_c_telemetry_span(
     .await;
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn try_local_c_object_cache_hit(
+    config: &Config,
+    dc: &DaemonClient,
+    local_cache_key: &str,
+    staging_dir: &Path,
+    abs_obj_path: &Path,
+    cwd: &Path,
+    env: &HashMap<String, String>,
+    input_path: &Path,
+    target_for_span: &str,
+    start_unix_ms: u64,
+    start_instant: std::time::Instant,
+) -> Option<i32> {
+    match dc
+        .get_c_object_outcome(&config.client.coordinator_url, local_cache_key, staging_dir)
+        .await
+    {
+        Ok(CObjectGetOutcome::Hit(hit)) => {
+            let move_res = move_staged_object_to_dest(&hit.staged_path, abs_obj_path);
+            drop(hit.uds_claim_guard);
+            match move_res {
+                Ok(()) => {
+                    maybe_record_c_telemetry_span(
+                        config,
+                        dc,
+                        cwd,
+                        env,
+                        input_path,
+                        target_for_span,
+                        start_unix_ms,
+                        start_instant,
+                        CrateOutcomeProto::CrateOutcomeRemoteHit,
+                        "remote_c_obj",
+                        None,
+                        hit.exit_code,
+                        &hit.stderr,
+                    )
+                    .await;
+                    let _ = write_stdio(&hit.stdout, &hit.stderr);
+                    Some(hit.exit_code)
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        dest = %abs_obj_path.display(),
+                        "failed to move staged C object into place; compiling locally"
+                    );
+                    None
+                }
+            }
+        }
+        Ok(CObjectGetOutcome::Miss { user_notice }) => {
+            if let Some(notice) = user_notice {
+                eprintln!("shardc: {notice}");
+            }
+            None
+        }
+        Err(err) => {
+            tracing::debug!(error = %err, "get_c_object failed open; compiling locally");
+            None
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_cc_with_daemon_client(
+    config: &Config,
+    dc: &DaemonClient,
+    real_compiler: &Path,
+    args: &[String],
+    cwd: &Path,
+    env: &HashMap<String, String>,
+    inv: &CcInvocation,
+    identity: &CompilerIdentity,
+    roots: &[(String, Cow<'static, str>)],
+    normalized_pp: &[u8],
+    cache_key: Option<&str>,
+    allow_remote_c: bool,
+    abs_obj_path: &Path,
+    staging_dir: &Path,
+    rel_path: &str,
+    start_unix_ms: u64,
+    start_instant: std::time::Instant,
+) -> anyhow::Result<i32> {
+    let mut remote_target: Option<String> = None;
+    let mut cached_has_clang_worker: Option<bool> = None;
+    let (needs_intrin, needs_fortify) =
+        gcc_has_fixable_remote_clang_builtins(args, normalized_pp);
+    let repreprocessed_for_remote = if allow_remote_c
+        && is_linux_x86_64_gcc_remote_candidate(inv, identity)
+        && (needs_intrin || needs_fortify)
+    {
+        let has_worker = dc
+            .has_clang_worker(
+                &config.client.coordinator_url,
+                "x86_64-unknown-linux-gnu",
+                &inv.language_mode,
+            )
+            .await
+            .unwrap_or(false);
+        cached_has_clang_worker = Some(has_worker);
+        if has_worker {
+            try_repreprocess_gcc_for_remote_clang(
+                real_compiler,
+                args,
+                inv,
+                identity,
+                cwd,
+                roots,
+                needs_intrin,
+                needs_fortify,
+            )
+            .await
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let remote_pp_input = repreprocessed_for_remote
+        .as_deref()
+        .unwrap_or(normalized_pp);
+
+    let c_fallback_reason: Option<String> = if !allow_remote_c {
+        Some("remote_c_disabled".to_string())
+    } else if let Some((remote_req, remote_pp)) = build_remote_c_request(
+        args,
+        inv,
+        identity,
+        roots,
+        env,
+        remote_pp_input,
+        rel_path,
+        config.client.no_cache,
+    ) {
+        remote_target = Some(remote_req.target_triple.clone());
+        let has_worker = match cached_has_clang_worker
+            .filter(|_| remote_req.target_triple == "x86_64-unknown-linux-gnu")
+        {
+            Some(cached) => cached,
+            None => dc
+                .has_clang_worker(
+                    &config.client.coordinator_url,
+                    &remote_req.target_triple,
+                    &remote_req.language,
+                )
+                .await
+                .unwrap_or(false),
+        };
+        if has_worker {
+            match dc
+                .execute_c_remote(
+                    &config.client.coordinator_url,
+                    &remote_req,
+                    remote_pp.as_ref(),
+                    staging_dir,
+                )
+                .await
+            {
+                Ok(ExecuteCRemoteOutcome::Completed { hit, cache_hit }) => {
+                    let move_res = move_staged_object_to_dest(&hit.staged_path, abs_obj_path);
+                    drop(hit.uds_claim_guard);
+                    match move_res {
+                        Ok(()) => {
+                            let outcome = if cache_hit {
+                                CrateOutcomeProto::CrateOutcomeRemoteHit
+                            } else {
+                                CrateOutcomeProto::CrateOutcomeRemoteMiss
+                            };
+                            maybe_record_c_telemetry_span(
+                                config,
+                                dc,
+                                cwd,
+                                env,
+                                &inv.input_path,
+                                &remote_req.target_triple,
+                                start_unix_ms,
+                                start_instant,
+                                outcome,
+                                "remote_c_obj",
+                                None,
+                                hit.exit_code,
+                                &hit.stderr,
+                            )
+                            .await;
+                            let _ = write_stdio(&hit.stdout, &hit.stderr);
+                            return Ok(hit.exit_code);
+                        }
+                        Err(err) => {
+                            tracing::debug!(
+                                error = %err,
+                                dest = %abs_obj_path.display(),
+                                "failed to move remote clang object into place; falling back locally"
+                            );
+                            Some("remote_c_stage_error".to_string())
+                        }
+                    }
+                }
+                Ok(ExecuteCRemoteOutcome::Fallback(reason)) => {
+                    tracing::debug!(reason, "remote clang compile fell back to local compiler");
+                    Some(format!("remote_c_fallback:{reason}"))
+                }
+                Ok(ExecuteCRemoteOutcome::FallbackWithNotice {
+                    reason,
+                    user_notice,
+                }) => {
+                    eprintln!("shardc: {user_notice}");
+                    tracing::debug!(reason, "remote clang compile fell back to local compiler");
+                    Some(format!("remote_c_fallback:{reason}"))
+                }
+                Err(err) => {
+                    tracing::debug!(error = %err, "remote clang compile failed; falling back to local compiler");
+                    Some("remote_c_rpc_error".to_string())
+                }
+            }
+        } else {
+            Some("no_clang_worker".to_string())
+        }
+    } else {
+        Some("remote_c_ineligible".to_string())
+    };
+
+    if let Some(local_cache_key) = cache_key {
+        let local_target_for_span = inv
+            .explicit_target
+            .as_deref()
+            .unwrap_or(&identity.target_triple);
+        if let Some(code) = try_local_c_object_cache_hit(
+            config,
+            dc,
+            local_cache_key,
+            staging_dir,
+            abs_obj_path,
+            cwd,
+            env,
+            &inv.input_path,
+            local_target_for_span,
+            start_unix_ms,
+            start_instant,
+        )
+        .await
+        {
+            return Ok(code);
+        }
+    }
+
+    let local_args = build_local_compile_args(
+        args,
+        inv.debuginfo_enabled,
+        identity.supports_macro_prefix_map,
+        roots,
+    );
+    let out = run_local_compile_captured(real_compiler, &local_args, cwd).await?;
+    let _ = write_stdio(&out.stdout, &out.stderr);
+    let code = exit_code_from_status(out.status);
+
+    let target_for_span = remote_target
+        .as_deref()
+        .or(inv.explicit_target.as_deref())
+        .unwrap_or(&identity.target_triple);
+    if code == 0 {
+        maybe_record_c_telemetry_span(
+            config,
+            dc,
+            cwd,
+            env,
+            &inv.input_path,
+            target_for_span,
+            start_unix_ms,
+            start_instant,
+            CrateOutcomeProto::CrateOutcomeLocalFallback,
+            "local_fallback",
+            c_fallback_reason.as_deref(),
+            code,
+            &out.stderr,
+        )
+        .await;
+    } else {
+        maybe_record_c_telemetry_span(
+            config,
+            dc,
+            cwd,
+            env,
+            &inv.input_path,
+            target_for_span,
+            start_unix_ms,
+            start_instant,
+            CrateOutcomeProto::CrateOutcomeCompileError,
+            "",
+            None,
+            code,
+            &out.stderr,
+        )
+        .await;
+    }
+
+    if code == 0
+        && let Some(local_cache_key) = cache_key
+        && std::fs::symlink_metadata(abs_obj_path).is_ok_and(|m| m.is_file())
+        && out.stdout.len() <= MAX_C_OBJECT_STDIO_BYTES
+        && out.stderr.len() <= MAX_C_OBJECT_STDIO_BYTES
+    {
+        match dc
+            .put_c_object_with_mode_outcome(
+                &config.client.coordinator_url,
+                local_cache_key,
+                0,
+                out.stdout,
+                out.stderr,
+                abs_obj_path,
+                rel_path,
+                config.client.async_c_cache_puts,
+            )
+            .await
+        {
+            Ok(put_out) => {
+                if let Some(notice) = put_out.user_notice {
+                    eprintln!("shardc: {notice}");
+                }
+            }
+            Err(err) => {
+                tracing::debug!(error = %err, "put_c_object failed open");
+            }
+        }
+    }
+
+    Ok(code)
+}
+
 /// Entry point for `shardc-cc` and `shardc-cxx` compiler wrapper shims.
 pub async fn run_cc_wrapper(
     config: &Config,
@@ -1742,6 +2865,97 @@ pub async fn run_cc_wrapper(
     cwd: &Path,
 ) -> anyhow::Result<i32> {
     run_cc_wrapper_with_mode(config, is_cxx, false, args, cwd).await
+}
+
+fn should_sync_cc_passthrough(
+    is_cxx: bool,
+    is_msvc: bool,
+    args: &[String],
+    env: &HashMap<String, String>,
+) -> bool {
+    if is_msvc {
+        return false;
+    }
+    if env.get("SHARDC_DISABLE").is_some_and(|v| {
+        crate::config::parse_env_bool("SHARDC_DISABLE", v.trim()).unwrap_or(false)
+    }) {
+        return true;
+    }
+    matches!(
+        classify_cc_args(args, is_cxx, env),
+        CcClassification::PassThrough(_)
+    )
+}
+
+/// Synchronous fast-path invoked by `main.rs` before initializing tracing, `Config`,
+/// or a Tokio runtime.
+///
+/// Returns `None` when the invocation is MSVC (`is_msvc == true`), when the invocation
+/// is eligible for caching/remote execution (and `SHARDC_DISABLE` is not truthy), or
+/// when `resolve_real_compiler_no_config` cannot locate the real compiler (failing open
+/// to the standard `Config`-backed path).
+///
+/// On Unix, replaces the current process via `CommandExt::exec` (returning `Some(Err(..))`
+/// only if `exec` itself fails). On non-Unix, spawns synchronously and returns the exit code.
+pub fn try_sync_cc_passthrough_fast_path(
+    is_cxx: bool,
+    is_msvc: bool,
+    invoked_arg0: Option<&Path>,
+    args: &[String],
+    cwd: &Path,
+) -> Option<anyhow::Result<i32>> {
+    if is_msvc {
+        return None;
+    }
+    let mut minimal_env = HashMap::with_capacity(4);
+    for key in [
+        "SHARDC_DISABLE",
+        "DEPENDENCIES_OUTPUT",
+        "SUNPRO_DEPENDENCIES",
+        "MACOSX_DEPLOYMENT_TARGET",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            minimal_env.insert(key.to_string(), val);
+        }
+    }
+    if !should_sync_cc_passthrough(is_cxx, is_msvc, args, &minimal_env) {
+        return None;
+    }
+    let Ok(self_exe) = std::env::current_exe() else {
+        return None;
+    };
+    if self_exe.as_os_str().is_empty() {
+        return None;
+    }
+    let path_env = std::env::var_os("PATH");
+    let Ok(real_compiler) = resolve_real_compiler_no_config(
+        is_cxx,
+        cwd,
+        invoked_arg0,
+        &self_exe,
+        path_env.as_deref(),
+    ) else {
+        return None;
+    };
+    let mut cmd = std::process::Command::new(&real_compiler);
+    cmd.args(args)
+        .current_dir(cwd)
+        .env_remove("SHARDC_AUTH_TOKEN");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        let err = cmd.exec();
+        Some(Err(err).with_context(|| format!("failed to exec {}", real_compiler.display())))
+    }
+    #[cfg(not(unix))]
+    {
+        let status = cmd.status();
+        Some(
+            status
+                .map(exit_code_from_status)
+                .with_context(|| format!("failed to execute {}", real_compiler.display())),
+        )
+    }
 }
 
 /// Entry point for C/C++ compiler wrapper shims (`cc`, `c++`, `cl`, `clang-cl`).
@@ -1863,235 +3077,26 @@ pub async fn run_cc_wrapper_with_mode(
         }
     };
 
-    if let Some(ref local_cache_key) = cache_key {
-        match dc
-            .get_c_object_outcome(&config.client.coordinator_url, local_cache_key, staging_dir)
-            .await
-        {
-            Ok(CObjectGetOutcome::Hit(hit)) => {
-                let move_res = move_staged_object_to_dest(&hit.staged_path, &abs_obj_path);
-                drop(hit.uds_claim_guard);
-                match move_res {
-                    Ok(()) => {
-                        let target_for_span = inv
-                            .explicit_target
-                            .as_deref()
-                            .unwrap_or(&identity.target_triple);
-                        maybe_record_c_telemetry_span(
-                            config,
-                            &dc,
-                            cwd,
-                            &env,
-                            &inv.input_path,
-                            target_for_span,
-                            start_unix_ms,
-                            start_instant,
-                            CrateOutcomeProto::CrateOutcomeRemoteHit,
-                            "remote_c_obj",
-                            None,
-                            hit.exit_code,
-                            &hit.stderr,
-                        )
-                        .await;
-                        let _ = write_stdio(&hit.stdout, &hit.stderr);
-                        return Ok(hit.exit_code);
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            error = %err,
-                            dest = %abs_obj_path.display(),
-                            "failed to move staged C object into place; compiling locally"
-                        );
-                    }
-                }
-            }
-            Ok(CObjectGetOutcome::Miss { user_notice }) => {
-                if let Some(notice) = user_notice {
-                    eprintln!("shardc: {notice}");
-                }
-            }
-            Err(err) => {
-                tracing::debug!(error = %err, "get_c_object failed open; compiling locally");
-            }
-        }
-    }
-
-    let mut remote_target: Option<String> = None;
-    let c_fallback_reason: Option<String> = if !allow_remote_c {
-        Some("remote_c_disabled".to_string())
-    } else if let Some(remote_req) = build_remote_c_request(
+    execute_cc_with_daemon_client(
+        config,
+        &dc,
+        &real_compiler,
         args,
+        cwd,
+        &env,
         &inv,
         &identity,
         &roots,
-        &env,
         &normalized_pp,
+        cache_key.as_deref(),
+        allow_remote_c,
+        &abs_obj_path,
+        staging_dir,
         rel_path,
-        config.client.no_cache,
-    ) {
-        remote_target = Some(remote_req.target_triple.clone());
-        if dc
-            .has_clang_worker(
-                &config.client.coordinator_url,
-                &remote_req.target_triple,
-                &remote_req.language,
-            )
-            .await
-            .unwrap_or(false)
-        {
-            match dc
-                .execute_c_remote(
-                    &config.client.coordinator_url,
-                    &remote_req,
-                    &normalized_pp,
-                    staging_dir,
-                )
-                .await
-            {
-                Ok(ExecuteCRemoteOutcome::Completed { hit, cache_hit }) => {
-                    let move_res = move_staged_object_to_dest(&hit.staged_path, &abs_obj_path);
-                    drop(hit.uds_claim_guard);
-                    match move_res {
-                        Ok(()) => {
-                            let outcome = if cache_hit {
-                                CrateOutcomeProto::CrateOutcomeRemoteHit
-                            } else {
-                                CrateOutcomeProto::CrateOutcomeRemoteMiss
-                            };
-                            maybe_record_c_telemetry_span(
-                                config,
-                                &dc,
-                                cwd,
-                                &env,
-                                &inv.input_path,
-                                &remote_req.target_triple,
-                                start_unix_ms,
-                                start_instant,
-                                outcome,
-                                "remote_c_obj",
-                                None,
-                                hit.exit_code,
-                                &hit.stderr,
-                            )
-                            .await;
-                            let _ = write_stdio(&hit.stdout, &hit.stderr);
-                            return Ok(hit.exit_code);
-                        }
-                        Err(err) => {
-                            tracing::debug!(
-                                error = %err,
-                                dest = %abs_obj_path.display(),
-                                "failed to move remote clang object into place; falling back locally"
-                            );
-                            Some("remote_c_stage_error".to_string())
-                        }
-                    }
-                }
-                Ok(ExecuteCRemoteOutcome::Fallback(reason)) => {
-                    tracing::debug!(reason, "remote clang compile fell back to local compiler");
-                    Some(format!("remote_c_fallback:{reason}"))
-                }
-                Ok(ExecuteCRemoteOutcome::FallbackWithNotice {
-                    reason,
-                    user_notice,
-                }) => {
-                    eprintln!("shardc: {user_notice}");
-                    tracing::debug!(reason, "remote clang compile fell back to local compiler");
-                    Some(format!("remote_c_fallback:{reason}"))
-                }
-                Err(err) => {
-                    tracing::debug!(error = %err, "remote clang compile failed; falling back to local compiler");
-                    Some("remote_c_rpc_error".to_string())
-                }
-            }
-        } else {
-            Some("no_clang_worker".to_string())
-        }
-    } else {
-        Some("remote_c_ineligible".to_string())
-    };
-
-    let local_args = build_local_compile_args(
-        args,
-        inv.debuginfo_enabled,
-        identity.supports_macro_prefix_map,
-        &roots,
-    );
-    let out = run_local_compile_captured(&real_compiler, &local_args, cwd).await?;
-    let _ = write_stdio(&out.stdout, &out.stderr);
-    let code = exit_code_from_status(out.status);
-
-    let target_for_span = remote_target
-        .as_deref()
-        .or(inv.explicit_target.as_deref())
-        .unwrap_or(&identity.target_triple);
-    if code == 0 {
-        maybe_record_c_telemetry_span(
-            config,
-            &dc,
-            cwd,
-            &env,
-            &inv.input_path,
-            target_for_span,
-            start_unix_ms,
-            start_instant,
-            CrateOutcomeProto::CrateOutcomeLocalFallback,
-            "local_fallback",
-            c_fallback_reason.as_deref(),
-            code,
-            &out.stderr,
-        )
-        .await;
-    } else {
-        maybe_record_c_telemetry_span(
-            config,
-            &dc,
-            cwd,
-            &env,
-            &inv.input_path,
-            target_for_span,
-            start_unix_ms,
-            start_instant,
-            CrateOutcomeProto::CrateOutcomeCompileError,
-            "",
-            None,
-            code,
-            &out.stderr,
-        )
-        .await;
-    }
-
-    if code == 0
-        && let Some(ref local_cache_key) = cache_key
-        && std::fs::symlink_metadata(&abs_obj_path).is_ok_and(|m| m.is_file())
-        && out.stdout.len() <= MAX_C_OBJECT_STDIO_BYTES
-        && out.stderr.len() <= MAX_C_OBJECT_STDIO_BYTES
-    {
-        match dc
-            .put_c_object_with_mode_outcome(
-                &config.client.coordinator_url,
-                local_cache_key,
-                0,
-                out.stdout,
-                out.stderr,
-                &abs_obj_path,
-                rel_path,
-                config.client.async_c_cache_puts,
-            )
-            .await
-        {
-            Ok(put_out) => {
-                if let Some(notice) = put_out.user_notice {
-                    eprintln!("shardc: {notice}");
-                }
-            }
-            Err(err) => {
-                tracing::debug!(error = %err, "put_c_object failed open");
-            }
-        }
-    }
-
-    Ok(code)
+        start_unix_ms,
+        start_instant,
+    )
+    .await
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2953,55 +3958,6 @@ async fn run_msvc_cc_wrapper(
         }
     };
 
-    if let Some(ref local_cache_key) = cache_key {
-        match dc
-            .get_c_object_outcome(&config.client.coordinator_url, local_cache_key, staging_dir)
-            .await
-        {
-            Ok(CObjectGetOutcome::Hit(hit)) => {
-                let move_res = move_staged_object_to_dest(&hit.staged_path, &abs_obj_path);
-                drop(hit.uds_claim_guard);
-                match move_res {
-                    Ok(()) => {
-                        maybe_record_c_telemetry_span(
-                            config,
-                            &dc,
-                            cwd,
-                            &env,
-                            &inv.source_path,
-                            &identity.target_triple,
-                            start_unix_ms,
-                            start_instant,
-                            CrateOutcomeProto::CrateOutcomeRemoteHit,
-                            "remote_c_obj",
-                            None,
-                            hit.exit_code,
-                            &hit.stderr,
-                        )
-                        .await;
-                        let _ = write_stdio(&hit.stdout, &hit.stderr);
-                        return Ok(hit.exit_code);
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            error = %err,
-                            dest = %abs_obj_path.display(),
-                            "failed to move staged MSVC C object into place; compiling locally"
-                        );
-                    }
-                }
-            }
-            Ok(CObjectGetOutcome::Miss { user_notice }) => {
-                if let Some(notice) = user_notice {
-                    eprintln!("shardc: {notice}");
-                }
-            }
-            Err(err) => {
-                tracing::debug!(error = %err, "get_c_object failed open; compiling locally");
-            }
-        }
-    }
-
     let c_fallback_reason: Option<String> = if !allow_remote_c {
         Some("remote_c_disabled".to_string())
     } else {
@@ -3115,6 +4071,25 @@ async fn run_msvc_cc_wrapper(
             Some("no_clang_worker".to_string())
         }
     };
+
+    if let Some(ref local_cache_key) = cache_key
+        && let Some(code) = try_local_c_object_cache_hit(
+            config,
+            &dc,
+            local_cache_key,
+            staging_dir,
+            &abs_obj_path,
+            cwd,
+            &env,
+            &inv.source_path,
+            &identity.target_triple,
+            start_unix_ms,
+            start_instant,
+        )
+        .await
+    {
+        return Ok(code);
+    }
 
     let out = run_local_compile_captured_with_overlay(
         &real_compiler,
@@ -4204,7 +5179,7 @@ mod tests {
             CcClassification::Eligible(inv) => inv,
             other => panic!("expected Eligible, got {other:?}"),
         };
-        let req_darwin = build_remote_c_request(
+        let (req_darwin, _) = build_remote_c_request(
             &args_darwin,
             &inv_darwin,
             &darwin_identity,
@@ -4242,7 +5217,7 @@ mod tests {
             CcClassification::Eligible(inv) => inv,
             other => panic!("expected Eligible, got {other:?}"),
         };
-        let req_macos = build_remote_c_request(
+        let (req_macos, _) = build_remote_c_request(
             &args_macos,
             &inv_macos,
             &darwin_identity,
@@ -4276,7 +5251,7 @@ mod tests {
             CcClassification::Eligible(inv) => inv,
             other => panic!("expected Eligible, got {other:?}"),
         };
-        let req_mtarget = build_remote_c_request(
+        let (req_mtarget, _) = build_remote_c_request(
             &args_mtarget,
             &inv_mtarget,
             &darwin_identity,
@@ -4371,7 +5346,7 @@ mod tests {
             CcClassification::Eligible(inv) => inv,
             other => panic!("expected Eligible, got {other:?}"),
         };
-        let req_linux = build_remote_c_request(
+        let (req_linux, _) = build_remote_c_request(
             &args_linux,
             &inv_linux,
             &linux_identity,
@@ -4422,6 +5397,339 @@ mod tests {
                 false,
             )
             .is_none()
+        );
+    }
+
+    #[test]
+    fn gcc_to_clang_compat_preamble_and_gnu23_propagation() {
+        assert_eq!(
+            normalize_linux_host_triple("x86_64-redhat-linux"),
+            Some("x86_64-unknown-linux-gnu")
+        );
+        assert_eq!(
+            normalize_linux_host_triple("aarch64-redhat-linux"),
+            Some("aarch64-unknown-linux-gnu")
+        );
+
+        let gcc_x86_identity = CompilerIdentity {
+            version_banner: "gcc (GCC) 15.1.1 20250425 (Red Hat 15.1.1-1)".to_string(),
+            target_triple: "x86_64-redhat-linux".to_string(),
+            default_defines_digest: "c".repeat(64),
+            supports_debug_prefix_map: true,
+            supports_macro_prefix_map: true,
+        };
+        let gcc_aarch64_identity = CompilerIdentity {
+            version_banner: "gcc (Ubuntu 13.3.0-6ubuntu2~24.04) 13.3.0".to_string(),
+            target_triple: "aarch64-redhat-linux".to_string(),
+            default_defines_digest: "d".repeat(64),
+            supports_debug_prefix_map: true,
+            supports_macro_prefix_map: true,
+        };
+        let clang_identity = CompilerIdentity {
+            version_banner: "Ubuntu clang version 19.1.1".to_string(),
+            target_triple: "x86_64-linux-gnu".to_string(),
+            default_defines_digest: "e".repeat(64),
+            supports_debug_prefix_map: true,
+            supports_macro_prefix_map: true,
+        };
+
+        let env = HashMap::new();
+        let roots = vec![("/ws".to_string(), Cow::Borrowed("/__mr_cwd__"))];
+        let base_args = sargs(&["-O2", "-c", "src/jemalloc.c", "-o", "jemalloc.o"]);
+        let inv = match classify_cc_args(&base_args, false, &env) {
+            CcClassification::Eligible(inv) => inv,
+            other => panic!("expected Eligible, got {other:?}"),
+        };
+
+        // 1. GCC x86_64 + C + _Float32/_Float64/_Float128 (with non-matching _Float32_t)
+        let pp_x86 = b"# 1 \"src/jemalloc.c\"\ntypedef _Float32 f32;\ntypedef _Float64 f64;\ntypedef _Float128 f128;\ntypedef float _Float32_t;\n";
+        let (req_x86, remote_pp_x86) = build_remote_c_request(
+            &base_args,
+            &inv,
+            &gcc_x86_identity,
+            &roots,
+            &env,
+            pp_x86,
+            "jemalloc.o",
+            false,
+        )
+        .expect("GCC x86_64 invocation should produce remote request");
+        let expected_preamble_x86 = b"__extension__ typedef float _Float32; __extension__ typedef double _Float64; __extension__ typedef __float128 _Float128;\n";
+        assert!(remote_pp_x86.starts_with(expected_preamble_x86));
+        assert_eq!(
+            &remote_pp_x86[expected_preamble_x86.len()..],
+            pp_x86.as_slice()
+        );
+        assert_eq!(
+            req_x86.preprocessed_digest,
+            blake3::hash(remote_pp_x86.as_ref()).to_hex().to_string()
+        );
+        assert_eq!(req_x86.preprocessed_size_bytes, remote_pp_x86.len() as u64);
+
+        // 2. GCC aarch64 + C + _Float128 emits `long double _Float128;` (not `__float128`)
+        let pp_arm = b"# 1 \"src/jemalloc.c\"\ntypedef _Float128 f128;\n";
+        let (req_arm, remote_pp_arm) = build_remote_c_request(
+            &base_args,
+            &inv,
+            &gcc_aarch64_identity,
+            &roots,
+            &env,
+            pp_arm,
+            "jemalloc.o",
+            false,
+        )
+        .expect("GCC aarch64 invocation should produce remote request");
+        assert_eq!(req_arm.target_triple, "aarch64-unknown-linux-gnu");
+        let expected_preamble_arm = b"__extension__ typedef long double _Float128;\n";
+        assert!(remote_pp_arm.starts_with(expected_preamble_arm));
+        assert_eq!(
+            &remote_pp_arm[expected_preamble_arm.len()..],
+            pp_arm.as_slice()
+        );
+
+        // 3. Already-defined `typedef float _Float32;` is NOT duplicated
+        let pp_existing = b"# 1 \"src/jemalloc.c\"\ntypedef float _Float32;\ntypedef _Float32 my_f32;\ntypedef _Float64 my_f64;\n";
+        let (_req_existing, remote_pp_existing) = build_remote_c_request(
+            &base_args,
+            &inv,
+            &gcc_x86_identity,
+            &roots,
+            &env,
+            pp_existing,
+            "jemalloc.o",
+            false,
+        )
+        .expect("existing typedef case should succeed");
+        let expected_preamble_existing = b"__extension__ typedef double _Float64;\n";
+        assert!(remote_pp_existing.starts_with(expected_preamble_existing));
+        assert_eq!(
+            &remote_pp_existing[expected_preamble_existing.len()..],
+            pp_existing.as_slice()
+        );
+
+        // 4. Clang banner returns borrowed normalized_preprocessed with no preamble and no -std=gnu23
+        let pp_c23 = b"# 1 \"src/ring.c\"\ntypedef typeof(nullptr) nullptr_t;\ntypedef _Float32 f32;\n";
+        let (req_clang, remote_pp_clang) = build_remote_c_request(
+            &base_args,
+            &inv,
+            &clang_identity,
+            &roots,
+            &env,
+            pp_c23,
+            "ring.o",
+            false,
+        )
+        .expect("Clang invocation should succeed");
+        assert!(matches!(remote_pp_clang, Cow::Borrowed(_)));
+        assert_eq!(remote_pp_clang.as_ref(), pp_c23.as_slice());
+        assert!(!req_clang.compile_flags.iter().any(|f| f == "-std=gnu23"));
+
+        // 5. GCC 15 `<stddef.h>` `typeof(nullptr)` without `-std=` appends `-std=gnu23`;
+        //    with explicit `-std=gnu11` does NOT append `-std=gnu23`.
+        let (req_gnu23, _) = build_remote_c_request(
+            &base_args,
+            &inv,
+            &gcc_x86_identity,
+            &roots,
+            &env,
+            pp_c23,
+            "ring.o",
+            false,
+        )
+        .expect("GCC C23 propagation case should succeed");
+        assert!(req_gnu23.compile_flags.iter().any(|f| f == "-std=gnu23"));
+
+        let gnu11_args = sargs(&["-std=gnu11", "-O2", "-c", "src/ring.c", "-o", "ring.o"]);
+        let inv_gnu11 = match classify_cc_args(&gnu11_args, false, &env) {
+            CcClassification::Eligible(inv) => inv,
+            other => panic!("expected Eligible, got {other:?}"),
+        };
+        let (req_gnu11, _) = build_remote_c_request(
+            &gnu11_args,
+            &inv_gnu11,
+            &gcc_x86_identity,
+            &roots,
+            &env,
+            pp_c23,
+            "ring.o",
+            false,
+        )
+        .expect("explicit -std=gnu11 case should succeed");
+        assert_eq!(
+            req_gnu11
+                .compile_flags
+                .iter()
+                .filter(|f| f.starts_with("-std="))
+                .collect::<Vec<_>>(),
+            vec!["-std=gnu11"]
+        );
+
+        // 6. If `clang` is available on the test host, verify a synthetic GCC-style `.i`
+        //    compiles cleanly under `clang -x cpp-output -c` with the generated preamble + flags.
+        if cfg!(any(target_arch = "x86_64", target_arch = "aarch64"))
+            && std::process::Command::new("clang")
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success())
+        {
+            let host_gcc_identity = if cfg!(target_arch = "aarch64") {
+                &gcc_aarch64_identity
+            } else {
+                &gcc_x86_identity
+            };
+            let synthetic_pp = b"# 1 \"synthetic.c\"\ntypedef _Float32 f32_t;\ntypedef _Float64 f64_t;\ntypedef _Float128 f128_t;\ntypedef typeof(nullptr) my_np_t;\nint f(void) { return 42; }\n";
+            let (req_compile, remote_pp_compile) = build_remote_c_request(
+                &base_args,
+                &inv,
+                host_gcc_identity,
+                &roots,
+                &env,
+                synthetic_pp,
+                "synthetic.o",
+                false,
+            )
+            .expect("synthetic GCC C23 + float compat request should succeed");
+            assert!(
+                req_compile
+                    .compile_flags
+                    .iter()
+                    .any(|f| f == "-std=gnu23")
+            );
+            let tmp = tempfile::tempdir().unwrap();
+            let pp_file = tmp.path().join("synthetic.i");
+            let obj_file = tmp.path().join("synthetic.o");
+            std::fs::write(&pp_file, remote_pp_compile.as_ref()).unwrap();
+            let out = std::process::Command::new("clang")
+                .args(&req_compile.compile_flags)
+                .arg("-x")
+                .arg("cpp-output")
+                .arg("-c")
+                .arg(&pp_file)
+                .arg("-o")
+                .arg(&obj_file)
+                .output()
+                .expect("failed to invoke host clang");
+            assert!(
+                out.status.success(),
+                "host clang failed on compat-preambled .i (exit {:?}):\nstderr:\n{}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        // 7. GCC glibc 2-arg `__attribute__ ((__malloc__ (dealloc, 1)))` is scrubbed to spaces
+        //    (preserving 0-arg `__attribute__ ((__malloc__))` and exact newline count), while
+        //    Clang pass-through leaves it untouched.
+        let pp_dealloc = b"# 1 \"stdlib.h\"\nextern void *my_alloc(unsigned long)\n  __attribute__ ((__malloc__)) __attribute__ ((__malloc__\n    (__builtin_free, 1)));\n";
+        let scrubbed = scrub_gcc_dealloc_malloc_attrs(pp_dealloc);
+        assert!(matches!(scrubbed, Cow::Owned(_)));
+        let scrubbed_str = std::str::from_utf8(scrubbed.as_ref()).unwrap();
+        assert!(
+            scrubbed_str.contains("__attribute__ ((__malloc__))"),
+            "0-arg __malloc__ must be preserved: {scrubbed_str}"
+        );
+        assert!(
+            !scrubbed_str.contains("__builtin_free"),
+            "2-arg __malloc__ must be scrubbed: {scrubbed_str}"
+        );
+        assert_eq!(
+            pp_dealloc.iter().filter(|&&b| b == b'\n').count(),
+            scrubbed.iter().filter(|&&b| b == b'\n').count(),
+            "line count must be preserved"
+        );
+        assert_eq!(pp_dealloc.len(), scrubbed.len());
+
+        let (req_dealloc, remote_pp_dealloc) = build_remote_c_request(
+            &base_args,
+            &inv,
+            &gcc_x86_identity,
+            &roots,
+            &env,
+            pp_dealloc,
+            "dealloc.o",
+            false,
+        )
+        .expect("GCC dealloc scrub request should succeed");
+        assert!(!contains_subslice(remote_pp_dealloc.as_ref(), b"__builtin_free"));
+        assert_eq!(
+            req_dealloc.preprocessed_digest,
+            blake3::hash(remote_pp_dealloc.as_ref()).to_hex().to_string()
+        );
+        assert_eq!(
+            req_dealloc.preprocessed_size_bytes,
+            remote_pp_dealloc.len() as u64
+        );
+
+        let (_, remote_pp_clang_dealloc) = build_remote_c_request(
+            &base_args,
+            &inv,
+            &clang_identity,
+            &roots,
+            &env,
+            pp_dealloc,
+            "dealloc.o",
+            false,
+        )
+        .expect("Clang dealloc pass-through should succeed");
+        assert!(matches!(remote_pp_clang_dealloc, Cow::Borrowed(_)));
+        assert!(contains_subslice(
+            remote_pp_clang_dealloc.as_ref(),
+            b"__builtin_free"
+        ));
+
+        // 8. GCC-private builtins (`__builtin_c23_`, `__builtin_ia32_`, `__builtin_aarch64_`)
+        //    bail out immediately (None -> local GCC), and GCC C requests carry
+        //    `-Werror=implicit-function-declaration` + benign cross-compiler `-Wno-*` flags.
+        for bad_pp in [
+            b"# 1 \"a.c\"\nvoid f(int x, ...) { __builtin_c23_va_start(ap, x); }\n".as_slice(),
+            b"# 1 \"b.c\"\nint g(void) { return __builtin_ia32_packsswb(a, b); }\n".as_slice(),
+            b"# 1 \"c.c\"\nint h(void) { return __builtin_aarch64_im_lane_boundsi(1, 0); }\n"
+                .as_slice(),
+        ] {
+            assert!(
+                build_remote_c_request(
+                    &base_args,
+                    &inv,
+                    &gcc_x86_identity,
+                    &roots,
+                    &env,
+                    bad_pp,
+                    "bad.o",
+                    false,
+                )
+                .is_none(),
+                "GCC-private builtin input must bail out locally"
+            );
+        }
+        assert!(
+            req_dealloc
+                .compile_flags
+                .iter()
+                .any(|f| f == "-Werror=implicit-function-declaration")
+        );
+        assert!(
+            req_dealloc
+                .compile_flags
+                .iter()
+                .any(|f| f == "-Wno-unknown-warning-option")
+        );
+        assert!(
+            req_dealloc
+                .compile_flags
+                .iter()
+                .any(|f| f == "-Wno-ignored-attributes")
+        );
+        assert!(
+            req_dealloc
+                .compile_flags
+                .iter()
+                .any(|f| f == "-Wno-parentheses-equality")
+        );
+        assert!(
+            !req_clang
+                .compile_flags
+                .iter()
+                .any(|f| f == "-Werror=implicit-function-declaration")
         );
     }
 
@@ -4803,5 +6111,672 @@ mod tests {
         let rewritten: HashMap<String, CompilerIdentity> =
             serde_json::from_slice(&std::fs::read(&cache_path).unwrap()).unwrap();
         assert_eq!(rewritten.get(&key), Some(&id));
+    }
+
+    #[test]
+    fn classify_cc_args_treats_conftest_and_cmake_tmp_as_passthrough() {
+        let env = HashMap::new();
+        for probe in [
+            sargs(&["-c", "conftest.c", "-o", "conftest.o"]),
+            sargs(&["-c", "conftest.cpp", "-o", "conftest.o"]),
+            sargs(&["-c", "/tmp/foo/CMakeTmp/testCCompiler.c", "-o", "test.o"]),
+            sargs(&["-c", "build/CMakeFiles/cmTC_12ab3.dir/src.c", "-o", "src.o"]),
+        ] {
+            assert_eq!(
+                classify_cc_args(&probe, false, &env),
+                CcClassification::PassThrough("ephemeral configure probe"),
+                "expected ephemeral configure probe passthrough for {probe:?}"
+            );
+        }
+
+        // Non-C/C++ conftest.S must keep its extension passthrough reason.
+        assert_eq!(
+            classify_cc_args(&sargs(&["-c", "conftest.S", "-o", "conftest.o"]), false, &env),
+            CcClassification::PassThrough("non-C/C++ input extension")
+        );
+
+        for normal in [
+            sargs(&["-c", "src/conftest_helper.c", "-o", "conftest_helper.o"]),
+            sargs(&["-c", "src/jemalloc.c", "-o", "jemalloc.o"]),
+        ] {
+            assert!(
+                matches!(
+                    classify_cc_args(&normal, false, &env),
+                    CcClassification::Eligible(_)
+                ),
+                "expected Eligible for {normal:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_real_compiler_no_config_skips_self_exe_and_cc_wrap_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path();
+
+        let self_exe = cwd.join("shardc");
+        make_executable(&self_exe, "#!/bin/sh\n# shardc-self\nexit 0\n");
+
+        let cc_wrap_dir = cwd.join("bin/cc-wrap");
+        std::fs::create_dir_all(&cc_wrap_dir).unwrap();
+        let wrap_cc = cc_wrap_dir.join("cc");
+        let wrap_cxx = cc_wrap_dir.join("c++");
+        std::os::unix::fs::symlink(&self_exe, &wrap_cc).unwrap();
+        // Distinct target inside cc-wrap/ must still be skipped via sibling check.
+        make_executable(&wrap_cxx, "#!/bin/sh\n# wrap-cxx\nexit 0\n");
+
+        let shardc_dir = cwd.join("shardc_dir");
+        let shardc_cc = shardc_dir.join("shardc-cc");
+        let shardc_cxx = shardc_dir.join("shardc-cxx");
+        make_executable(&shardc_cc, "#!/bin/sh\n# shardc-cc\nexit 0\n");
+        make_executable(&shardc_cxx, "#!/bin/sh\n# shardc-cxx\nexit 0\n");
+        assert!(is_shardc_cc_wrapper_no_config(
+            &shardc_cc,
+            Some(&wrap_cc),
+            cwd,
+            &self_exe
+        ));
+        assert!(is_shardc_cc_wrapper_no_config(
+            &shardc_cxx,
+            Some(&wrap_cc),
+            cwd,
+            &self_exe
+        ));
+
+        let self_copy_dir = cwd.join("self_copy");
+        let copied_cc = self_copy_dir.join("cc");
+        std::fs::create_dir_all(&self_copy_dir).unwrap();
+        std::fs::copy(&self_exe, &copied_cc).unwrap();
+        let mut perms = std::fs::metadata(&copied_cc).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&copied_cc, perms).unwrap();
+
+        let real_dir = cwd.join("real");
+        let real_cc = real_dir.join("cc");
+        let real_cxx = real_dir.join("c++");
+        make_executable(&real_cc, "#!/bin/sh\n# real-cc\nexit 0\n");
+        make_executable(&real_cxx, "#!/bin/sh\n# real-cxx\nexit 0\n");
+
+        let path_env =
+            std::env::join_paths([&cc_wrap_dir, &shardc_dir, &self_copy_dir, &real_dir]).unwrap();
+        assert_eq!(
+            resolve_real_compiler_no_config(
+                false,
+                cwd,
+                Some(&wrap_cc),
+                &self_exe,
+                Some(path_env.as_os_str()),
+            )
+            .unwrap(),
+            real_cc
+        );
+        assert_eq!(
+            resolve_real_compiler_no_config(
+                true,
+                cwd,
+                Some(&wrap_cc),
+                &self_exe,
+                Some(path_env.as_os_str()),
+            )
+            .unwrap(),
+            real_cxx
+        );
+    }
+
+    #[test]
+    fn should_sync_cc_passthrough_handles_disable_eligible_passthrough_and_msvc() {
+        let eligible_args = sargs(&["-c", "foo.c", "-o", "foo.o"]);
+        let empty_env = HashMap::new();
+        assert!(!should_sync_cc_passthrough(false, false, &eligible_args, &empty_env));
+
+        let mut disable_one = HashMap::new();
+        disable_one.insert("SHARDC_DISABLE".to_string(), "1".to_string());
+        assert!(should_sync_cc_passthrough(false, false, &eligible_args, &disable_one));
+
+        let mut disable_zero = HashMap::new();
+        disable_zero.insert("SHARDC_DISABLE".to_string(), "0".to_string());
+        assert!(!should_sync_cc_passthrough(false, false, &eligible_args, &disable_zero));
+
+        for pt_args in [
+            sargs(&["-E", "foo.c"]),
+            sargs(&["--version"]),
+            sargs(&["-c", "conftest.c", "-o", "conftest.o"]),
+        ] {
+            assert!(
+                should_sync_cc_passthrough(false, false, &pt_args, &empty_env),
+                "expected sync passthrough for {pt_args:?}"
+            );
+        }
+
+        // MSVC invocations never use the GNU/Clang sync fast-path.
+        assert!(!should_sync_cc_passthrough(false, true, &eligible_args, &disable_one));
+        assert!(!should_sync_cc_passthrough(
+            false,
+            true,
+            &sargs(&["-E", "foo.c"]),
+            &empty_env
+        ));
+    }
+
+    #[tokio::test]
+    async fn cc_wrap_prefers_remote_clang_before_local_c_object_cache_and_falls_back_to_local_cache()
+     {
+        use crate::client::daemon::{DaemonRequest, DaemonResponse};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let staging_dir = dir.path().join("staging");
+        std::fs::create_dir_all(&staging_dir).unwrap();
+
+        let remote_obj_bytes = b"remote-clang-elf-object".to_vec();
+        let remote_staged = staging_dir.join("remote_staged.o");
+        std::fs::write(&remote_staged, &remote_obj_bytes).unwrap();
+        let remote_digest = blake3::hash(&remote_obj_bytes).to_hex().to_string();
+
+        let local_obj_bytes = b"local-gcc-cached-object".to_vec();
+        let local_staged = staging_dir.join("local_staged.o");
+        std::fs::write(&local_staged, &local_obj_bytes).unwrap();
+        let local_digest = blake3::hash(&local_obj_bytes).to_hex().to_string();
+
+        let sock_path = dir.path().join("daemon.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+        let remote_should_fallback =
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let recorded_srv = std::sync::Arc::clone(&recorded);
+        let fallback_srv = std::sync::Arc::clone(&remote_should_fallback);
+        let remote_staged_srv = remote_staged.clone();
+        let remote_digest_srv = remote_digest.clone();
+        let local_staged_srv = local_staged.clone();
+        let local_digest_srv = local_digest.clone();
+
+        let remote_size_srv = remote_obj_bytes.len() as u64;
+        let local_size_srv = local_obj_bytes.len() as u64;
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let recorded_conn = std::sync::Arc::clone(&recorded_srv);
+                let fallback_conn = std::sync::Arc::clone(&fallback_srv);
+                let remote_staged_conn = remote_staged_srv.clone();
+                let remote_digest_conn = remote_digest_srv.clone();
+                let local_staged_conn = local_staged_srv.clone();
+                let local_digest_conn = local_digest_srv.clone();
+                let remote_size = remote_size_srv;
+                let local_size = local_size_srv;
+                tokio::spawn(async move {
+                    let mut len_buf = [0u8; 4];
+                    if stream.read_exact(&mut len_buf).await.is_err() {
+                        return;
+                    }
+                    let len = u32::from_be_bytes(len_buf) as usize;
+                    let mut payload = vec![0u8; len];
+                    if stream.read_exact(&mut payload).await.is_err() {
+                        return;
+                    }
+                    let req: DaemonRequest = serde_json::from_slice(&payload).unwrap();
+                    let resp = match req {
+                        DaemonRequest::HasClangWorker { .. } => {
+                            recorded_conn.lock().unwrap().push("HasClangWorker");
+                            DaemonResponse::ClangWorkerAvailable { available: true }
+                        }
+                        DaemonRequest::ExecuteCRemote { .. } => {
+                            recorded_conn.lock().unwrap().push("ExecuteCRemote");
+                            if fallback_conn.load(std::sync::atomic::Ordering::SeqCst) {
+                                DaemonResponse::ExecuteCRemoteResult {
+                                    cache_hit: false,
+                                    exit_code: 0,
+                                    stdout: Vec::new(),
+                                    stderr: Vec::new(),
+                                    staged_path: None,
+                                    digest: None,
+                                    size_bytes: 0,
+                                    fallback_reason: Some("busy".to_string()),
+                                    user_notice: None,
+                                }
+                            } else {
+                                DaemonResponse::ExecuteCRemoteResult {
+                                    cache_hit: true,
+                                    exit_code: 0,
+                                    stdout: Vec::new(),
+                                    stderr: Vec::new(),
+                                    staged_path: Some(remote_staged_conn),
+                                    digest: Some(remote_digest_conn),
+                                    size_bytes: remote_size,
+                                    fallback_reason: None,
+                                    user_notice: None,
+                                }
+                            }
+                        }
+                        DaemonRequest::GetCObject { .. } => {
+                            recorded_conn.lock().unwrap().push("GetCObject");
+                            DaemonResponse::CObjectHit {
+                                exit_code: 0,
+                                stdout: Vec::new(),
+                                stderr: Vec::new(),
+                                staged_path: local_staged_conn,
+                                digest: local_digest_conn,
+                                size_bytes: local_size,
+                            }
+                        }
+                        other => panic!("unexpected DaemonRequest: {other:?}"),
+                    };
+                    let encoded = serde_json::to_vec(&resp).unwrap();
+                    let _ = stream
+                        .write_all(&(encoded.len() as u32).to_be_bytes())
+                        .await;
+                    let _ = stream.write_all(&encoded).await;
+                });
+            }
+        });
+
+        let dc = DaemonClient::for_socket(&sock_path);
+        let mut cfg = Config::default();
+        cfg.client.coordinator_url = "https://coord.example:9876".to_string();
+        cfg.client.upload_build_telemetry = false;
+        cfg.client.disable = false;
+
+        let args = sargs(&["-O2", "-c", "foo.c", "-o", "foo.o"]);
+        let env = HashMap::new();
+        let inv = match classify_cc_args(&args, false, &env) {
+            CcClassification::Eligible(inv) => inv,
+            other => panic!("expected Eligible, got {other:?}"),
+        };
+        let identity = CompilerIdentity {
+            version_banner: "gcc (Ubuntu 13.2.0) 13.2.0".to_string(),
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            default_defines_digest: "0".repeat(64),
+            supports_debug_prefix_map: true,
+            supports_macro_prefix_map: true,
+        };
+        let roots = vec![(
+            dir.path().to_string_lossy().to_string(),
+            Cow::Borrowed("/__mr_cwd__"),
+        )];
+        let normalized_pp = b"# 1 \"/__mr_cwd__/foo.c\"\nint foo(void) { return 1; }\n";
+        let non_existent_compiler = dir.path().join("nonexistent-gcc");
+
+        // Case 1: remote clang succeeds -> zero GetCObject requests.
+        let abs_obj_1 = dir.path().join("out1/foo.o");
+        let code1 = execute_cc_with_daemon_client(
+            &cfg,
+            &dc,
+            &non_existent_compiler,
+            &args,
+            dir.path(),
+            &env,
+            &inv,
+            &identity,
+            &roots,
+            normalized_pp,
+            Some("local-c-cache-key"),
+            true,
+            &abs_obj_1,
+            &staging_dir,
+            "foo.o",
+            1_700_000_000_000,
+            std::time::Instant::now(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(code1, 0);
+        assert_eq!(std::fs::read(&abs_obj_1).unwrap(), remote_obj_bytes);
+        assert_eq!(
+            *recorded.lock().unwrap(),
+            vec!["HasClangWorker", "ExecuteCRemote"]
+        );
+
+        // Case 2: remote clang falls back -> local C cache hits without running local compiler.
+        recorded.lock().unwrap().clear();
+        remote_should_fallback.store(true, std::sync::atomic::Ordering::SeqCst);
+        let abs_obj_2 = dir.path().join("out2/foo.o");
+        let code2 = execute_cc_with_daemon_client(
+            &cfg,
+            &dc,
+            &non_existent_compiler,
+            &args,
+            dir.path(),
+            &env,
+            &inv,
+            &identity,
+            &roots,
+            normalized_pp,
+            Some("local-c-cache-key"),
+            true,
+            &abs_obj_2,
+            &staging_dir,
+            "foo.o",
+            1_700_000_000_000,
+            std::time::Instant::now(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(code2, 0);
+        assert_eq!(std::fs::read(&abs_obj_2).unwrap(), local_obj_bytes);
+        assert_eq!(
+            *recorded.lock().unwrap(),
+            vec!["HasClangWorker", "ExecuteCRemote", "GetCObject"]
+        );
+
+        srv.abort();
+    }
+
+    #[test]
+    fn coalesce_deferred_x86_intrin_markers_normalizes_shim_and_builds_remote_c_request() {
+        let shim_dir = PathBuf::from("/tmp/shardc-intrin-shim-xyz");
+        let base_roots = vec![(
+            "/workspace/project".to_string(),
+            Cow::Borrowed("/__mr_cwd__"),
+        )];
+        let re_roots = build_repreprocess_roots_with_shim(&base_roots, &shim_dir);
+        let raw = format!(
+            "# 1 \"/workspace/project/src/simd.c\"\n\
+             # 1 \"{}/emmintrin.h\" 1 3 4\n\
+             __SHARDC_DEFER_X86_INTRIN__ emmintrin.h\n\
+             # 2 \"/workspace/project/src/simd.c\" 2\n\
+             # 1 \"{}/smmintrin.h\" 1 3 4\n\
+             __SHARDC_DEFER_X86_INTRIN__ smmintrin.h\n\
+             # 1 \"{}/emmintrin.h\" 1 3 4\n\
+             __SHARDC_DEFER_X86_INTRIN__ emmintrin.h\n\
+             int simd_ok(void) {{ return 0; }}\n",
+            shim_dir.display(),
+            shim_dir.display(),
+            shim_dir.display(),
+        );
+        let norm = normalize_preprocessed_lines(raw.as_bytes(), &re_roots);
+        let norm_str = String::from_utf8(norm.clone()).unwrap();
+        assert!(norm_str.contains("# 1 \"/__mr_intrin_shim__/emmintrin.h\" 1 3 4"));
+        assert!(norm_str.contains("# 1 \"/__mr_intrin_shim__/smmintrin.h\" 1 3 4"));
+        assert!(!norm_str.contains("/tmp/shardc-intrin-shim-xyz"));
+
+        let (coalesced, found) = coalesce_deferred_x86_intrin_markers(&norm);
+        assert!(found);
+        let coalesced_str = String::from_utf8(coalesced.clone()).unwrap();
+        assert_eq!(
+            coalesced_str.matches('\n').count(),
+            norm_str.matches('\n').count(),
+            "coalescing must preserve line count"
+        );
+        assert_eq!(
+            coalesced_str
+                .matches("/* shardc:splice-x86-intrin:v1 emmintrin.h,smmintrin.h */")
+                .count(),
+            1
+        );
+        assert!(!coalesced_str.contains("__SHARDC_DEFER_X86_INTRIN__"));
+
+        // Accepted by build_remote_c_request for x86_64 C and C++
+        let env = HashMap::new();
+        let gcc_c_identity = CompilerIdentity {
+            version_banner: "gcc (Ubuntu 15.1.0) 15.1.0".to_string(),
+            target_triple: "x86_64-linux-gnu".to_string(),
+            default_defines_digest: "0".repeat(64),
+            supports_debug_prefix_map: true,
+            supports_macro_prefix_map: true,
+        };
+        let args_c = sargs(&["-O3", "-c", "simd.c", "-o", "simd.o"]);
+        let inv_c = match classify_cc_args(&args_c, false, &env) {
+            CcClassification::Eligible(inv) => inv,
+            other => panic!("expected Eligible, got {other:?}"),
+        };
+        let (req_c, out_c) = build_remote_c_request(
+            &args_c,
+            &inv_c,
+            &gcc_c_identity,
+            &base_roots,
+            &env,
+            &coalesced,
+            "simd.o",
+            false,
+        )
+        .expect("x86_64 C with valid splice directive must build ExecuteCRequest");
+        assert_eq!(req_c.target_triple, "x86_64-unknown-linux-gnu");
+        assert!(String::from_utf8_lossy(&out_c).contains("/* shardc:splice-x86-intrin:v1 emmintrin.h,smmintrin.h */"));
+
+        let args_cpp = sargs(&["-O3", "-c", "simd.cc", "-o", "simd.o"]);
+        let inv_cpp = match classify_cc_args(&args_cpp, false, &env) {
+            CcClassification::Eligible(inv) => inv,
+            other => panic!("expected Eligible, got {other:?}"),
+        };
+        assert!(
+            build_remote_c_request(
+                &args_cpp,
+                &inv_cpp,
+                &gcc_c_identity,
+                &base_roots,
+                &env,
+                &coalesced,
+                "simd.o",
+                false,
+            )
+            .is_some(),
+            "x86_64 C++ with valid splice directive must build ExecuteCRequest"
+        );
+
+        // Rejected by build_remote_c_request for Darwin
+        let darwin_identity = CompilerIdentity {
+            version_banner: "Apple clang version 16.0.0".to_string(),
+            target_triple: "arm64-apple-darwin24.0.0".to_string(),
+            default_defines_digest: "a".repeat(64),
+            supports_debug_prefix_map: true,
+            supports_macro_prefix_map: true,
+        };
+        assert!(
+            build_remote_c_request(
+                &args_c,
+                &inv_c,
+                &darwin_identity,
+                &base_roots,
+                &env,
+                &coalesced,
+                "simd.o",
+                false,
+            )
+            .is_none(),
+            "Darwin must reject x86 intrinsic splice directives"
+        );
+    }
+
+    #[test]
+    fn has_gcc_only_builtins_fortify_flag_and_depfile_stripping() {
+        assert!(has_gcc_only_remote_clang_incompatible_builtins(
+            b"extern __inline void f() { __builtin_va_arg_pack(); }"
+        ));
+
+        let no_fortify_args = sargs(&["-O3", "-c", "dict.c", "-o", "dict.o"]);
+        assert_eq!(
+            gcc_has_fixable_remote_clang_builtins(
+                &no_fortify_args,
+                b"__builtin_ia32_paddb128 __builtin_va_arg_pack()",
+            ),
+            (true, true)
+        );
+        assert_eq!(
+            gcc_has_fixable_remote_clang_builtins(
+                &no_fortify_args,
+                b"__builtin_c23_va_start __builtin_ia32_paddb128 __builtin_va_arg_pack()",
+            ),
+            (false, false)
+        );
+
+        assert!(args_explicitly_configure_fortify_source(&sargs(&[
+            "-D_FORTIFY_SOURCE=2",
+            "-c",
+            "a.c"
+        ])));
+        assert!(args_explicitly_configure_fortify_source(&sargs(&[
+            "-D",
+            "_FORTIFY_SOURCE",
+            "-c",
+            "a.c"
+        ])));
+        assert!(args_explicitly_configure_fortify_source(&sargs(&[
+            "-U",
+            "_FORTIFY_SOURCE",
+            "-c",
+            "a.c"
+        ])));
+        assert!(!args_explicitly_configure_fortify_source(&sargs(&[
+            "-U",
+            "_FORTIFY_SOURCE_CUSTOM",
+            "-o",
+            "-D_FORTIFY_SOURCE",
+            "-c",
+            "a.c"
+        ])));
+
+        let env = HashMap::new();
+        let gcc_arm_identity = CompilerIdentity {
+            version_banner: "gcc (Ubuntu 15.1.0) 15.1.0".to_string(),
+            target_triple: "aarch64-linux-gnu".to_string(),
+            default_defines_digest: "0".repeat(64),
+            supports_debug_prefix_map: true,
+            supports_macro_prefix_map: true,
+        };
+        let gcc_x86_identity = CompilerIdentity {
+            target_triple: "x86_64-linux-gnu".to_string(),
+            ..gcc_arm_identity.clone()
+        };
+        let inv_no_target = match classify_cc_args(&no_fortify_args, false, &env) {
+            CcClassification::Eligible(inv) => inv,
+            other => panic!("expected Eligible, got {other:?}"),
+        };
+        assert!(is_linux_x86_64_gcc_remote_candidate(
+            &inv_no_target,
+            &gcc_x86_identity
+        ));
+        assert!(!is_linux_x86_64_gcc_remote_candidate(
+            &inv_no_target,
+            &gcc_arm_identity
+        ));
+        let args_explicit_x86 = sargs(&[
+            "--target=x86_64-unknown-linux-gnu",
+            "-c",
+            "dict.c",
+            "-o",
+            "dict.o",
+        ]);
+        let inv_explicit_x86 = match classify_cc_args(&args_explicit_x86, false, &env) {
+            CcClassification::Eligible(inv) => inv,
+            other => panic!("expected Eligible, got {other:?}"),
+        };
+        assert!(is_linux_x86_64_gcc_remote_candidate(
+            &inv_explicit_x86,
+            &gcc_arm_identity
+        ));
+        let args_explicit_arm = sargs(&[
+            "--target=aarch64-unknown-linux-gnu",
+            "-c",
+            "dict.c",
+            "-o",
+            "dict.o",
+        ]);
+        let inv_explicit_arm = match classify_cc_args(&args_explicit_arm, false, &env) {
+            CcClassification::Eligible(inv) => inv,
+            other => panic!("expected Eligible, got {other:?}"),
+        };
+        assert!(!is_linux_x86_64_gcc_remote_candidate(
+            &inv_explicit_arm,
+            &gcc_x86_identity
+        ));
+
+        let dep_args = sargs(&[
+            "-O3",
+            "-MD",
+            "-MMD",
+            "-MP",
+            "-MF",
+            "dict.d",
+            "-MT",
+            "dict.o",
+            "-MQ",
+            "dict.o",
+            "-MFattached.d",
+            "-include",
+            "config.h",
+            "-I",
+            "/inc",
+            "-c",
+            "dict.c",
+            "-o",
+            "dict.o",
+        ]);
+        let dep_inv = match classify_cc_args(&dep_args, false, &env) {
+            CcClassification::Eligible(inv) => inv,
+            other => panic!("expected Eligible, got {other:?}"),
+        };
+        let re_args = build_repreprocess_args_without_depfiles(
+            &dep_args,
+            &dep_inv,
+            false,
+            &[],
+            &sargs(&["-U_FORTIFY_SOURCE", "-D_FORTIFY_SOURCE=0"]),
+            &sargs(&["-isystem", "/tmp/shim"]),
+        );
+        assert_eq!(
+            re_args,
+            vec![
+                "-U_FORTIFY_SOURCE",
+                "-D_FORTIFY_SOURCE=0",
+                "-O3",
+                "-include",
+                "config.h",
+                "-I",
+                "/inc",
+                "-E",
+                "dict.c",
+                "-Wdate-time",
+                "-isystem",
+                "/tmp/shim",
+            ]
+        );
+    }
+
+    #[test]
+    fn gcc_builtin_scan_ignores_g3_define_lines_and_short_circuits_explicit_fortify() {
+        let g3_define_only = b"#define __va_arg_pack() __builtin_va_arg_pack ()\n\
+            #  define __va_arg_pack_len() __builtin_va_arg_pack_len ()\n\
+            int f(void) { return 0; }\n";
+        assert!(!has_gcc_only_remote_clang_incompatible_builtins(
+            g3_define_only
+        ));
+        assert_eq!(
+            gcc_has_fixable_remote_clang_builtins(&[], g3_define_only),
+            (false, false)
+        );
+
+        let multiline_define = b"#define FOO(x) \\\n\
+              __builtin_ia32_foo(x)\n\
+            int f(void) { return 0; }\n";
+        assert!(!has_gcc_only_remote_clang_incompatible_builtins(
+            multiline_define
+        ));
+
+        let define_plus_call = b"#define __va_arg_pack() __builtin_va_arg_pack ()\n\
+            int f(void) { return __printf_chk(1, \"\", __builtin_va_arg_pack()); }\n";
+        assert!(has_gcc_only_remote_clang_incompatible_builtins(
+            define_plus_call
+        ));
+        assert_eq!(
+            gcc_has_fixable_remote_clang_builtins(&[], define_plus_call),
+            (false, true)
+        );
+
+        let explicit_fortify = sargs(&["-D_FORTIFY_SOURCE=2"]);
+        let intrin_plus_va_arg =
+            b"int f(void) { __builtin_ia32_foo(); return __builtin_va_arg_pack(); }\n";
+        assert_eq!(
+            gcc_has_fixable_remote_clang_builtins(&explicit_fortify, intrin_plus_va_arg),
+            (false, false)
+        );
+
+        let not_a_define = b"#define_not_a_directive __builtin_ia32_foo()\n";
+        assert!(has_gcc_only_remote_clang_incompatible_builtins(
+            not_a_define
+        ));
     }
 }

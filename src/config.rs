@@ -21,10 +21,11 @@ pub const DEFAULT_MAX_CACHED_BINARY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 pub const DEFAULT_MAX_CACHED_BINARIES_PER_TARGET: u64 = 3;
 pub const DEFAULT_MAX_CACHED_C_OBJECT_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_C_OBJECT_STDIO_BYTES: usize = 64 * 1024;
-pub const DEFAULT_MAX_CACHED_BUILD_SCRIPT_BYTES: u64 = 256 * 1024 * 1024;
+pub const DEFAULT_MAX_CACHED_BUILD_SCRIPT_BYTES: u64 = 512 * 1024 * 1024;
 pub const DEFAULT_COLD_SHARD_MIN_WORKSPACE_SOURCE_BYTES: u64 = 64 * 1024;
 pub const DEFAULT_COLD_SHARD_MIN_REGISTRY_SOURCE_BYTES: u64 = 512 * 1024;
-pub const MAX_PARALLEL_FRONTEND_THREADS: u32 = 8;
+pub const MAX_PARALLEL_FRONTEND_THREADS: u32 = 16;
+pub const DEFAULT_CLIENT_PARALLEL_FRONTEND_THREADS: u32 = 16;
 pub const DEFAULT_TENANT_POOL: &str = "default";
 pub const DEFAULT_GUEST_SCRATCH_CAS_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
 pub const SANDBOX_MODE_NONE: &str = "none";
@@ -56,6 +57,9 @@ pub const DEFAULT_COORDINATOR_DTLTO_TRANSIENT_CAS_MAX_BYTES: u64 = 16 * 1024 * 1
 pub const DEFAULT_COORDINATOR_DTLTO_MAX_PARKED_LEADERS_PER_WORKER: usize = 4;
 pub const DEFAULT_COORDINATOR_DTLTO_CACHE_MAX_ENTRIES_PER_TENANT: u64 = 20_000;
 pub const DEFAULT_COORDINATOR_DTLTO_CACHE_MAX_BYTES_PER_TENANT: u64 = 8 * 1024 * 1024 * 1024; // 8 GiB
+pub const DEFAULT_COORDINATOR_RLIB_SPLIT_CACHE_MAX_ENTRIES_PER_TENANT: u64 = 4_096;
+pub const DEFAULT_COORDINATOR_RLIB_SPLIT_CACHE_MAX_BYTES_PER_TENANT: u64 =
+    16 * 1024 * 1024 * 1024; // 16 GiB
 pub const DEFAULT_MAX_CLIENT_DTLTO_STREAMS_PER_TENANT: usize = 4;
 pub const MIN_JOB_MEMORY_BYTES: u64 = 4 * 1024 * 1024; // 4 MiB
 pub const DEFAULT_JOBS_MEMORY_MAX_FRACTION: f64 = 0.85;
@@ -66,7 +70,7 @@ pub const DEFAULT_JOB_PIDS_PER_SLOT: u32 = 16;
 pub const DEFAULT_MAX_JOB_PIDS: u32 = 512;
 pub const DEFAULT_BITCODE_JOB_PIDS: u32 = 64;
 pub const MIN_JOB_PIDS: u32 = 8;
-pub const DEFAULT_MAX_CPU_SLOTS_PER_JOB: u32 = 16;
+pub const DEFAULT_MAX_CPU_SLOTS_PER_JOB: u32 = 48;
 pub const MAX_ALLOWED_CPU_SLOTS_PER_JOB: u32 = 64;
 pub const CGROUP_CPU_MODE_AUTO: &str = "auto";
 pub const CGROUP_CPU_MODE_REQUIRED: &str = "required";
@@ -137,9 +141,12 @@ impl Default for ThinBinariesMode {
 )]
 #[serde(rename_all = "kebab-case")]
 pub enum ThinLtoScope {
-    #[default]
+    #[serde(alias = "full_libs")]
+    #[value(alias = "full_libs")]
+    FullLibs,
     Full,
     Workspace,
+    #[default]
     #[serde(alias = "workspace_libs")]
     #[value(alias = "workspace_libs")]
     WorkspaceLibs,
@@ -149,6 +156,7 @@ pub enum ThinLtoScope {
 impl ThinLtoScope {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::FullLibs => "full-libs",
             Self::Full => "full",
             Self::Workspace => "workspace",
             Self::WorkspaceLibs => "workspace-libs",
@@ -162,12 +170,13 @@ impl std::str::FromStr for ThinLtoScope {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
+            "full-libs" | "full_libs" => Ok(Self::FullLibs),
             "full" => Ok(Self::Full),
             "workspace" => Ok(Self::Workspace),
             "workspace-libs" | "workspace_libs" => Ok(Self::WorkspaceLibs),
             "allowlist" => Ok(Self::Allowlist),
             other => Err(format!(
-                "invalid thinlto_scope {other:?}: expected \"full\", \"workspace\", \"workspace-libs\", or \"allowlist\""
+                "invalid thinlto_scope {other:?}: expected \"full-libs\", \"full\", \"workspace\", \"workspace-libs\", or \"allowlist\""
             )),
         }
     }
@@ -212,6 +221,176 @@ impl std::str::FromStr for ThinLtoLeaderMode {
             "auto" => Ok(Self::Auto),
             other => Err(format!(
                 "invalid thinlto_leader {other:?}: expected \"remote\", \"local\", or \"auto\""
+            )),
+        }
+    }
+}
+
+pub const DEFAULT_AUTO_THINLTO_CODEGEN_UNITS: u32 = 32;
+pub const MIN_THINLTO_CODEGEN_UNITS: u32 = 2;
+pub const MAX_THINLTO_CODEGEN_UNITS: u32 = 256;
+
+/// Controls automatic `-C codegen-units=<N>` floor lifting on ThinLTO-enabled `lib`/`rlib` crates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThinLtoCodegenUnits {
+    #[default]
+    Auto,
+    Off,
+    Fixed(u32),
+}
+
+impl ThinLtoCodegenUnits {
+    /// Target CGU floor (`Some(32)` for `Auto`, `None` for `Off`, `Some(n)` for `Fixed(n)`).
+    pub const fn target_cgu(self) -> Option<u32> {
+        match self {
+            Self::Auto => Some(DEFAULT_AUTO_THINLTO_CODEGEN_UNITS),
+            Self::Off => None,
+            Self::Fixed(n) => Some(n),
+        }
+    }
+
+    /// Whether `rewrite_thinlto_codegen_units_args` should inject `-C codegen-units=<N>` when
+    /// the input args have no explicit `-C codegen-units=...` flag (`true` only for `Fixed(n)`).
+    pub const fn rewrite_when_absent(self) -> bool {
+        matches!(self, Self::Fixed(_))
+    }
+
+    pub fn to_env_string(self) -> String {
+        match self {
+            Self::Auto => "auto".to_string(),
+            Self::Off => "off".to_string(),
+            Self::Fixed(n) => n.to_string(),
+        }
+    }
+}
+
+impl std::str::FromStr for ThinLtoCodegenUnits {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let trimmed = s.trim();
+        match trimmed.to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "0" | "off" | "none" => Ok(Self::Off),
+            _ => {
+                if let Ok(n) = trimmed.parse::<u32>()
+                    && (MIN_THINLTO_CODEGEN_UNITS..=MAX_THINLTO_CODEGEN_UNITS).contains(&n)
+                {
+                    return Ok(Self::Fixed(n));
+                }
+                Err(format!(
+                    "expected \"auto\", \"off\", or an integer in {MIN_THINLTO_CODEGEN_UNITS}..={MAX_THINLTO_CODEGEN_UNITS}, got {s:?}"
+                ))
+            }
+        }
+    }
+}
+
+impl serde::Serialize for ThinLtoCodegenUnits {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match *self {
+            Self::Auto => serializer.serialize_str("auto"),
+            Self::Off => serializer.serialize_str("off"),
+            Self::Fixed(n) => serializer.serialize_u32(n),
+        }
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ThinLtoCodegenUnits {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ThinLtoCodegenUnitsVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for ThinLtoCodegenUnitsVisitor {
+            type Value = ThinLtoCodegenUnits;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(
+                    f,
+                    "\"auto\", \"off\", \"none\", 0, or an integer in {MIN_THINLTO_CODEGEN_UNITS}..={MAX_THINLTO_CODEGEN_UNITS}"
+                )
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                v.parse::<ThinLtoCodegenUnits>().map_err(E::custom)
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                if v == 0 {
+                    Ok(ThinLtoCodegenUnits::Off)
+                } else if (u64::from(MIN_THINLTO_CODEGEN_UNITS)
+                    ..=u64::from(MAX_THINLTO_CODEGEN_UNITS))
+                    .contains(&v)
+                {
+                    Ok(ThinLtoCodegenUnits::Fixed(v as u32))
+                } else {
+                    Err(E::custom(format!(
+                        "expected 0 or an integer in {MIN_THINLTO_CODEGEN_UNITS}..={MAX_THINLTO_CODEGEN_UNITS}, got {v}"
+                    )))
+                }
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                if v < 0 {
+                    Err(E::custom(format!(
+                        "expected 0 or an integer in {MIN_THINLTO_CODEGEN_UNITS}..={MAX_THINLTO_CODEGEN_UNITS}, got {v}"
+                    )))
+                } else {
+                    self.visit_u64(v as u64)
+                }
+            }
+        }
+
+        deserializer.deserialize_any(ThinLtoCodegenUnitsVisitor)
+    }
+}
+
+/// Controls transparent Linux `-C split-debuginfo=unpacked` activation on debuginfo builds.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Default,
+    serde::Serialize,
+    serde::Deserialize,
+    clap::ValueEnum,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum SplitDebuginfoMode {
+    /// Transparently inject `-C split-debuginfo=unpacked` on Linux debuginfo compiles unless
+    /// an explicit `-C split-debuginfo=...` flag is present (deferring on explicit
+    /// `--thinlto-leader local|auto` linker-plugin-lto links).
+    #[default]
+    Auto,
+    /// Force transparent `-C split-debuginfo=unpacked` on Linux debuginfo compiles (routing
+    /// `--thinlto-leader local|auto` to remote leader) unless an explicit `-C split-debuginfo=...`
+    /// flag is present.
+    Unpacked,
+    /// Disable transparent split-debuginfo injection (respects explicit user flags only).
+    Off,
+}
+
+impl SplitDebuginfoMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Unpacked => "unpacked",
+            Self::Off => "off",
+        }
+    }
+}
+
+impl std::str::FromStr for SplitDebuginfoMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "unpacked" => Ok(Self::Unpacked),
+            "off" => Ok(Self::Off),
+            other => Err(format!(
+                "invalid split_debuginfo mode {other:?} (expected one of: auto, unpacked, off)"
             )),
         }
     }
@@ -274,6 +453,8 @@ pub struct ClientConfig {
     pub thinlto_scope: ThinLtoScope,
     pub thinlto_crates: Vec<String>,
     pub thinlto_leader: ThinLtoLeaderMode,
+    pub thinlto_codegen_units: ThinLtoCodegenUnits,
+    pub split_debuginfo: SplitDebuginfoMode,
 }
 
 impl Default for ClientConfig {
@@ -305,7 +486,7 @@ impl Default for ClientConfig {
             direct_fetch_connect_timeout_ms:
                 crate::direct_fetch::DEFAULT_DIRECT_FETCH_CONNECT_TIMEOUT_MS,
             cache_linked_binaries: true,
-            parallel_frontend_threads: 0,
+            parallel_frontend_threads: DEFAULT_CLIENT_PARALLEL_FRONTEND_THREADS,
             wan_rtt_threshold_ms: 10,
             wan_zstd_level: 5,
             cache_c_compiles: true,
@@ -333,30 +514,60 @@ impl Default for ClientConfig {
             thinlto_scope: ThinLtoScope::default(),
             thinlto_crates: Vec::new(),
             thinlto_leader: ThinLtoLeaderMode::default(),
+            thinlto_codegen_units: ThinLtoCodegenUnits::default(),
+            split_debuginfo: SplitDebuginfoMode::default(),
         }
     }
 }
 
 impl ClientConfig {
+    pub fn has_thinlto_rewrites(&self) -> bool {
+        matches!(
+            self.thinlto_scope,
+            ThinLtoScope::FullLibs | ThinLtoScope::Workspace | ThinLtoScope::Allowlist
+        ) || (self.thinlto_scope == ThinLtoScope::WorkspaceLibs
+            && self.thinlto_crates.iter().any(|s| !s.trim().is_empty()))
+            || matches!(self.thinlto_codegen_units, ThinLtoCodegenUnits::Fixed(_))
+    }
+
     pub fn thinlto_scope_fingerprint(&self) -> String {
-        if self.thinlto_scope == ThinLtoScope::Full {
-            return "full".to_string();
+        let base = match self.thinlto_scope {
+            ThinLtoScope::FullLibs => "full-libs".to_string(),
+            ThinLtoScope::Full => "full".to_string(),
+            ThinLtoScope::Workspace | ThinLtoScope::WorkspaceLibs | ThinLtoScope::Allowlist => {
+                let prefix = self.thinlto_scope.as_str();
+                let mut normalized = normalize_crate_name_list(&self.thinlto_crates);
+                normalized.sort();
+                normalized.dedup();
+                if normalized.is_empty() {
+                    prefix.to_string()
+                } else {
+                    let mut hasher = blake3::Hasher::new();
+                    hasher.update(b"shardc:thinlto-scope:v1\0");
+                    for name in &normalized {
+                        hasher.update(&(name.len() as u64).to_le_bytes());
+                        hasher.update(name.as_bytes());
+                    }
+                    let hex = hasher.finalize().to_hex();
+                    format!("{prefix}:{}", &hex[..8])
+                }
+            }
+        };
+        match self.thinlto_codegen_units {
+            ThinLtoCodegenUnits::Auto => base,
+            ThinLtoCodegenUnits::Off => format!("{base}:cgu-off"),
+            ThinLtoCodegenUnits::Fixed(cgu) => format!("{base}:cgu{cgu}"),
         }
-        let prefix = self.thinlto_scope.as_str();
-        let mut normalized = normalize_crate_name_list(&self.thinlto_crates);
-        normalized.sort();
-        normalized.dedup();
-        if normalized.is_empty() {
-            return prefix.to_string();
+    }
+
+    /// Canonical target-dir marker value for `.shardc-split-debuginfo` on Linux.
+    /// Independent of `thinlto_leader` so switching between `--thinlto-leader local` and `remote`
+    /// in a shared target dir never false-positives.
+    pub const fn split_debuginfo_marker_value(&self) -> &'static str {
+        match self.split_debuginfo {
+            SplitDebuginfoMode::Auto | SplitDebuginfoMode::Unpacked => "unpacked",
+            SplitDebuginfoMode::Off => "off",
         }
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(b"shardc:thinlto-scope:v1\0");
-        for name in &normalized {
-            hasher.update(&(name.len() as u64).to_le_bytes());
-            hasher.update(name.as_bytes());
-        }
-        let hex = hasher.finalize().to_hex();
-        format!("{prefix}:{}", &hex[..8])
     }
 }
 
@@ -418,6 +629,7 @@ pub struct CoordinatorConfig {
     pub cold_shard_min_workspace_source_bytes: u64,
     pub cold_shard_min_registry_source_bytes: u64,
     pub parallel_frontend_threads: u32,
+    pub disable_parallel_frontend: bool,
     pub max_cached_c_object_bytes: u64,
     pub allow_client_c_cache_writes: bool,
     pub max_cached_build_script_bytes: u64,
@@ -464,6 +676,8 @@ pub struct CoordinatorConfig {
     pub dtlto_max_parked_leaders_per_worker: usize,
     pub dtlto_cache_max_entries_per_tenant: u64,
     pub dtlto_cache_max_bytes_per_tenant: u64,
+    pub rlib_split_cache_max_entries_per_tenant: u64,
+    pub rlib_split_cache_max_bytes_per_tenant: u64,
     pub max_client_dtlto_streams_per_tenant: usize,
 }
 
@@ -494,6 +708,7 @@ impl Default for CoordinatorConfig {
             cold_shard_min_workspace_source_bytes: DEFAULT_COLD_SHARD_MIN_WORKSPACE_SOURCE_BYTES,
             cold_shard_min_registry_source_bytes: DEFAULT_COLD_SHARD_MIN_REGISTRY_SOURCE_BYTES,
             parallel_frontend_threads: 0,
+            disable_parallel_frontend: false,
             max_cached_c_object_bytes: DEFAULT_MAX_CACHED_C_OBJECT_BYTES,
             allow_client_c_cache_writes: true,
             max_cached_build_script_bytes: DEFAULT_MAX_CACHED_BUILD_SCRIPT_BYTES,
@@ -538,6 +753,10 @@ impl Default for CoordinatorConfig {
             dtlto_cache_max_entries_per_tenant:
                 DEFAULT_COORDINATOR_DTLTO_CACHE_MAX_ENTRIES_PER_TENANT,
             dtlto_cache_max_bytes_per_tenant: DEFAULT_COORDINATOR_DTLTO_CACHE_MAX_BYTES_PER_TENANT,
+            rlib_split_cache_max_entries_per_tenant:
+                DEFAULT_COORDINATOR_RLIB_SPLIT_CACHE_MAX_ENTRIES_PER_TENANT,
+            rlib_split_cache_max_bytes_per_tenant:
+                DEFAULT_COORDINATOR_RLIB_SPLIT_CACHE_MAX_BYTES_PER_TENANT,
             max_client_dtlto_streams_per_tenant: DEFAULT_MAX_CLIENT_DTLTO_STREAMS_PER_TENANT,
         }
     }
@@ -902,6 +1121,12 @@ impl Config {
                 &val,
             )?;
         }
+        if let Some(val) = env("SHARDC_COORDINATOR_DISABLE_PARALLEL_FRONTEND") {
+            config.coordinator.disable_parallel_frontend = parse_env_bool(
+                "SHARDC_COORDINATOR_DISABLE_PARALLEL_FRONTEND",
+                &val,
+            )?;
+        }
         if let Some(val) = env("SHARDC_COORDINATOR_MAX_CACHED_C_OBJECT_BYTES") {
             config.coordinator.max_cached_c_object_bytes = parse_env_int(
                 "SHARDC_COORDINATOR_MAX_CACHED_C_OBJECT_BYTES",
@@ -985,6 +1210,23 @@ impl Config {
             config.client.thinlto_crates = normalize_crate_name_list(val.split(','));
             config.client.thinlto_crates.sort();
             config.client.thinlto_crates.dedup();
+        }
+        if let Some(val) = env("SHARDC_THINLTO_CODEGEN_UNITS") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                config.client.thinlto_codegen_units = trimmed
+                    .parse::<ThinLtoCodegenUnits>()
+                    .map_err(|e| {
+                        anyhow::anyhow!("invalid SHARDC_THINLTO_CODEGEN_UNITS={val:?}: {e}")
+                    })?;
+            }
+        }
+        if let Some(val) = env("SHARDC_SPLIT_DEBUGINFO")
+            && !val.trim().is_empty()
+        {
+            config.client.split_debuginfo = val
+                .parse::<SplitDebuginfoMode>()
+                .map_err(|e| anyhow::anyhow!("invalid SHARDC_SPLIT_DEBUGINFO={val:?}: {e}"))?;
         }
         if let Some(val) = env("SHARDC_THIN_TARGET_MAX_LOCAL_HYDRATE_BYTES") {
             config.client.thin_target_max_local_hydrate_bytes =
@@ -1359,6 +1601,18 @@ impl Config {
         if let Some(val) = env("SHARDC_COORDINATOR_DTLTO_CACHE_MAX_BYTES_PER_TENANT") {
             config.coordinator.dtlto_cache_max_bytes_per_tenant = parse_env_int(
                 "SHARDC_COORDINATOR_DTLTO_CACHE_MAX_BYTES_PER_TENANT",
+                &val,
+            )?;
+        }
+        if let Some(val) = env("SHARDC_COORDINATOR_RLIB_SPLIT_CACHE_MAX_ENTRIES_PER_TENANT") {
+            config.coordinator.rlib_split_cache_max_entries_per_tenant = parse_env_int(
+                "SHARDC_COORDINATOR_RLIB_SPLIT_CACHE_MAX_ENTRIES_PER_TENANT",
+                &val,
+            )?;
+        }
+        if let Some(val) = env("SHARDC_COORDINATOR_RLIB_SPLIT_CACHE_MAX_BYTES_PER_TENANT") {
+            config.coordinator.rlib_split_cache_max_bytes_per_tenant = parse_env_int(
+                "SHARDC_COORDINATOR_RLIB_SPLIT_CACHE_MAX_BYTES_PER_TENANT",
                 &val,
             )?;
         }
@@ -1747,6 +2001,12 @@ impl Config {
             "client.wan_zstd_level must be in 0..=9, got {}",
             config.client.wan_zstd_level
         );
+        if let ThinLtoCodegenUnits::Fixed(cgu) = config.client.thinlto_codegen_units {
+            anyhow::ensure!(
+                (MIN_THINLTO_CODEGEN_UNITS..=MAX_THINLTO_CODEGEN_UNITS).contains(&cgu),
+                "client.thinlto_codegen_units must be in {MIN_THINLTO_CODEGEN_UNITS}..={MAX_THINLTO_CODEGEN_UNITS}, got {cgu}"
+            );
+        }
         if let Some(listen) = &config.worker.cas_listen {
             listen.parse::<std::net::SocketAddr>().with_context(|| {
                 format!("invalid worker.cas_listen socket address {listen:?}")
@@ -2620,7 +2880,11 @@ mod tests {
             524_288
         );
         assert_eq!(cfg.coordinator.parallel_frontend_threads, 0);
-        assert_eq!(cfg.client.parallel_frontend_threads, 0);
+        assert_eq!(DEFAULT_CLIENT_PARALLEL_FRONTEND_THREADS, 16);
+        assert_eq!(
+            cfg.client.parallel_frontend_threads,
+            DEFAULT_CLIENT_PARALLEL_FRONTEND_THREADS
+        );
         assert_eq!(cfg.client.wan_rtt_threshold_ms, 10);
         assert_eq!(cfg.client.wan_zstd_level, 5);
         assert_eq!(
@@ -3827,7 +4091,7 @@ max_cached_binaries_per_target = 5
 
     #[test]
     fn m8d_config_env_overrides_and_validation() {
-        for valid in ["0", "2", "8"] {
+        for valid in ["0", "2", "8", "16"] {
             let cfg = Config::load_with_env(None, &|k| match k {
                 "SHARDC_CLIENT_PARALLEL_FRONTEND_THREADS" => Some(valid.to_string()),
                 "SHARDC_COORDINATOR_PARALLEL_FRONTEND_THREADS" => Some(valid.to_string()),
@@ -3839,7 +4103,8 @@ max_cached_binaries_per_target = 5
             assert_eq!(cfg.coordinator.parallel_frontend_threads, expected);
         }
 
-        for invalid in ["1", "9", "abc", "-1"] {
+        let too_high = (MAX_PARALLEL_FRONTEND_THREADS + 1).to_string();
+        for invalid in ["1", too_high.as_str(), "abc", "-1"] {
             assert!(
                 Config::load_with_env(None, &|k| match k {
                     "SHARDC_CLIENT_PARALLEL_FRONTEND_THREADS" => Some(invalid.to_string()),
@@ -3858,8 +4123,8 @@ max_cached_binaries_per_target = 5
             );
         }
 
-        // TOML validation also rejects 1 and 9.
-        for invalid in [1u32, 9u32] {
+        // TOML validation also rejects 1 and MAX_PARALLEL_FRONTEND_THREADS + 1.
+        for invalid in [1u32, MAX_PARALLEL_FRONTEND_THREADS + 1] {
             let mut bad_client = tempfile::NamedTempFile::new().unwrap();
             writeln!(bad_client, "[client]\nparallel_frontend_threads = {invalid}\n").unwrap();
             assert!(Config::load_with_env(Some(bad_client.path()), &|_| None).is_err());
@@ -4975,6 +5240,7 @@ async_c_cache_puts = false
 
     #[test]
     fn cpu_slots_and_cgroup_config_defaults_env_and_validation() {
+        assert_eq!(DEFAULT_MAX_CPU_SLOTS_PER_JOB, 48);
         let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
         assert_eq!(
             default_cfg.coordinator.max_cpu_slots_per_job,
@@ -6543,7 +6809,7 @@ async_c_cache_puts = false
             default_cfg.coordinator.max_cached_build_script_bytes,
             DEFAULT_MAX_CACHED_BUILD_SCRIPT_BYTES
         );
-        assert_eq!(DEFAULT_MAX_CACHED_BUILD_SCRIPT_BYTES, 256 * 1024 * 1024);
+        assert_eq!(DEFAULT_MAX_CACHED_BUILD_SCRIPT_BYTES, 512 * 1024 * 1024);
         assert!(
             default_cfg
                 .coordinator
@@ -6674,6 +6940,16 @@ allow_client_build_script_cache_writes = false
             8 * 1024 * 1024 * 1024
         );
         assert_eq!(
+            default_cfg
+                .coordinator
+                .rlib_split_cache_max_entries_per_tenant,
+            4_096
+        );
+        assert_eq!(
+            default_cfg.coordinator.rlib_split_cache_max_bytes_per_tenant,
+            16 * 1024 * 1024 * 1024
+        );
+        assert_eq!(
             default_cfg.coordinator_dtlto_transient_cas_dir(),
             default_cfg
                 .resolved_data_dir()
@@ -6692,6 +6968,12 @@ allow_client_build_script_cache_writes = false
             "SHARDC_COORDINATOR_DTLTO_CACHE_MAX_BYTES_PER_TENANT" => {
                 Some("1073741824".to_string())
             }
+            "SHARDC_COORDINATOR_RLIB_SPLIT_CACHE_MAX_ENTRIES_PER_TENANT" => {
+                Some("1024".to_string())
+            }
+            "SHARDC_COORDINATOR_RLIB_SPLIT_CACHE_MAX_BYTES_PER_TENANT" => {
+                Some("2147483648".to_string())
+            }
             _ => None,
         })
         .unwrap();
@@ -6708,6 +6990,16 @@ allow_client_build_script_cache_writes = false
         assert_eq!(
             overridden.coordinator.dtlto_cache_max_bytes_per_tenant,
             1_073_741_824
+        );
+        assert_eq!(
+            overridden
+                .coordinator
+                .rlib_split_cache_max_entries_per_tenant,
+            1_024
+        );
+        assert_eq!(
+            overridden.coordinator.rlib_split_cache_max_bytes_per_tenant,
+            2_147_483_648
         );
         assert_eq!(
             overridden.coordinator_dtlto_transient_cas_dir(),
@@ -6772,9 +7064,17 @@ allow_client_build_script_cache_writes = false
     #[test]
     fn thinlto_scope_defaults_toml_env_normalization_and_fingerprint() {
         let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
-        assert_eq!(default_cfg.client.thinlto_scope, ThinLtoScope::Full);
+        assert_eq!(default_cfg.client.thinlto_scope, ThinLtoScope::WorkspaceLibs);
+        assert_eq!(default_cfg.client.thinlto_scope.as_str(), "workspace-libs");
         assert!(default_cfg.client.thinlto_crates.is_empty());
-        assert_eq!(default_cfg.client.thinlto_scope_fingerprint(), "full");
+        assert_eq!(default_cfg.client.thinlto_scope_fingerprint(), "workspace-libs");
+        assert_eq!("full-libs".parse::<ThinLtoScope>().unwrap(), ThinLtoScope::FullLibs);
+        assert_eq!("full_libs".parse::<ThinLtoScope>().unwrap(), ThinLtoScope::FullLibs);
+        assert_eq!("full".parse::<ThinLtoScope>().unwrap(), ThinLtoScope::Full);
+        assert_eq!(
+            serde_json::to_string(&ThinLtoScope::FullLibs).unwrap(),
+            "\"full-libs\""
+        );
 
         let mut toml_file = tempfile::NamedTempFile::new().unwrap();
         writeln!(
@@ -6817,13 +7117,22 @@ thinlto_crates = ["arrow-arith", "databend_common", "arrow_arith", " "]
         };
         assert_eq!(blank_only.thinlto_scope_fingerprint(), "workspace");
 
-        // Full scope always fingerprints as "full" even with non-empty thinlto_crates.
+        // Full and FullLibs scopes ignore thinlto_crates in fingerprint.
         let full_with_crates = ClientConfig {
             thinlto_scope: ThinLtoScope::Full,
             thinlto_crates: vec!["arrow_arith".to_string()],
             ..ClientConfig::default()
         };
         assert_eq!(full_with_crates.thinlto_scope_fingerprint(), "full");
+        let full_libs_with_crates = ClientConfig {
+            thinlto_scope: ThinLtoScope::FullLibs,
+            thinlto_crates: vec!["arrow_arith".to_string()],
+            ..ClientConfig::default()
+        };
+        assert_eq!(
+            full_libs_with_crates.thinlto_scope_fingerprint(),
+            "full-libs"
+        );
 
         // Env overrides: SHARDC_THINLTO_SCOPE=full overrides TOML, empty SHARDC_THINLTO_SCOPE is ignored,
         // and SHARDC_THINLTO_CRATES="" clears TOML list.
@@ -7032,6 +7341,204 @@ thinlto_crates = ["arrow-arith", "databend_common", "arrow_arith", " "]
     }
 
     #[test]
+    fn thinlto_codegen_units_defaults_toml_env_validation_and_fingerprint() {
+        assert_eq!(ThinLtoCodegenUnits::Auto.target_cgu(), Some(32));
+        let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
+        assert_eq!(
+            default_cfg.client.thinlto_codegen_units,
+            ThinLtoCodegenUnits::Auto
+        );
+        assert!(!default_cfg.client.has_thinlto_rewrites());
+        assert_eq!(default_cfg.client.thinlto_scope_fingerprint(), "workspace-libs");
+
+        let wsl_off = ClientConfig {
+            thinlto_scope: ThinLtoScope::WorkspaceLibs,
+            thinlto_codegen_units: ThinLtoCodegenUnits::Off,
+            ..ClientConfig::default()
+        };
+        assert!(!wsl_off.has_thinlto_rewrites());
+        assert_eq!(wsl_off.thinlto_scope_fingerprint(), "workspace-libs:cgu-off");
+
+        let wsl_blank_crates = ClientConfig {
+            thinlto_scope: ThinLtoScope::WorkspaceLibs,
+            thinlto_crates: vec!["  ".to_string()],
+            thinlto_codegen_units: ThinLtoCodegenUnits::Auto,
+            ..ClientConfig::default()
+        };
+        assert!(!wsl_blank_crates.has_thinlto_rewrites());
+
+        let full_libs_off = ClientConfig {
+            thinlto_scope: ThinLtoScope::FullLibs,
+            thinlto_codegen_units: ThinLtoCodegenUnits::Off,
+            ..ClientConfig::default()
+        };
+        assert!(full_libs_off.has_thinlto_rewrites());
+        assert_eq!(full_libs_off.thinlto_scope_fingerprint(), "full-libs:cgu-off");
+
+        let full_auto = ClientConfig {
+            thinlto_scope: ThinLtoScope::Full,
+            thinlto_codegen_units: ThinLtoCodegenUnits::Auto,
+            ..ClientConfig::default()
+        };
+        assert!(!full_auto.has_thinlto_rewrites());
+        assert_eq!(full_auto.thinlto_scope_fingerprint(), "full");
+
+        let mut toml_file = tempfile::NamedTempFile::new().unwrap();
+        writeln!(
+            toml_file,
+            "[client]\nthinlto_scope = \"workspace-libs\"\nthinlto_crates = [\"arrow-arith\"]\nthinlto_codegen_units = 64\n"
+        )
+        .unwrap();
+        let toml_cfg = Config::load_with_env(Some(toml_file.path()), &|_| None).unwrap();
+        assert_eq!(
+            toml_cfg.client.thinlto_codegen_units,
+            ThinLtoCodegenUnits::Fixed(64)
+        );
+        assert!(toml_cfg.client.has_thinlto_rewrites());
+        let fp_wsl_cgu = toml_cfg.client.thinlto_scope_fingerprint();
+        assert!(
+            fp_wsl_cgu.starts_with("workspace-libs:")
+                && fp_wsl_cgu.ends_with(":cgu64")
+                && fp_wsl_cgu.len() == "workspace-libs:".len() + 8 + ":cgu64".len(),
+            "unexpected fingerprint: {fp_wsl_cgu}"
+        );
+
+        let full_libs_cgu = ClientConfig {
+            thinlto_scope: ThinLtoScope::FullLibs,
+            thinlto_codegen_units: ThinLtoCodegenUnits::Fixed(64),
+            ..ClientConfig::default()
+        };
+        assert!(full_libs_cgu.has_thinlto_rewrites());
+        assert_eq!(full_libs_cgu.thinlto_scope_fingerprint(), "full-libs:cgu64");
+
+        let wsl_crates = ClientConfig {
+            thinlto_scope: ThinLtoScope::WorkspaceLibs,
+            thinlto_crates: vec!["foo".to_string()],
+            thinlto_codegen_units: ThinLtoCodegenUnits::Auto,
+            ..ClientConfig::default()
+        };
+        assert!(wsl_crates.has_thinlto_rewrites());
+
+        let full_cgu = ClientConfig {
+            thinlto_scope: ThinLtoScope::Full,
+            thinlto_codegen_units: ThinLtoCodegenUnits::Fixed(64),
+            ..ClientConfig::default()
+        };
+        assert!(full_cgu.has_thinlto_rewrites());
+        assert_eq!(full_cgu.thinlto_scope_fingerprint(), "full:cgu64");
+
+        let wsl_no_crates = ClientConfig {
+            thinlto_scope: ThinLtoScope::WorkspaceLibs,
+            thinlto_codegen_units: ThinLtoCodegenUnits::Fixed(64),
+            ..ClientConfig::default()
+        };
+        assert!(wsl_no_crates.has_thinlto_rewrites());
+        assert_eq!(
+            wsl_no_crates.thinlto_scope_fingerprint(),
+            "workspace-libs:cgu64"
+        );
+
+        let ws_auto = ClientConfig {
+            thinlto_scope: ThinLtoScope::Workspace,
+            ..ClientConfig::default()
+        };
+        assert!(ws_auto.has_thinlto_rewrites());
+
+        let al_auto = ClientConfig {
+            thinlto_scope: ThinLtoScope::Allowlist,
+            ..ClientConfig::default()
+        };
+        assert!(al_auto.has_thinlto_rewrites());
+
+        for (toml_val, expected) in [
+            ("\"auto\"", ThinLtoCodegenUnits::Auto),
+            ("\"off\"", ThinLtoCodegenUnits::Off),
+            ("\"none\"", ThinLtoCodegenUnits::Off),
+            ("\"0\"", ThinLtoCodegenUnits::Off),
+            ("0", ThinLtoCodegenUnits::Off),
+            ("16", ThinLtoCodegenUnits::Fixed(16)),
+            ("64", ThinLtoCodegenUnits::Fixed(64)),
+        ] {
+            let mut tf = tempfile::NamedTempFile::new().unwrap();
+            writeln!(tf, "[client]\nthinlto_codegen_units = {toml_val}\n").unwrap();
+            let parsed = Config::load_with_env(Some(tf.path()), &|_| None).unwrap();
+            assert_eq!(
+                parsed.client.thinlto_codegen_units, expected,
+                "failed for TOML thinlto_codegen_units = {toml_val}"
+            );
+        }
+
+        let env_override = Config::load_with_env(Some(toml_file.path()), &|k| match k {
+            "SHARDC_THINLTO_CODEGEN_UNITS" => Some("32".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(
+            env_override.client.thinlto_codegen_units,
+            ThinLtoCodegenUnits::Fixed(32)
+        );
+
+        let env_empty_ignored = Config::load_with_env(Some(toml_file.path()), &|k| match k {
+            "SHARDC_THINLTO_CODEGEN_UNITS" => Some("   ".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(
+            env_empty_ignored.client.thinlto_codegen_units,
+            ThinLtoCodegenUnits::Fixed(64)
+        );
+
+        for (env_val, expected) in [
+            ("auto", ThinLtoCodegenUnits::Auto),
+            ("AUTO", ThinLtoCodegenUnits::Auto),
+            ("0", ThinLtoCodegenUnits::Off),
+            ("off", ThinLtoCodegenUnits::Off),
+            ("NONE", ThinLtoCodegenUnits::Off),
+            ("Off", ThinLtoCodegenUnits::Off),
+            ("16", ThinLtoCodegenUnits::Fixed(16)),
+            ("64", ThinLtoCodegenUnits::Fixed(64)),
+        ] {
+            let overridden = Config::load_with_env(Some(toml_file.path()), &|k| match k {
+                "SHARDC_THINLTO_CODEGEN_UNITS" => Some(env_val.to_string()),
+                _ => None,
+            })
+            .unwrap();
+            assert_eq!(
+                overridden.client.thinlto_codegen_units, expected,
+                "expected {env_val:?} to parse as {expected:?}"
+            );
+        }
+
+        for bad in ["1", "257", "-1", "bogus"] {
+            let err = Config::load_with_env(None, &|k| match k {
+                "SHARDC_THINLTO_CODEGEN_UNITS" => Some(bad.to_string()),
+                _ => None,
+            })
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("thinlto_codegen_units")
+                    || err.to_string().contains("SHARDC_THINLTO_CODEGEN_UNITS"),
+                "expected error for {bad:?} to mention thinlto_codegen_units, got: {err}"
+            );
+        }
+
+        for bad_toml_val in ["1", "257", "-1", "\"bogus\""] {
+            let mut bad_toml = tempfile::NamedTempFile::new().unwrap();
+            writeln!(
+                bad_toml,
+                "[client]\nthinlto_codegen_units = {bad_toml_val}\n"
+            )
+            .unwrap();
+            let err_toml = Config::load_with_env(Some(bad_toml.path()), &|_| None).unwrap_err();
+            let msg = format!("{err_toml:#}");
+            assert!(
+                msg.contains("thinlto_codegen_units"),
+                "expected TOML error for {bad_toml_val} to mention thinlto_codegen_units, got: {msg}"
+            );
+        }
+    }
+
+    #[test]
     fn worker_delta_base_cache_max_bytes_defaults_and_resolver() {
         let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
         assert_eq!(default_cfg.worker.cas_max_bytes, 20 * 1024 * 1024 * 1024);
@@ -7130,6 +7637,59 @@ thinlto_crates = ["arrow-arith", "databend_common", "arrow_arith", " "]
             err.to_string()
                 .contains("SHARDC_WORKER_DELTA_BASE_CACHE_MAX_BYTES"),
             "expected error to mention SHARDC_WORKER_DELTA_BASE_CACHE_MAX_BYTES, got: {err}"
+        );
+    }
+
+    #[test]
+    fn split_debuginfo_defaults_toml_env_validation_and_marker_value() {
+        let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
+        assert_eq!(default_cfg.client.split_debuginfo, SplitDebuginfoMode::Auto);
+        assert_eq!(default_cfg.client.split_debuginfo_marker_value(), "unpacked");
+
+        for (raw, expected, expected_marker) in [
+            ("auto", SplitDebuginfoMode::Auto, "unpacked"),
+            ("unpacked", SplitDebuginfoMode::Unpacked, "unpacked"),
+            ("off", SplitDebuginfoMode::Off, "off"),
+        ] {
+            let mut toml_file = tempfile::NamedTempFile::new().unwrap();
+            writeln!(toml_file, "[client]\nsplit_debuginfo = \"{raw}\"\n").unwrap();
+            let toml_cfg = Config::load_with_env(Some(toml_file.path()), &|_| None).unwrap();
+            assert_eq!(toml_cfg.client.split_debuginfo, expected);
+            assert_eq!(toml_cfg.client.split_debuginfo.as_str(), raw);
+            assert_eq!(
+                toml_cfg.client.split_debuginfo_marker_value(),
+                expected_marker
+            );
+        }
+
+        let mut toml_file = tempfile::NamedTempFile::new().unwrap();
+        writeln!(toml_file, "[client]\nsplit_debuginfo = \"off\"\n").unwrap();
+
+        let env_unpacked = Config::load_with_env(Some(toml_file.path()), &|k| match k {
+            "SHARDC_SPLIT_DEBUGINFO" => Some("unpacked".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(
+            env_unpacked.client.split_debuginfo,
+            SplitDebuginfoMode::Unpacked
+        );
+
+        let empty_ignored = Config::load_with_env(Some(toml_file.path()), &|k| match k {
+            "SHARDC_SPLIT_DEBUGINFO" => Some("   ".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(empty_ignored.client.split_debuginfo, SplitDebuginfoMode::Off);
+
+        let err = Config::load_with_env(None, &|k| match k {
+            "SHARDC_SPLIT_DEBUGINFO" => Some("packed".to_string()),
+            _ => None,
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("SHARDC_SPLIT_DEBUGINFO"),
+            "expected error to mention SHARDC_SPLIT_DEBUGINFO, got: {err}"
         );
     }
 }

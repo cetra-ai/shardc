@@ -47,6 +47,7 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "RUSTUP_TOOLCHAIN",
     "SHARDC_DISABLE",
     "SHARDC_NO_CACHE",
+    "SHARDC_SPLIT_DEBUGINFO",
     "SHARDC_CONFIG",
     "SHARDC_WRAPPER_MODE",
     "SHARDC_COLOCATED_WORKER",
@@ -331,6 +332,7 @@ impl ClientTestEnv {
             cmd.env_remove(key);
         }
         cmd.env("SHARDC_COLOCATED_WORKER", "1")
+            .env("SHARDC_SPLIT_DEBUGINFO", "off")
             .env("SHARDC_DATA_DIR", &self.client_data_dir)
             .env("SHARDC_DAEMON_SOCKET", &self.daemon_socket)
             .env("XDG_CONFIG_HOME", &self.xdg_config_home)
@@ -1510,6 +1512,7 @@ pub fn leaked_dir() -> &'static str {
                 max_job_memory_bytes: 0,
                 dtlto_clang_backends: Vec::new(),
                 supports_binary_delta: false,
+                supports_dtlto_split_debuginfo: false,
             })),
         })
         .await
@@ -2191,6 +2194,7 @@ fn main() {
                 max_job_memory_bytes: 0,
                 dtlto_clang_backends: Vec::new(),
                 supports_binary_delta: false,
+                supports_dtlto_split_debuginfo: false,
             })),
         })
         .await

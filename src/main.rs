@@ -163,6 +163,12 @@ fn run() -> anyhow::Result<i32> {
     {
         return shardc::client::exec_stub::run_exec_stub_cli(&raw_os_args[1..]);
     }
+    #[cfg(unix)]
+    if raw_os_args.get(1).is_some_and(|a| {
+        a == std::ffi::OsStr::new(shardc::worker::rlib_unpack::INTERNAL_UNIQUIFY_BC_SUBCOMMAND)
+    }) {
+        return shardc::worker::rlib_unpack::run_internal_uniquify_bc_cli(&raw_os_args);
+    }
 
     let raw_args: Vec<String> = std::env::args().collect();
     let wrapper_mode_env = std::env::var("SHARDC_WRAPPER_MODE").ok().as_deref() == Some("1");
@@ -329,6 +335,25 @@ fn run() -> anyhow::Result<i32> {
         }
     }
 
+    if let Invocation::CcWrapper {
+        is_cxx,
+        is_msvc,
+        ref args,
+    } = invocation
+    {
+        let cwd = std::env::current_dir()?;
+        let invoked_arg0 = raw_args.first().map(Path::new);
+        if let Some(res) = shardc::client::cc_wrap::try_sync_cc_passthrough_fast_path(
+            is_cxx,
+            is_msvc,
+            invoked_arg0,
+            args,
+            &cwd,
+        ) {
+            return res;
+        }
+    }
+
     let is_wrapper = matches!(
         invocation,
         Invocation::Wrapper { .. }
@@ -440,7 +465,26 @@ fn run() -> anyhow::Result<i32> {
     }
 
     let cwd = std::env::current_dir()?;
+    if let Invocation::CcWrapper {
+        is_cxx,
+        is_msvc,
+        args,
+    } = invocation
+    {
+        let config = Config::load(None)?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        return rt.block_on(shardc::client::cc_wrap::run_cc_wrapper_with_mode(
+            &config, is_cxx, is_msvc, &args, &cwd,
+        ));
+    }
+    let worker_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .max(4);
     let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(worker_threads)
         .enable_all()
         .build()?;
 
@@ -453,15 +497,8 @@ fn run() -> anyhow::Result<i32> {
             let config = Config::load(None)?;
             rt.block_on(run_rustdoc_wrapper(&config, &args, &cwd))
         }
-        Invocation::CcWrapper {
-            is_cxx,
-            is_msvc,
-            args,
-        } => {
-            let config = Config::load(None)?;
-            rt.block_on(shardc::client::cc_wrap::run_cc_wrapper_with_mode(
-                &config, is_cxx, is_msvc, &args, &cwd,
-            ))
+        Invocation::CcWrapper { .. } => {
+            unreachable!("handled above with single-threaded Tokio runtime")
         }
         Invocation::LldDriver { .. } => unreachable!("handled synchronously before Tokio runtime"),
         Invocation::DoctestCapture { .. } => {
@@ -729,6 +766,12 @@ fn run() -> anyhow::Result<i32> {
                 crates.sort();
                 crates.dedup();
                 config.client.thinlto_crates = crates;
+            }
+            if let Some(cgu) = cli.thinlto_codegen_units {
+                config.client.thinlto_codegen_units = cgu;
+            }
+            if let Some(mode) = cli.split_debuginfo {
+                config.client.split_debuginfo = mode;
             }
             if let Some(ca_cert) = cli.tls_ca_cert {
                 config.client.tls_ca_cert = Some(ca_cert.clone());

@@ -1966,6 +1966,213 @@ impl BinaryBaseStatCache {
     }
 }
 
+pub const MAX_OUTPUT_STAT_ENTRIES: usize = 65_536;
+pub const OUTPUT_STAT_CACHE_FILE_NAME: &str = "output_stat_cache_v1.json";
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OutputStatEntry {
+    pub path: PathBuf,
+    pub identity: BinaryFileIdentity,
+    pub digest: String,
+    #[serde(default)]
+    pub last_used_seq: u64,
+}
+
+struct OutputStatInner {
+    by_path: HashMap<PathBuf, OutputStatEntry>,
+    next_seq: u64,
+    write_gen: u64,
+    flushed_gen: u64,
+}
+
+pub struct OutputStatCache {
+    path: PathBuf,
+    inner: Mutex<OutputStatInner>,
+    flush_lock: Mutex<()>,
+}
+
+impl OutputStatCache {
+    pub fn open(path: PathBuf) -> Arc<Self> {
+        let mut by_path: HashMap<PathBuf, OutputStatEntry> = HashMap::new();
+        match std::fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice::<Vec<OutputStatEntry>>(&bytes) {
+                Ok(entries) => {
+                    for entry in entries {
+                        if entry.path.as_os_str().is_empty()
+                            || crate::cas::CasStore::validate_digest(&entry.digest).is_err()
+                        {
+                            continue;
+                        }
+                        let replace = by_path
+                            .get(&entry.path)
+                            .is_none_or(|existing| entry.last_used_seq >= existing.last_used_seq);
+                        if replace {
+                            by_path.insert(entry.path.clone(), entry);
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        path = %path.display(),
+                        error = %err,
+                        "ignoring corrupt output_stat_cache_v1.json"
+                    );
+                }
+            },
+            Err(err) => {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    tracing::debug!(
+                        path = %path.display(),
+                        error = %err,
+                        "failed to read output_stat_cache_v1.json"
+                    );
+                }
+            }
+        }
+
+        if by_path.len() > MAX_OUTPUT_STAT_ENTRIES {
+            let mut entries: Vec<OutputStatEntry> = by_path.into_values().collect();
+            entries.sort_by(|a, b| {
+                b.last_used_seq
+                    .cmp(&a.last_used_seq)
+                    .then_with(|| b.path.cmp(&a.path))
+            });
+            entries.truncate(MAX_OUTPUT_STAT_ENTRIES);
+            by_path = entries.into_iter().map(|e| (e.path.clone(), e)).collect();
+        }
+
+        let max_seq = by_path.values().map(|e| e.last_used_seq).max().unwrap_or(0);
+        let next_seq = max_seq.saturating_add(1);
+
+        Arc::new(Self {
+            path,
+            inner: Mutex::new(OutputStatInner {
+                by_path,
+                next_seq,
+                write_gen: 0,
+                flushed_gen: 0,
+            }),
+            flush_lock: Mutex::new(()),
+        })
+    }
+
+    pub fn verify_digest(
+        &self,
+        path_key: &Path,
+        current_identity: &BinaryFileIdentity,
+        expected_digest: &str,
+    ) -> bool {
+        let mut inner_guard = self.inner.lock().expect("output_stat inner mutex poisoned");
+        let inner = &mut *inner_guard;
+        let seq = inner.next_seq;
+        if let Some(entry) = inner.by_path.get_mut(path_key)
+            && entry.identity == *current_identity
+            && entry.digest == expected_digest
+        {
+            entry.last_used_seq = seq;
+            inner.next_seq = seq.saturating_add(1);
+            return true;
+        }
+        false
+    }
+
+    pub fn record_batch(&self, entries: &[(PathBuf, BinaryFileIdentity, String)]) {
+        let valid_count = entries
+            .iter()
+            .filter(|(p, _, d)| !p.as_os_str().is_empty() && crate::cas::CasStore::validate_digest(d).is_ok())
+            .count();
+        if valid_count == 0 {
+            return;
+        }
+
+        let mut inner_guard = self.inner.lock().expect("output_stat inner mutex poisoned");
+        let inner = &mut *inner_guard;
+        for (path, identity, digest) in entries {
+            if path.as_os_str().is_empty() || crate::cas::CasStore::validate_digest(digest).is_err()
+            {
+                continue;
+            }
+            let seq = inner.next_seq;
+            inner.next_seq = seq.saturating_add(1);
+            inner.by_path.insert(
+                path.clone(),
+                OutputStatEntry {
+                    path: path.clone(),
+                    identity: *identity,
+                    digest: digest.clone(),
+                    last_used_seq: seq,
+                },
+            );
+        }
+
+        let excess = inner.by_path.len().saturating_sub(MAX_OUTPUT_STAT_ENTRIES);
+        if excess == 1 {
+            if let Some(oldest_path) = inner
+                .by_path
+                .iter()
+                .min_by(|(pa, ea), (pb, eb)| {
+                    ea.last_used_seq
+                        .cmp(&eb.last_used_seq)
+                        .then_with(|| pa.cmp(pb))
+                })
+                .map(|(p, _)| p.clone())
+            {
+                inner.by_path.remove(&oldest_path);
+            }
+        } else if excess > 1 {
+            let mut ranked: Vec<(u64, PathBuf)> = inner
+                .by_path
+                .values()
+                .map(|e| (e.last_used_seq, e.path.clone()))
+                .collect();
+            ranked.sort();
+            for (_, path) in ranked.into_iter().take(excess) {
+                inner.by_path.remove(&path);
+            }
+        }
+
+        inner.write_gen = inner.write_gen.saturating_add(1);
+    }
+
+    pub fn flush_if_dirty(&self) -> std::io::Result<()> {
+        let _flush_guard = self
+            .flush_lock
+            .lock()
+            .expect("output_stat flush_lock poisoned");
+        let (snapshot_gen, mut snapshot) = {
+            let inner = self.inner.lock().expect("output_stat inner mutex poisoned");
+            if inner.flushed_gen == inner.write_gen {
+                return Ok(());
+            }
+            let entries: Vec<OutputStatEntry> = inner.by_path.values().cloned().collect();
+            (inner.write_gen, entries)
+        };
+        snapshot.sort_by(|a, b| {
+            a.last_used_seq
+                .cmp(&b.last_used_seq)
+                .then_with(|| a.path.cmp(&b.path))
+        });
+
+        let parent = self
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)?;
+        let bytes = serde_json::to_vec(&snapshot).map_err(std::io::Error::other)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        tmp.write_all(&bytes)?;
+        tmp.as_file().flush()?;
+        tmp.into_temp_path()
+            .persist(&self.path)
+            .map_err(|e| e.error)?;
+
+        let mut inner = self.inner.lock().expect("output_stat inner mutex poisoned");
+        inner.flushed_gen = inner.flushed_gen.max(snapshot_gen);
+        Ok(())
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -3333,5 +3540,78 @@ esac
             cap_cache.lookup(&dir.path().join("shared-miss"), Some(&shared_lk)),
             None
         );
+    }
+
+    #[test]
+    fn output_stat_cache_roundtrip_lru_and_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("nested").join(OUTPUT_STAT_CACHE_FILE_NAME);
+        let dwo_a = dir.path().join("a.dwo");
+        let dwo_b = dir.path().join("b.dwo");
+        std::fs::write(&dwo_a, b"dwo-a-v1").unwrap();
+        std::fs::write(&dwo_b, b"dwo-b-v1").unwrap();
+
+        let id_a = BinaryFileIdentity::from_path_no_follow(&dwo_a)
+            .unwrap()
+            .unwrap();
+        let id_b = BinaryFileIdentity::from_path_no_follow(&dwo_b)
+            .unwrap()
+            .unwrap();
+        let digest_a = blake3::hash(b"dwo-a-v1").to_hex().to_string();
+        let digest_b = blake3::hash(b"dwo-b-v1").to_hex().to_string();
+
+        let cache = OutputStatCache::open(cache_path.clone());
+        assert!(!cache.verify_digest(&dwo_a, &id_a, &digest_a));
+
+        // Corrupt/empty path and invalid digest are ignored; valid entries are recorded.
+        cache.record_batch(&[
+            (PathBuf::new(), id_a, digest_a.clone()),
+            (dwo_a.clone(), id_a, "not-a-digest".to_string()),
+            (dwo_a.clone(), id_a, digest_a.clone()),
+            (dwo_b.clone(), id_b, digest_b.clone()),
+        ]);
+        assert!(cache.verify_digest(&dwo_a, &id_a, &digest_a));
+        assert!(cache.verify_digest(&dwo_b, &id_b, &digest_b));
+        assert!(!cache.verify_digest(&dwo_a, &id_a, &digest_b));
+
+        cache.flush_if_dirty().unwrap();
+        assert!(cache_path.exists());
+
+        // Reopen from persisted JSON.
+        let reopened = OutputStatCache::open(cache_path.clone());
+        assert!(reopened.verify_digest(&dwo_a, &id_a, &digest_a));
+        assert!(reopened.verify_digest(&dwo_b, &id_b, &digest_b));
+
+        // Size change invalidates.
+        std::fs::write(&dwo_a, b"dwo-a-v2-longer").unwrap();
+        let id_a_size = BinaryFileIdentity::from_path_no_follow(&dwo_a)
+            .unwrap()
+            .unwrap();
+        assert!(!reopened.verify_digest(&dwo_a, &id_a_size, &digest_a));
+
+        // Mtime change (with same size) invalidates.
+        let mut id_b_mtime = id_b;
+        id_b_mtime.mtime_sec += 10;
+        assert!(!reopened.verify_digest(&dwo_b, &id_b_mtime, &digest_b));
+
+        // Corrupt JSON fails open to empty cache.
+        std::fs::write(&cache_path, b"{not valid json").unwrap();
+        let corrupt = OutputStatCache::open(cache_path);
+        assert!(!corrupt.verify_digest(&dwo_b, &id_b, &digest_b));
+
+        // LRU eviction caps at MAX_OUTPUT_STAT_ENTRIES, keeping recently verified entries.
+        let lru_cache = OutputStatCache::open(dir.path().join("lru.json"));
+        let mut batch = Vec::with_capacity(MAX_OUTPUT_STAT_ENTRIES);
+        for i in 0..MAX_OUTPUT_STAT_ENTRIES {
+            batch.push((dir.path().join(format!("f-{i}.dwo")), id_b, digest_b.clone()));
+        }
+        lru_cache.record_batch(&batch);
+        // Touch f-0.dwo so it becomes MRU and f-1.dwo becomes LRU.
+        assert!(lru_cache.verify_digest(&dir.path().join("f-0.dwo"), &id_b, &digest_b));
+
+        lru_cache.record_batch(&[(dir.path().join("overflow.dwo"), id_b, digest_b.clone())]);
+        assert!(lru_cache.verify_digest(&dir.path().join("f-0.dwo"), &id_b, &digest_b));
+        assert!(!lru_cache.verify_digest(&dir.path().join("f-1.dwo"), &id_b, &digest_b));
+        assert!(lru_cache.verify_digest(&dir.path().join("overflow.dwo"), &id_b, &digest_b));
     }
 }

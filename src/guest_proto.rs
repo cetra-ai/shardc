@@ -230,6 +230,8 @@ pub struct GuestCapabilities {
     pub supports_dtlto_leader: bool,
     #[prost(bool, tag = "17")]
     pub supports_dtlto_peer: bool,
+    #[prost(bool, tag = "18")]
+    pub supports_dtlto_split_debuginfo: bool,
 }
 
 // --- Data Port ---
@@ -1562,6 +1564,7 @@ mod tests {
                     dtlto_clang_backends: Vec::new(),
                     supports_dtlto_leader: false,
                     supports_dtlto_peer: false,
+                    supports_dtlto_split_debuginfo: false,
                 },
             )),
         };
@@ -2080,6 +2083,7 @@ mod tests {
             ],
             supports_dtlto_leader: true,
             supports_dtlto_peer: true,
+            supports_dtlto_split_debuginfo: false,
         };
         let encoded = caps.encode_to_vec();
         let decoded = GuestCapabilities::decode(encoded.as_slice()).unwrap();
@@ -2109,6 +2113,7 @@ mod tests {
             dtlto_clang_backends: Vec::new(),
             supports_dtlto_leader: false,
             supports_dtlto_peer: false,
+            supports_dtlto_split_debuginfo: false,
         };
         let encoded_legacy = legacy_caps.encode_to_vec();
         let decoded_legacy = GuestCapabilities::decode(encoded_legacy.as_slice()).unwrap();
@@ -2130,6 +2135,7 @@ mod tests {
             wall_ms: 40,
             local_fallback_jobs: 1,
             fallback_reason: String::new(),
+            ..Default::default()
         };
 
         let requests = vec![

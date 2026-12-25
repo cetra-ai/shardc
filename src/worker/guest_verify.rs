@@ -32,8 +32,8 @@ use crate::worker::bwrap::ClangCompileOutcome;
 use crate::worker::clang::{MAX_C_OBJECT_STDIO_BYTES, is_valid_object_for_target};
 use crate::worker::executor::{
     ElfGlibcTracker, ExecutionOutcome, MAX_EMIT_DIR_DIRS, MAX_EMIT_DIR_FILES,
-    MAX_EMIT_DIR_TOTAL_BYTES, MAX_MISSING_NATIVE_LIBS, MAX_PIPELINED_METADATA_EVENTS,
-    MAX_PIPELINED_RMETA_BYTES, MAX_RUSTC_STDIO_BYTES, MAX_STDERR_LINE_BYTES, OutputUploadEntry,
+    MAX_EMIT_DIR_TOTAL_BYTES, MAX_GUEST_PIPELINED_RMETA_BYTES, MAX_MISSING_NATIVE_LIBS,
+    MAX_PIPELINED_METADATA_EVENTS, MAX_RUSTC_STDIO_BYTES, MAX_STDERR_LINE_BYTES, OutputUploadEntry,
     OutputUploadPayload, inspect_opened_elf, is_msvc_pe_image_candidate,
     is_msvc_skip_leak_scan_ext, is_valid_missing_native_lib_component,
     validate_macho_arm64_executable_header, validate_pe32plus_amd64_image_bytes,
@@ -163,7 +163,7 @@ struct ActiveBitcodeEmit {
 
 /// Host-side streaming receiver for raw guest output blobs and chunked stdio:
 /// - Bounds `stdout` and `stderr` independently at `MAX_RUSTC_STDIO_BYTES` (16 MiB each).
-/// - Bounds blob count at `MAX_EMIT_DIR_FILES` (4096) and cumulative bytes at
+/// - Bounds blob count at `MAX_EMIT_DIR_FILES` (16384) and cumulative bytes at
 ///   `MAX_EMIT_DIR_TOTAL_BYTES` (4 GiB).
 /// - Bounds in-memory host RAM per job at `MAX_INLINE_OUTPUT_TOTAL_BYTES` (1 MiB):
 ///   spills to a lazily created `TempDir` under `staging_dir` (default `std::env::temp_dir()`)
@@ -496,7 +496,7 @@ impl HostOutputBlobReceiver {
                             path.display()
                         ))
                     })?;
-                    // Drop the file descriptor immediately so up to 4096 spilled outputs never hit RLIMIT_NOFILE.
+                    // Drop the file descriptor immediately so up to 16384 spilled outputs never hit RLIMIT_NOFILE.
                     drop(file);
                     ReceivedBlobPayload::File {
                         path,
@@ -537,9 +537,9 @@ impl HostOutputBlobReceiver {
                 hdr.json_artifact_line.len()
             )));
         }
-        if hdr.total_size_bytes > MAX_PIPELINED_RMETA_BYTES as u64 {
+        if hdr.total_size_bytes > MAX_GUEST_PIPELINED_RMETA_BYTES as u64 {
             return Err(GuestProtocolViolation::Policy(format!(
-                "pipelined .rmeta size {} exceeds max {MAX_PIPELINED_RMETA_BYTES}",
+                "pipelined .rmeta size {} exceeds max {MAX_GUEST_PIPELINED_RMETA_BYTES}",
                 hdr.total_size_bytes
             )));
         }
@@ -965,9 +965,14 @@ impl HostOutputBlobReceiver {
                             &[],
                             crate::telemetry::MAX_REASON_STR_BYTES,
                         );
+                        t.prelink_miss_reason = scrub_dtlto_ascii_128(&t.prelink_miss_reason);
                         t.jobs = 0;
                         t.hits = 0;
                         t.misses = 0;
+                        t.coord_head_ms = 0;
+                        t.fleet_compute_ms = 0;
+                        t.slowest_task_ms = 0;
+                        t.slowest_bc_name.clear();
                         t
                     })
                 } else {
@@ -1049,6 +1054,7 @@ impl HostOutputBlobReceiver {
                         is_msvc_sysroot && is_msvc_pe_image_candidate(rel_path);
                     let should_scan_leak = !is_depfile
                         && !rel_path.ends_with(".rmeta")
+                        && !crate::stub::is_dwo_output(rel_path)
                         && !(is_darwin_sysroot && rel_path.contains(".dSYM/"))
                         && !(is_msvc_sysroot && is_msvc_skip_leak_scan_ext(rel_path))
                         && !path_leaks.both();
@@ -1817,8 +1823,22 @@ pub fn verify_guest_dtlto_backend_outcome(
 
     Ok(Ok(crate::worker::bwrap::BwrapDtltoOutput {
         obj_bytes,
+        dwo_bytes: None,
         duration_ms: done.duration_ms,
     }))
+}
+
+fn scrub_dtlto_ascii_128(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let scrubbed =
+        crate::telemetry::scrub_secrets_and_paths(raw, &[], crate::telemetry::MAX_REASON_STR_BYTES);
+    scrubbed
+        .chars()
+        .filter(|&c| c.is_ascii_graphic() || c == ' ')
+        .take(128)
+        .collect()
 }
 
 #[cfg(test)]
@@ -1995,7 +2015,7 @@ mod tests {
             Err(GuestProtocolViolation::Policy(_))
         ));
 
-        // 4. > 4096 outputs -> Policy
+        // 4. > 16384 outputs -> Policy
         let mut r = HostOutputBlobReceiver::new(None);
         r.begin_blob(EMPTY_BLAKE3_HEX.to_string(), false, 0)
             .unwrap();
@@ -2123,6 +2143,58 @@ mod tests {
                 assert!(result.embeds_canonical_src_path);
                 assert!(!result.embeds_canonical_out_path);
                 assert_eq!(inline_outputs.len(), 4);
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dwo_output_skips_canonical_path_leak_scan() {
+        let mut r = HostOutputBlobReceiver::new(None);
+        let small_dwo = b"DWO_LEAK:/__shardc__/src/lib.rs".to_vec();
+        let small_digest = blake3::hash(&small_dwo).to_hex().to_string();
+        r.begin_blob(small_digest.clone(), false, small_dwo.len() as u64)
+            .unwrap();
+        r.push_chunk(&small_dwo, true).unwrap();
+
+        let mut large_dwo = vec![0u8; MAX_INLINE_OUTPUT_FILE_BYTES + 64];
+        let leak_slice = b"/__shardc__/src/large.rs";
+        large_dwo[..leak_slice.len()].copy_from_slice(leak_slice);
+        let large_digest = blake3::hash(&large_dwo).to_hex().to_string();
+        r.begin_blob(large_digest.clone(), false, large_dwo.len() as u64)
+            .unwrap();
+        r.push_chunk(&large_dwo, true).unwrap();
+
+        let done = RustcJobDone {
+            outcome_kind: RustcOutcomeKind::Completed as i32,
+            exit_code: 0,
+            outputs: vec![
+                OutputFile {
+                    rel_path: "deps/demo.small.dwo".to_string(),
+                    digest: small_digest,
+                    size_bytes: small_dwo.len() as u64,
+                    is_executable: false,
+                },
+                OutputFile {
+                    rel_path: "deps/demo.large.dwo".to_string(),
+                    digest: large_digest,
+                    size_bytes: large_dwo.len() as u64,
+                    is_executable: false,
+                },
+            ],
+            error_or_fallback_reason: String::new(),
+            missing_native_libs: Vec::new(),
+            duration_ms: 4,
+            dtlto_fallback: false,
+            dtlto_telemetry: None,
+        };
+        let verified = r
+            .finish_and_verify_rustc(done, &default_rustc_spec())
+            .unwrap();
+        match verified.outcome {
+            ExecutionOutcome::Completed { result, .. } => {
+                assert!(!result.embeds_canonical_src_path);
+                assert!(!result.embeds_canonical_out_path);
             }
             other => panic!("expected Completed, got {other:?}"),
         }
@@ -2396,13 +2468,13 @@ mod tests {
     #[test]
     fn pipelined_metadata_verifier_enforces_rmeta_extension_size_cap_confirmation_and_non_zero_exit()
     {
-        // 1. > 64 MiB -> Policy
+        // 1. > MAX_GUEST_PIPELINED_RMETA_BYTES (64 MiB) -> Policy
         let mut r = HostOutputBlobReceiver::new(None);
         let err = r
             .begin_pipelined_metadata(RustcPipelinedMetadataHeader {
                 rel_path: "libfoo.rmeta".to_string(),
                 digest: EMPTY_BLAKE3_HEX.to_string(),
-                total_size_bytes: MAX_PIPELINED_RMETA_BYTES as u64 + 1,
+                total_size_bytes: MAX_GUEST_PIPELINED_RMETA_BYTES as u64 + 1,
                 json_artifact_line: Vec::new(),
             })
             .unwrap_err();
@@ -3364,6 +3436,19 @@ mod tests {
                         wall_ms: 50,
                         local_fallback_jobs: 2,
                         fallback_reason: "Bearer secret_token_123 failed".to_string(),
+                        stage_ms: 12,
+                        thin_link_ms: 7,
+                        parse_dist_ms: 2,
+                        s3_upload_ms: 3,
+                        materialize_ms: 9,
+                        final_link_ms: 15,
+                        prelink_hit: false,
+                        prelink_miss_reason: "miss \x1b[31m\n\t\u{2603} Bearer secret_token_123 ".repeat(8),
+                        used_mold: true,
+                        coord_head_ms: 777,
+                        fleet_compute_ms: 888,
+                        slowest_task_ms: 999,
+                        slowest_bc_name: "spoofed.bc".to_string(),
                     }),
                 },
                 &default_rustc_spec(),
@@ -3383,6 +3468,24 @@ mod tests {
                 assert_eq!(telem.wall_ms, 50);
                 assert_eq!(telem.local_fallback_jobs, 2);
                 assert!(!telem.fallback_reason.contains("secret_token_123"));
+                assert_eq!(telem.stage_ms, 12);
+                assert_eq!(telem.thin_link_ms, 7);
+                assert_eq!(telem.parse_dist_ms, 2);
+                assert_eq!(telem.s3_upload_ms, 3);
+                assert_eq!(telem.materialize_ms, 9);
+                assert_eq!(telem.final_link_ms, 15);
+                assert!(!telem.prelink_hit);
+                assert!(telem.used_mold);
+                assert!(telem.prelink_miss_reason.len() <= 128);
+                assert!(telem
+                    .prelink_miss_reason
+                    .chars()
+                    .all(|c| c.is_ascii_graphic() || c == ' '));
+                assert!(!telem.prelink_miss_reason.contains("secret_token_123"));
+                assert_eq!(telem.coord_head_ms, 0);
+                assert_eq!(telem.fleet_compute_ms, 0);
+                assert_eq!(telem.slowest_task_ms, 0);
+                assert!(telem.slowest_bc_name.is_empty());
             }
             other => panic!("expected Completed, got {other:?}"),
         }
@@ -3433,6 +3536,7 @@ mod tests {
                         wall_ms: 10,
                         local_fallback_jobs: 1,
                         fallback_reason: "smuggled telemetry".to_string(),
+                        ..Default::default()
                     }),
                 },
                 &default_rustc_spec(),

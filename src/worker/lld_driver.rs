@@ -21,9 +21,11 @@ pub const ENV_LLD_DTLTO_DIR: &str = "SHARDC_LLD_DTLTO_DIR";
 pub const ENV_LLD_DTLTO_HELPER: &str = "SHARDC_LLD_DTLTO_HELPER";
 pub const ENV_LLD_DTLTO_FALLBACK_SENTINEL: &str = "SHARDC_LLD_DTLTO_FALLBACK_SENTINEL";
 pub const ENV_LLD_DTLTO_TRANSPARENT: &str = "SHARDC_LLD_DTLTO_TRANSPARENT";
+pub const ENV_LLD_DTLTO_EXTRACT_EMBEDDED: &str = "SHARDC_LLD_DTLTO_EXTRACT_EMBEDDED";
 pub const ENV_LLD_DTLTO_HOST_STAGE: &str = "SHARDC_LLD_DTLTO_HOST_STAGE";
+pub const ENV_LLD_MOLD_BIN: &str = "SHARDC_LLD_MOLD_BIN";
 pub const DTLTO_REMOTE_COMPILER_MARKER: &str = "/__shardc__/dtlto-clang";
-pub const DEFAULT_LINK_BOOST_SLOTS: u32 = 8;
+pub const DEFAULT_LINK_BOOST_SLOTS: u32 = 48;
 pub const LLD_DRIVER_BIN_NAME: &str = "shardc-lld-driver";
 
 const MAX_RSP_DEPTH: usize = 8;
@@ -32,6 +34,16 @@ const DRIVER_RSP_THRESHOLD_BYTES: usize = 64 * 1024;
 const MAX_BITCODE_IPC_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_LLD_BOOST_IPC_RESPONSE_BYTES: usize = 4096;
 pub const MAX_DTLTO_IPC_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const ENV_LLD_DTLTO_MOLD_HANDOFF_FILE: &str = "SHARDC_LLD_DTLTO_MOLD_HANDOFF_FILE";
+const DTLTO_MOLD_HANDOFF_EXIT_CODE: i32 = 42;
+const MAX_CAPTURED_LLD_STDERR_BYTES: usize = 256 * 1024;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct DtltoMoldHandoffPayload {
+    rewritten_args: Vec<String>,
+    #[serde(default)]
+    resumed_threads: u32,
+}
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -40,6 +52,8 @@ pub enum LldDtltoIpcRequest {
         lld_args: Vec<String>,
         cwd: String,
         extract_embedded_llvmbc: bool,
+        #[serde(default)]
+        mold_handoff_capable: bool,
     },
     Distribute { dist_file_path: String },
     CleanupForFallback { reason: String },
@@ -60,6 +74,12 @@ pub struct LldDtltoIpcResponse {
     pub staged_native_count: usize,
     #[serde(default)]
     pub staged_total_bytes: u64,
+    #[serde(default)]
+    pub prelink_cache_hit: bool,
+    #[serde(default)]
+    pub handoff_to_mold: bool,
+    #[serde(default)]
+    pub resumed_threads: u32,
 }
 
 impl LldDtltoIpcResponse {
@@ -72,6 +92,9 @@ impl LldDtltoIpcResponse {
             staged_bitcode_count: 0,
             staged_native_count: 0,
             staged_total_bytes: 0,
+            prelink_cache_hit: false,
+            handoff_to_mold: false,
+            resumed_threads: 0,
         }
     }
 
@@ -84,6 +107,9 @@ impl LldDtltoIpcResponse {
             staged_bitcode_count: 0,
             staged_native_count: 0,
             staged_total_bytes: 0,
+            prelink_cache_hit: false,
+            handoff_to_mold: false,
+            resumed_threads: 0,
         }
     }
 }
@@ -95,7 +121,9 @@ struct DtltoDriverConfig<'a> {
     helper: &'a Path,
     fallback_sentinel: Option<&'a Path>,
     transparent_dtlto: bool,
+    extract_embedded_llvmbc: bool,
     host_stage: bool,
+    mold_bin: Option<&'a Path>,
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -675,6 +703,19 @@ fn is_single_token_lto_flag(tok: &str) -> bool {
 
 fn is_two_token_lto_flag(tok: &str) -> bool {
     matches!(tok, "-plugin-opt" | "--plugin-opt")
+}
+
+fn is_single_token_dwo_dir_flag(tok: &str) -> bool {
+    tok.strip_prefix("-plugin-opt=")
+        .or_else(|| tok.strip_prefix("--plugin-opt="))
+        .is_some_and(|v| v.starts_with("dwo_dir="))
+        || tok.starts_with("-lto-dwo-dir=")
+        || tok.starts_with("--lto-dwo-dir=")
+}
+
+fn is_two_token_dwo_dir_flag(flag: &str, val: &str) -> bool {
+    (is_two_token_lto_flag(flag) && val.starts_with("dwo_dir="))
+        || matches!(flag, "-lto-dwo-dir" | "--lto-dwo-dir")
 }
 
 fn is_darwin_single_token_lto_flag(tok: &str) -> bool {
@@ -1989,6 +2030,28 @@ pub fn translate_cc_args_to_lld_with_cwd(
         }
     }
 
+    let mut filtered_args = Vec::with_capacity(translated_args.len());
+    let mut k = 0;
+    while k < translated_args.len() {
+        if is_single_token_dwo_dir_flag(&translated_args[k]) {
+            k += 1;
+            continue;
+        }
+        if k + 1 < translated_args.len()
+            && is_two_token_dwo_dir_flag(&translated_args[k], &translated_args[k + 1])
+        {
+            k += 2;
+            continue;
+        }
+        if matches!(translated_args[k].as_str(), "-lto-dwo-dir" | "--lto-dwo-dir") {
+            k += 1;
+            continue;
+        }
+        filtered_args.push(std::mem::take(&mut translated_args[k]));
+        k += 1;
+    }
+    let translated_args = filtered_args;
+
     let prefix_args = if lld_bin.file_name().and_then(|n| n.to_str()) == Some("rust-lld") {
         vec!["-flavor".to_string(), "gnu".to_string()]
     } else {
@@ -2277,10 +2340,40 @@ fn write_fallback_sentinel_if_set(reason: &str) {
     write_fallback_sentinel(sentinel.as_deref().map(Path::new), reason);
 }
 
+fn write_mold_handoff_payload_atomic(
+    handoff_file: &Path,
+    payload: &DtltoMoldHandoffPayload,
+) -> Result<(), String> {
+    let parent = handoff_file
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let encoded = serde_json::to_vec(payload)
+        .map_err(|e| format!("failed serializing DTLTO mold handoff payload: {e}"))?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(|e| {
+        format!(
+            "failed creating temp DTLTO mold handoff file in {}: {e}",
+            parent.display()
+        )
+    })?;
+    tmp.write_all(&encoded)
+        .and_then(|()| tmp.flush())
+        .map_err(|e| format!("failed writing DTLTO mold handoff payload: {e}"))?;
+    tmp.persist(handoff_file).map_err(|e| {
+        format!(
+            "failed persisting DTLTO mold handoff payload to {}: {}",
+            handoff_file.display(),
+            e.error
+        )
+    })?;
+    Ok(())
+}
+
 fn run_dtlto_distributor_inner(
     args: &[String],
     sock_path: Option<&Path>,
     fallback_sentinel: Option<&Path>,
+    handoff_file: Option<&Path>,
 ) -> i32 {
     let Some(raw_dist_path) = args
         .iter()
@@ -2361,7 +2454,28 @@ fn run_dtlto_distributor_inner(
     match ipc_res {
         Ok(resp) => {
             if resp.ok {
-                0
+                if resp.handoff_to_mold {
+                    let Some(handoff_path) = handoff_file else {
+                        let msg = format!(
+                            "DTLTO requested mold handoff but {ENV_LLD_DTLTO_MOLD_HANDOFF_FILE} is unset"
+                        );
+                        write_fallback_sentinel(fallback_sentinel, &msg);
+                        eprintln!("{LLD_DRIVER_BIN_NAME} (dtlto): {msg}");
+                        return 1;
+                    };
+                    let payload = DtltoMoldHandoffPayload {
+                        rewritten_args: resp.rewritten_args,
+                        resumed_threads: resp.resumed_threads,
+                    };
+                    if let Err(err) = write_mold_handoff_payload_atomic(handoff_path, &payload) {
+                        write_fallback_sentinel(fallback_sentinel, &err);
+                        eprintln!("{LLD_DRIVER_BIN_NAME} (dtlto): {err}");
+                        return 1;
+                    }
+                    DTLTO_MOLD_HANDOFF_EXIT_CODE
+                } else {
+                    0
+                }
             } else if resp.fallback_whole_link {
                 let msg = if resp.error.is_empty() {
                     "DTLTO distribute requested whole-link fallback"
@@ -2405,7 +2519,15 @@ pub fn run_dtlto_distributor_from_args(args: &[String]) -> i32 {
     let fallback_sentinel = std::env::var_os(ENV_LLD_DTLTO_FALLBACK_SENTINEL)
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
-    run_dtlto_distributor_inner(args, sock_path.as_deref(), fallback_sentinel.as_deref())
+    let handoff_file = std::env::var_os(ENV_LLD_DTLTO_MOLD_HANDOFF_FILE)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    run_dtlto_distributor_inner(
+        args,
+        sock_path.as_deref(),
+        fallback_sentinel.as_deref(),
+        handoff_file.as_deref(),
+    )
 }
 
 fn send_cleanup_for_fallback_and_wait(sock_path: &Path, reason: &str) {
@@ -2461,7 +2583,8 @@ fn stage_inputs_over_uds(
     lld_args: &[String],
     cwd: &Path,
     extract_embedded_llvmbc: bool,
-) -> Result<crate::worker::rlib_unpack::UnpackRlibsOutcome, crate::worker::rlib_unpack::UnpackRlibsError>
+    mold_handoff_capable: bool,
+) -> Result<(crate::worker::rlib_unpack::UnpackRlibsOutcome, bool), crate::worker::rlib_unpack::UnpackRlibsError>
 {
     use crate::worker::rlib_unpack::{UnpackRlibsError, UnpackRlibsOutcome};
 
@@ -2484,6 +2607,7 @@ fn stage_inputs_over_uds(
         lld_args: lld_args.to_vec(),
         cwd: cwd.to_string_lossy().into_owned(),
         extract_embedded_llvmbc,
+        mold_handoff_capable,
     };
     let mut payload = serde_json::to_string(&req).map_err(|e| {
         UnpackRlibsError::Fallback(format!("failed serializing DTLTO StageInputs request: {e}"))
@@ -2523,12 +2647,79 @@ fn stage_inputs_over_uds(
         };
         return Err(UnpackRlibsError::Fallback(msg));
     }
-    Ok(UnpackRlibsOutcome {
-        rewritten_args: resp.rewritten_args,
-        staged_bitcode_count: resp.staged_bitcode_count,
-        staged_native_count: resp.staged_native_count,
-        staged_total_bytes: resp.staged_total_bytes,
-    })
+    Ok((
+        UnpackRlibsOutcome {
+            rewritten_args: resp.rewritten_args,
+            staged_bitcode_count: resp.staged_bitcode_count,
+            staged_native_count: resp.staged_native_count,
+            staged_total_bytes: resp.staged_total_bytes,
+        },
+        resp.prelink_cache_hit,
+    ))
+}
+
+fn prepare_mold_args_for_native_link(args: &[String], max_threads: Option<usize>) -> Option<Vec<String>> {
+    let mut out = Vec::with_capacity(args.len() + 3);
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = &args[i];
+        if matches!(
+            a.as_str(),
+            "-T" | "-script"
+                | "--script"
+                | "-r"
+                | "--relocatable"
+                | "-default-script"
+                | "--default-script"
+                | "-dT"
+        ) || a.starts_with("-T")
+            || a.starts_with("-script=")
+            || a.starts_with("--script=")
+            || a.starts_with("-default-script=")
+            || a.starts_with("--default-script=")
+        {
+            return None;
+        }
+        if matches!(
+            a.as_str(),
+            "-mllvm" | "--mllvm" | "-plugin-opt" | "--plugin-opt" | "--thread-count" | "-thread-count"
+        ) {
+            i += 2;
+            continue;
+        }
+        if matches!(a.as_str(), "--threads" | "-threads") {
+            let next_is_count = args.get(i + 1).is_some_and(|v| {
+                matches!(v.as_str(), "all" | "true" | "false")
+                    || (!v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+            });
+            i += if next_is_count { 2 } else { 1 };
+            continue;
+        }
+        if a.starts_with("-plugin-opt=")
+            || a.starts_with("--plugin-opt=")
+            || a.starts_with("-mllvm=")
+            || a.starts_with("--mllvm=")
+            || a.starts_with("--lto-")
+            || a.starts_with("-lto-")
+            || a.starts_with("--thinlto-")
+            || a.starts_with("-thinlto-")
+            || a.starts_with("--threads=")
+            || a.starts_with("-threads=")
+            || a.starts_with("--thread-count=")
+            || a.starts_with("-thread-count=")
+            || matches!(a.as_str(), "--no-threads" | "-no-threads")
+        {
+            i += 1;
+            continue;
+        }
+        out.push(a.clone());
+        i += 1;
+    }
+    out.push("--no-fork".to_string());
+    if let Some(threads) = max_threads {
+        out.push(format!("--threads={threads}"));
+    }
+    Some(out)
 }
 
 fn spawn_lld_with_optional_rsp(
@@ -2539,6 +2730,30 @@ fn spawn_lld_with_optional_rsp(
     flavor: crate::client::sysroot::SysrootFlavor,
     fallback_ref: Option<&Path>,
 ) -> i32 {
+    spawn_lld_with_optional_rsp_with_opts(
+        lld_bin,
+        prefix_args,
+        lld_args,
+        tmp_dir,
+        flavor,
+        fallback_ref,
+        None,
+        false,
+    )
+    .0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_lld_with_optional_rsp_with_opts(
+    lld_bin: &Path,
+    prefix_args: &[String],
+    lld_args: &[String],
+    tmp_dir: &Path,
+    flavor: crate::client::sysroot::SysrootFlavor,
+    fallback_ref: Option<&Path>,
+    mold_handoff_file: Option<&Path>,
+    capture_stderr: bool,
+) -> (i32, Vec<u8>) {
     let is_darwin = flavor == crate::client::sysroot::SysrootFlavor::Darwin;
     let is_msvc = flavor == crate::client::sysroot::SysrootFlavor::WindowsMsvc;
     let total_bytes: usize = lld_args.iter().map(String::len).sum();
@@ -2548,17 +2763,25 @@ fn spawn_lld_with_optional_rsp(
 
     let mut cmd = Command::new(lld_bin);
     cmd.args(prefix_args);
+    if let Some(handoff_path) = mold_handoff_file {
+        cmd.env(ENV_LLD_DTLTO_MOLD_HANDOFF_FILE, handoff_path);
+    } else {
+        cmd.env_remove(ENV_LLD_DTLTO_MOLD_HANDOFF_FILE);
+    }
     if is_darwin {
         let empty_cwd = match tempfile::TempDir::new_in(tmp_dir) {
             Ok(d) => d,
             Err(e) => {
-                return record_fallback_and_report(
-                    fallback_ref,
-                    &format!(
-                        "failed creating empty Darwin lld cwd in {}: {e}",
-                        tmp_dir.display()
+                return (
+                    record_fallback_and_report(
+                        fallback_ref,
+                        &format!(
+                            "failed creating empty Darwin lld cwd in {}: {e}",
+                            tmp_dir.display()
+                        ),
+                        2,
                     ),
-                    2,
+                    Vec::new(),
                 );
             }
         };
@@ -2570,23 +2793,29 @@ fn spawn_lld_with_optional_rsp(
             let rsp_dir = match tempfile::TempDir::new_in(tmp_dir) {
                 Ok(d) => d,
                 Err(e) => {
-                    return record_fallback_and_report(
-                        fallback_ref,
-                        &format!(
-                            "failed creating isolated Darwin rsp dir in {}: {e}",
-                            tmp_dir.display()
+                    return (
+                        record_fallback_and_report(
+                            fallback_ref,
+                            &format!(
+                                "failed creating isolated Darwin rsp dir in {}: {e}",
+                                tmp_dir.display()
+                            ),
+                            2,
                         ),
-                        2,
+                        Vec::new(),
                     );
                 }
             };
             let rsp_path = rsp_dir.path().join("args.rsp");
             let body = format_gnu_response_file(lld_args);
             if let Err(e) = std::fs::write(&rsp_path, body.as_bytes()) {
-                return record_fallback_and_report(
-                    fallback_ref,
-                    &format!("failed writing lld response file {}: {e}", rsp_path.display()),
-                    2,
+                return (
+                    record_fallback_and_report(
+                        fallback_ref,
+                        &format!("failed writing lld response file {}: {e}", rsp_path.display()),
+                        2,
+                    ),
+                    Vec::new(),
                 );
             }
             cmd.arg(format!("@{}", rsp_path.display()));
@@ -2595,10 +2824,13 @@ fn spawn_lld_with_optional_rsp(
             let mut rsp = match tempfile::NamedTempFile::new_in(tmp_dir) {
                 Ok(f) => f,
                 Err(e) => {
-                    return record_fallback_and_report(
-                        fallback_ref,
-                        &format!("failed creating lld response file in {}: {e}", tmp_dir.display()),
-                        2,
+                    return (
+                        record_fallback_and_report(
+                            fallback_ref,
+                            &format!("failed creating lld response file in {}: {e}", tmp_dir.display()),
+                            2,
+                        ),
+                        Vec::new(),
                     );
                 }
             };
@@ -2608,10 +2840,13 @@ fn spawn_lld_with_optional_rsp(
                 format_gnu_response_file(lld_args)
             };
             if let Err(e) = rsp.write_all(body.as_bytes()).and_then(|()| rsp.flush()) {
-                return record_fallback_and_report(
-                    fallback_ref,
-                    &format!("failed writing lld response file: {e}"),
-                    2,
+                return (
+                    record_fallback_and_report(
+                        fallback_ref,
+                        &format!("failed writing lld response file: {e}"),
+                        2,
+                    ),
+                    Vec::new(),
                 );
             }
             cmd.arg(format!("@{}", rsp.path().display()));
@@ -2621,17 +2856,77 @@ fn spawn_lld_with_optional_rsp(
         cmd.args(lld_args);
     }
 
-    cmd.stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit());
-
-    match cmd.status() {
-        Ok(status) => status.code().unwrap_or(1),
-        Err(e) => record_fallback_and_report(
-            fallback_ref,
-            &format!("failed spawning {}: {e}", lld_bin.display()),
-            1,
-        ),
+    cmd.stdin(Stdio::inherit()).stdout(Stdio::inherit());
+    if capture_stderr {
+        cmd.stderr(Stdio::piped());
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                return (
+                    record_fallback_and_report(
+                        fallback_ref,
+                        &format!("failed spawning {}: {e}", lld_bin.display()),
+                        1,
+                    ),
+                    Vec::new(),
+                );
+            }
+        };
+        let stderr_pipe = child.stderr.take();
+        let reader_handle = stderr_pipe.map(|mut pipe| {
+            std::thread::spawn(move || {
+                let mut captured = Vec::new();
+                let mut buf = [0u8; 8192];
+                loop {
+                    match pipe.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if captured.len() < MAX_CAPTURED_LLD_STDERR_BYTES {
+                                let take = (MAX_CAPTURED_LLD_STDERR_BYTES - captured.len()).min(n);
+                                captured.extend_from_slice(&buf[..take]);
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+                captured
+            })
+        });
+        let status_res = child.wait();
+        let captured = reader_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        match status_res {
+            Ok(status) => (status.code().unwrap_or(1), captured),
+            Err(e) => {
+                if !captured.is_empty() {
+                    let _ = std::io::stderr().write_all(&captured);
+                    let _ = std::io::stderr().flush();
+                }
+                (
+                    record_fallback_and_report(
+                        fallback_ref,
+                        &format!("failed waiting on {}: {e}", lld_bin.display()),
+                        1,
+                    ),
+                    Vec::new(),
+                )
+            }
+        }
+    } else {
+        cmd.stderr(Stdio::inherit());
+        match cmd.status() {
+            Ok(status) => (status.code().unwrap_or(1), Vec::new()),
+            Err(e) => (
+                record_fallback_and_report(
+                    fallback_ref,
+                    &format!("failed spawning {}: {e}", lld_bin.display()),
+                    1,
+                ),
+                Vec::new(),
+            ),
+        }
     }
 }
 
@@ -2807,12 +3102,16 @@ fn run_lld_driver_inner(
     }
     if let Some(dtlto_cfg) = dtlto_armed {
         let mut original_lld_args = lld_args.clone();
+        let mold_handoff_capable = dtlto_cfg.host_stage
+            && dtlto_cfg.mold_bin.is_some()
+            && prepare_mold_args_for_native_link(&original_lld_args, max_threads).is_some();
         let stage_res = if dtlto_cfg.host_stage {
             stage_inputs_over_uds(
                 dtlto_cfg.ipc_sock,
                 &original_lld_args,
                 &orig_cwd,
-                dtlto_cfg.transparent_dtlto,
+                dtlto_cfg.extract_embedded_llvmbc,
+                mold_handoff_capable,
             )
         } else {
             crate::worker::rlib_unpack::unpack_rlibs_for_dtlto(
@@ -2821,11 +3120,47 @@ fn run_lld_driver_inner(
                 crate::dtlto_validate::DTLTO_CANONICAL_DIR,
                 crate::worker::rlib_unpack::DEFAULT_MAX_DTLTO_STAGED_BYTES,
                 &orig_cwd,
-                dtlto_cfg.transparent_dtlto,
+                dtlto_cfg.extract_embedded_llvmbc,
             )
+            .map(|o| (o, false))
         };
         match stage_res {
-            Ok(outcome) if outcome.staged_bitcode_count > 0 => {
+            Ok((outcome, true)) => {
+                // Sound ThinLTO pre-link cache hit: all bitcode inputs were replaced with cached
+                // native ELF `.o` objects. Link directly with mold (if available) or rust-lld!
+                if let Some(mold_bin) = dtlto_cfg.mold_bin
+                    && let Some(mold_args) =
+                        prepare_mold_args_for_native_link(&outcome.rewritten_args, max_threads)
+                {
+                    let code = spawn_lld_with_optional_rsp(
+                        mold_bin,
+                        &[],
+                        &mold_args,
+                        &tmp_dir,
+                        meta.flavor,
+                        None,
+                    );
+                    if code == 0 {
+                        return 0;
+                    }
+                    eprintln!(
+                        "{LLD_DRIVER_BIN_NAME} (prelink-cache): mold exited {code}; falling back to rust-lld"
+                    );
+                }
+                let mut native_args = outcome.rewritten_args;
+                if let Some(threads) = max_threads {
+                    apply_lld_thread_limit(&mut native_args, threads, meta.flavor);
+                }
+                return spawn_lld_with_optional_rsp(
+                    lld_bin,
+                    &prefix_args,
+                    &native_args,
+                    &tmp_dir,
+                    meta.flavor,
+                    fallback_ref,
+                );
+            }
+            Ok((outcome, false)) if outcome.staged_bitcode_count > 0 => {
                 let mut dtlto_args = outcome.rewritten_args;
                 dtlto_args.push(format!(
                     "--thinlto-distributor={}",
@@ -2844,16 +3179,84 @@ fn run_lld_driver_inner(
                 if let Some(sentinel) = dtlto_cfg.fallback_sentinel {
                     let _ = std::fs::remove_file(sentinel);
                 }
-                let code = spawn_lld_with_optional_rsp(
+                let _handoff_dir_guard = if mold_handoff_capable {
+                    tempfile::Builder::new()
+                        .prefix("shardc-mold-handoff-")
+                        .tempdir_in(&tmp_dir)
+                        .ok()
+                } else {
+                    None
+                };
+                let handoff_file_path = _handoff_dir_guard
+                    .as_ref()
+                    .map(|dir| dir.path().join("mold-handoff.json"));
+                let (code, captured_stderr) = spawn_lld_with_optional_rsp_with_opts(
                     lld_bin,
                     &prefix_args,
                     &dtlto_args,
                     &tmp_dir,
                     meta.flavor,
                     fallback_ref,
+                    handoff_file_path.as_deref(),
+                    mold_handoff_capable,
                 );
                 if code == 0 {
+                    if !captured_stderr.is_empty() {
+                        let _ = std::io::stderr().write_all(&captured_stderr);
+                        let _ = std::io::stderr().flush();
+                    }
                     return 0;
+                }
+                if let Some(ref handoff_path) = handoff_file_path
+                    && let Ok(raw) = std::fs::read(handoff_path)
+                    && let Ok(payload) = serde_json::from_slice::<DtltoMoldHandoffPayload>(&raw)
+                {
+                    let _ = std::fs::remove_file(handoff_path);
+                    drop(captured_stderr);
+                    let mold_threads = if payload.resumed_threads > 0 {
+                        Some(payload.resumed_threads as usize)
+                    } else {
+                        max_threads
+                    };
+                    if let Some(mold_bin) = dtlto_cfg.mold_bin
+                        && let Some(mold_args) =
+                            prepare_mold_args_for_native_link(&payload.rewritten_args, mold_threads)
+                    {
+                        let mold_code = spawn_lld_with_optional_rsp(
+                            mold_bin,
+                            &[],
+                            &mold_args,
+                            &tmp_dir,
+                            meta.flavor,
+                            None,
+                        );
+                        if mold_code == 0 {
+                            return 0;
+                        }
+                        eprintln!(
+                            "{LLD_DRIVER_BIN_NAME} (dtlto-mold): mold exited {mold_code}; falling back to rust-lld"
+                        );
+                    } else {
+                        eprintln!(
+                            "{LLD_DRIVER_BIN_NAME} (dtlto-mold): mold args incompatible; falling back to rust-lld"
+                        );
+                    }
+                    let mut native_args = payload.rewritten_args;
+                    if let Some(threads) = mold_threads {
+                        apply_lld_thread_limit(&mut native_args, threads, meta.flavor);
+                    }
+                    return spawn_lld_with_optional_rsp(
+                        lld_bin,
+                        &prefix_args,
+                        &native_args,
+                        &tmp_dir,
+                        meta.flavor,
+                        fallback_ref,
+                    );
+                }
+                if !captured_stderr.is_empty() {
+                    let _ = std::io::stderr().write_all(&captured_stderr);
+                    let _ = std::io::stderr().flush();
                 }
                 let fallback_reason = dtlto_cfg.fallback_sentinel.and_then(|sentinel| {
                     if sentinel.exists() {
@@ -2911,7 +3314,7 @@ fn run_lld_driver_inner(
                     fallback_ref,
                 );
             }
-            Ok(_outcome) => {
+            Ok((_outcome, false)) => {
                 if dtlto_cfg.transparent_dtlto {
                     let reason = "transparent DTLTO staged 0 bitcode objects".to_string();
                     eprintln!("{LLD_DRIVER_BIN_NAME} (dtlto): {reason}");
@@ -3083,7 +3486,12 @@ pub fn run_lld_driver_from_env(args: &[String]) -> i32 {
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
     let dtlto_transparent = std::env::var_os(ENV_LLD_DTLTO_TRANSPARENT).is_some_and(|v| v == "1");
+    let dtlto_extract_embedded = dtlto_transparent
+        || std::env::var_os(ENV_LLD_DTLTO_EXTRACT_EMBEDDED).is_some_and(|v| v == "1");
     let dtlto_host_stage = std::env::var_os(ENV_LLD_DTLTO_HOST_STAGE).is_some_and(|v| v == "1");
+    let dtlto_mold_bin = std::env::var_os(ENV_LLD_MOLD_BIN)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
     let dtlto_cfg = match (dtlto_ipc_sock.as_deref(), dtlto_dir.as_deref(), dtlto_helper.as_deref())
     {
         (Some(ipc_sock), Some(dtlto_dir), Some(helper)) => Some(DtltoDriverConfig {
@@ -3092,7 +3500,9 @@ pub fn run_lld_driver_from_env(args: &[String]) -> i32 {
             helper,
             fallback_sentinel: dtlto_fallback_sentinel.as_deref(),
             transparent_dtlto: dtlto_transparent,
+            extract_embedded_llvmbc: dtlto_extract_embedded,
             host_stage: dtlto_host_stage,
+            mold_bin: dtlto_mold_bin.as_deref(),
         }),
         _ => None,
     };
@@ -5155,7 +5565,7 @@ mod tests {
         // 1. Missing dist-file.json arg -> writes sentinel and returns 1.
         let _ = std::fs::remove_file(&sentinel_path);
         assert_eq!(
-            run_dtlto_distributor_inner(&[], None, Some(&sentinel_path)),
+            run_dtlto_distributor_inner(&[], None, Some(&sentinel_path), None),
             1
         );
         assert!(sentinel_path.exists());
@@ -5227,6 +5637,7 @@ mod tests {
                 &["./sub/./../sub/dist-file.json".to_string()],
                 Some(&sock_dist),
                 Some(&sentinel_path),
+                None,
             ),
             0
         );
@@ -5237,6 +5648,7 @@ mod tests {
                 &["/abs/dist-file.json".to_string()],
                 Some(&sock_dist),
                 Some(&sentinel_path),
+                None,
             ),
             1
         );
@@ -5251,6 +5663,7 @@ mod tests {
                 &["/abs/dist-file.json".to_string()],
                 Some(&sock_dist),
                 Some(&sentinel_path),
+                None,
             ),
             1
         );
@@ -5262,6 +5675,7 @@ mod tests {
                 &["/abs/dist-file.json".to_string()],
                 Some(&sock_dist),
                 Some(&sentinel_path),
+                None,
             ),
             1
         );
@@ -5448,7 +5862,9 @@ exit 0
                 helper: &fake_helper,
                 fallback_sentinel: Some(&driver_sentinel),
                 transparent_dtlto: false,
+                extract_embedded_llvmbc: false,
                 host_stage: false,
+                mold_bin: None,
             }),
         );
         assert_eq!(code_a, 0);
@@ -5509,7 +5925,9 @@ exit 0
                 helper: &fake_helper,
                 fallback_sentinel: Some(&driver_sentinel),
                 transparent_dtlto: false,
+                extract_embedded_llvmbc: false,
                 host_stage: false,
+                mold_bin: None,
             }),
         );
         assert_eq!(code_b, 0);
@@ -5633,7 +6051,9 @@ exit 1
                 helper: &fake_helper,
                 fallback_sentinel: Some(&driver_sentinel),
                 transparent_dtlto: true,
+                extract_embedded_llvmbc: true,
                 host_stage: false,
+                mold_bin: None,
             }),
         );
         assert_eq!(code1, 1);
@@ -5667,7 +6087,9 @@ exit 1
                 helper: &fake_helper,
                 fallback_sentinel: Some(&driver_sentinel),
                 transparent_dtlto: true,
+                extract_embedded_llvmbc: true,
                 host_stage: false,
+                mold_bin: None,
             }),
         );
         assert_eq!(code2, 1);
@@ -5698,7 +6120,9 @@ exit 1
                 helper: &fake_helper,
                 fallback_sentinel: Some(&driver_sentinel),
                 transparent_dtlto: true,
+                extract_embedded_llvmbc: true,
                 host_stage: false,
+                mold_bin: None,
             }),
         );
         assert_eq!(code3, 1);
@@ -5796,6 +6220,7 @@ exit 0
                     lld_args,
                     cwd,
                     extract_embedded_llvmbc,
+                    mold_handoff_capable: _,
                 } => {
                     assert_eq!(cwd, expected_cwd);
                     assert!(extract_embedded_llvmbc);
@@ -5818,6 +6243,9 @@ exit 0
                         staged_bitcode_count: 1,
                         staged_native_count: 0,
                         staged_total_bytes: 64,
+                        prelink_cache_hit: false,
+                        handoff_to_mold: false,
+                        resumed_threads: 0,
                     }
                 }
                 other => panic!("expected StageInputs, got {other:?}"),
@@ -5865,7 +6293,9 @@ exit 0
                 helper: &fake_helper,
                 fallback_sentinel: Some(&sentinel),
                 transparent_dtlto: true,
+                extract_embedded_llvmbc: true,
                 host_stage: true,
+                mold_bin: None,
             }),
         );
         server.join().unwrap();
@@ -5882,5 +6312,808 @@ exit 0
         assert!(lld_args.contains(&"/__shardc__/dtlto/deadbeef.bc".to_string()));
         assert!(!lld_args.contains(&dep_rlib.to_string_lossy().into_owned()));
         assert!(lld_args.iter().any(|a| a.starts_with("--thinlto-distributor=")));
+    }
+
+    #[test]
+    fn prepare_mold_args_handles_boolean_and_counted_threads_flags() {
+        let args = vec![
+            "--threads".to_string(),
+            "main.o".to_string(),
+            "--threads".to_string(),
+            "8".to_string(),
+            "--thread-count".to_string(),
+            "16".to_string(),
+            "--no-threads".to_string(),
+            "-lc".to_string(),
+        ];
+        let prepared = prepare_mold_args_for_native_link(&args, Some(12)).unwrap();
+        assert_eq!(
+            prepared,
+            vec![
+                "main.o".to_string(),
+                "-lc".to_string(),
+                "--no-fork".to_string(),
+                "--threads=12".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn translate_cc_args_strips_all_linux_dwo_dir_flag_forms() {
+        let dir = TempDir::new().unwrap();
+        let sandbox_dir = dir.path().join("job_1");
+        let sysroot_dir = sandbox_dir.join("sysroot");
+        let rustc_sysroot = dir.path().join("toolchain");
+        let rustlib_target = rustc_sysroot
+            .join("lib")
+            .join("rustlib")
+            .join("x86_64-unknown-linux-gnu")
+            .join("lib");
+        std::fs::create_dir_all(&sysroot_dir).unwrap();
+        std::fs::create_dir_all(&rustlib_target).unwrap();
+
+        let rust_lld = PathBuf::from("/opt/rust/bin/rust-lld");
+        let meta = sample_meta(true);
+
+        let args: Vec<String> = vec![
+            "-pie",
+            "-Wl,-plugin-opt=dwo_dir=/__shardc__/emit",
+            "-Wl,-plugin-opt,dwo_dir=/__shardc__/emit",
+            "-Xlinker",
+            "-plugin-opt=dwo_dir=/__shardc__/emit",
+            "-Xlinker",
+            "-plugin-opt",
+            "-Xlinker",
+            "dwo_dir=/__shardc__/emit",
+            "-plugin-opt=dwo_dir=/__shardc__/emit",
+            "--plugin-opt=dwo_dir=/__shardc__/emit",
+            "-lto-dwo-dir=/__shardc__/emit",
+            "--lto-dwo-dir=/__shardc__/emit",
+            "-lto-dwo-dir",
+            "/__shardc__/emit",
+            "--lto-dwo-dir",
+            "/__shardc__/emit",
+            "-Wl,-plugin-opt=mcpu=x86-64-v3",
+            "-Wl,-plugin-opt=O2",
+            "main.o",
+            "-o",
+            "app",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        let (prefix, lld_args) =
+            translate_cc_args_to_lld(&args, &rust_lld, &sysroot_dir, &rustc_sysroot, &meta)
+                .unwrap();
+        assert_eq!(prefix, vec!["-flavor", "gnu"]);
+        assert!(
+            !lld_args
+                .iter()
+                .any(|a| a.contains("dwo_dir") || a.contains("lto-dwo-dir")),
+            "expected all dwo_dir forms stripped, got {lld_args:?}"
+        );
+        assert!(
+            !lld_args.iter().any(|a| a == "/__shardc__/emit"),
+            "expected dangling dwo_dir value stripped, got {lld_args:?}"
+        );
+        assert!(
+            lld_args.contains(&"-plugin-opt=mcpu=x86-64-v3".to_string()),
+            "expected unrelated -plugin-opt=mcpu=... preserved: {lld_args:?}"
+        );
+        assert!(
+            lld_args.contains(&"-plugin-opt=O2".to_string()),
+            "expected unrelated -plugin-opt=O2 preserved: {lld_args:?}"
+        );
+    }
+
+    fn make_elf64_le_with_llvmbc(llvmbc_payload: &[u8]) -> Vec<u8> {
+        let shstrtab: &[u8] = b"\0.shstrtab\0.llvmbc\0";
+        let sec_off = 64usize;
+        let shstrtab_off = sec_off + llvmbc_payload.len();
+        let shdr_off = (shstrtab_off + shstrtab.len() + 7) & !7;
+        let shnum = 3usize;
+        let mut buf = vec![0u8; shdr_off + shnum * 64];
+
+        buf[0..4].copy_from_slice(b"\x7fELF");
+        buf[4] = 2; // ELFCLASS64
+        buf[5] = 1; // ELFDATA2LSB
+        buf[6] = 1; // EV_CURRENT
+        buf[16..18].copy_from_slice(&1u16.to_le_bytes()); // ET_REL
+        buf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+        buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        buf[40..48].copy_from_slice(&(shdr_off as u64).to_le_bytes());
+        buf[52..54].copy_from_slice(&64u16.to_le_bytes());
+        buf[58..60].copy_from_slice(&64u16.to_le_bytes());
+        buf[60..62].copy_from_slice(&(shnum as u16).to_le_bytes());
+        buf[62..64].copy_from_slice(&2u16.to_le_bytes());
+
+        buf[sec_off..sec_off + llvmbc_payload.len()].copy_from_slice(llvmbc_payload);
+        buf[shstrtab_off..shstrtab_off + shstrtab.len()].copy_from_slice(shstrtab);
+
+        let s1 = shdr_off + 64;
+        buf[s1..s1 + 4].copy_from_slice(&11u32.to_le_bytes()); // ".llvmbc"
+        buf[s1 + 4..s1 + 8].copy_from_slice(&1u32.to_le_bytes()); // SHT_PROGBITS
+        buf[s1 + 8..s1 + 16].copy_from_slice(&0x8000_0000u64.to_le_bytes()); // SHF_EXCLUDE
+        buf[s1 + 24..s1 + 32].copy_from_slice(&(sec_off as u64).to_le_bytes());
+        buf[s1 + 32..s1 + 40].copy_from_slice(&(llvmbc_payload.len() as u64).to_le_bytes());
+
+        let s2 = shdr_off + 128;
+        buf[s2..s2 + 4].copy_from_slice(&1u32.to_le_bytes()); // ".shstrtab"
+        buf[s2 + 4..s2 + 8].copy_from_slice(&3u32.to_le_bytes()); // SHT_STRTAB
+        buf[s2 + 24..s2 + 32].copy_from_slice(&(shstrtab_off as u64).to_le_bytes());
+        buf[s2 + 32..s2 + 40].copy_from_slice(&(shstrtab.len() as u64).to_le_bytes());
+
+        buf
+    }
+
+    #[test]
+    fn scoped_rlib_extract_embedded_llvmbc_unpacks_and_allows_local_fallback() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::net::UnixListener;
+
+        let dir = TempDir::new().unwrap();
+        let sysroot_dir = dir.path().join("sysroot");
+        let rustc_sysroot = dir.path().join("rustc_sysroot");
+        let dtlto_dir = dir.path().join("dtlto");
+        std::fs::create_dir_all(sysroot_dir.join("crt")).unwrap();
+        for crt in ["Scrt1.o", "crti.o", "crtbeginS.o", "crtendS.o", "crtn.o"] {
+            std::fs::write(sysroot_dir.join("crt").join(crt), b"\x7fELF\x02\x01\x01\x00").unwrap();
+        }
+        std::fs::create_dir_all(&rustc_sysroot).unwrap();
+        std::fs::create_dir_all(&dtlto_dir).unwrap();
+        let meta = sample_meta(true);
+        std::fs::write(
+            sysroot_dir.join(crate::client::sysroot::SYSROOT_METADATA_REL_PATH),
+            serde_json::to_vec(&meta).unwrap(),
+        )
+        .unwrap();
+
+        let mut bc_payload = crate::worker::bitcode::LLVM_BITCODE_MAGIC.to_vec();
+        bc_payload.extend_from_slice(b"embedded-bitcode-body");
+        let elf_bytes = make_elf64_le_with_llvmbc(&bc_payload);
+        let rlib_bytes = build_test_ar(&[("dep.rcgu.o/", &elf_bytes)]);
+        let rlib_path = dir.path().join("libdep.rlib");
+        std::fs::write(&rlib_path, &rlib_bytes).unwrap();
+        let main_o = dir.path().join("main.o");
+        std::fs::write(&main_o, b"\x7fELF\x02\x01\x01\x00").unwrap();
+
+        let fake_rust_lld = dir.path().join("rust-lld");
+        let inv1_args_file = dir.path().join("inv1_args.txt");
+        let inv2_args_file = dir.path().join("inv2_args.txt");
+        let driver_sentinel = dir.path().join("dtlto_fallback");
+        let fallback_file = dir.path().join("lld_fallback.txt");
+        let fake_helper = dir.path().join("shardc-helper");
+        std::fs::write(&fake_helper, b"#!/bin/sh\nexit 0\n").unwrap();
+
+        std::fs::write(
+            &fake_rust_lld,
+            format!(
+                r#"#!/bin/sh
+set -eu
+is_dtlto=0
+for a in "$@"; do
+  case "$a" in
+    --thinlto-distributor=*) is_dtlto=1 ;;
+  esac
+done
+if [ "$is_dtlto" = "1" ]; then
+  printf '%s\n' "$@" > '{inv1}'
+  printf 'scoped rlib DTLTO fallback' > '{sentinel}'
+  exit 1
+fi
+printf '%s\n' "$@" > '{inv2}'
+exit 0
+"#,
+                inv1 = inv1_args_file.display(),
+                inv2 = inv2_args_file.display(),
+                sentinel = driver_sentinel.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_rust_lld, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let ipc_sock = std::env::temp_dir().join(format!(
+            "mr-test-scoped-emb-ipc-{}.sock",
+            &uuid::Uuid::new_v4().simple().to_string()[..12]
+        ));
+        let _ = std::fs::remove_file(&ipc_sock);
+        let ipc_listener = UnixListener::bind(&ipc_sock).unwrap();
+        let ipc_server = std::thread::spawn(move || {
+            let (mut stream, _) = ipc_listener.accept().unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let req: LldDtltoIpcRequest = serde_json::from_str(line.trim()).unwrap();
+            assert!(
+                matches!(req, LldDtltoIpcRequest::CleanupForFallback { .. }),
+                "expected CleanupForFallback, got {req:?}"
+            );
+            let mut resp = serde_json::to_string(&LldDtltoIpcResponse::ok_empty()).unwrap();
+            resp.push('\n');
+            stream.write_all(resp.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        });
+
+        let code = run_lld_driver_inner(
+            &[
+                "-pie".to_string(),
+                main_o.to_string_lossy().into_owned(),
+                rlib_path.to_string_lossy().into_owned(),
+            ],
+            &fake_rust_lld,
+            &sysroot_dir,
+            &rustc_sysroot,
+            Some(&fallback_file),
+            None,
+            None,
+            None,
+            None,
+            Some(DtltoDriverConfig {
+                ipc_sock: &ipc_sock,
+                dtlto_dir: &dtlto_dir,
+                helper: &fake_helper,
+                fallback_sentinel: Some(&driver_sentinel),
+                transparent_dtlto: false,
+                extract_embedded_llvmbc: true,
+                host_stage: false,
+                mold_bin: None,
+            }),
+        );
+        ipc_server.join().unwrap();
+        let _ = std::fs::remove_file(&ipc_sock);
+
+        assert_eq!(code, 0);
+        assert!(!fallback_file.exists());
+        assert!(
+            !driver_sentinel.exists(),
+            "sentinel must be removed after non-transparent fallback"
+        );
+
+        let inv1: Vec<String> = std::fs::read_to_string(&inv1_args_file)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert!(
+            inv1.iter()
+                .any(|a| a.starts_with("/__shardc__/dtlto/") && a.ends_with(".bc")),
+            "expected extracted .llvmbc staged under /__shardc__/dtlto/: {inv1:?}"
+        );
+        assert!(!inv1.contains(&rlib_path.to_string_lossy().into_owned()));
+
+        let inv2: Vec<String> = std::fs::read_to_string(&inv2_args_file)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert!(!inv2.iter().any(|a| a.starts_with("--thinlto-distributor")));
+        assert!(inv2.contains(&rlib_path.to_string_lossy().into_owned()));
+    }
+
+    #[test]
+    fn dtlto_mold_handoff_writes_payload_suppresses_lld_stderr_and_invokes_mold() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sysroot_dir = dir.path().join("sysroot");
+        let rustc_sysroot = dir.path().join("rustc_sysroot");
+        let dtlto_dir = dir.path().join("dtlto");
+        std::fs::create_dir_all(sysroot_dir.join("crt")).unwrap();
+        for crt in ["Scrt1.o", "crti.o", "crtbeginS.o", "crtendS.o", "crtn.o"] {
+            std::fs::write(sysroot_dir.join("crt").join(crt), b"\x7fELF\x02\x01\x01\x00").unwrap();
+        }
+        std::fs::create_dir_all(&rustc_sysroot).unwrap();
+        std::fs::create_dir_all(&dtlto_dir).unwrap();
+        let meta = sample_meta(true);
+        std::fs::write(
+            sysroot_dir.join(crate::client::sysroot::SYSROOT_METADATA_REL_PATH),
+            serde_json::to_vec(&meta).unwrap(),
+        )
+        .unwrap();
+
+        let main_o = dir.path().join("main.o");
+        let dep_rlib = dir.path().join("libdep.rlib");
+        std::fs::write(&main_o, b"\x7fELF\x02\x01\x01\x00").unwrap();
+        std::fs::write(&dep_rlib, b"rlib").unwrap();
+
+        // 1. Direct distributor unit test: handoff_to_mold writes atomic payload, exits 42, no sentinel.
+        let dist_sock = std::env::temp_dir().join(format!(
+            "mr-test-mold-dist-{}.sock",
+            &uuid::Uuid::new_v4().simple().to_string()[..12]
+        ));
+        let _ = std::fs::remove_file(&dist_sock);
+        let dist_listener = UnixListener::bind(&dist_sock).unwrap();
+        let dist_srv = std::thread::spawn(move || {
+            let (mut s, _) = dist_listener.accept().unwrap();
+            let mut r = BufReader::new(&mut s);
+            let mut line = String::new();
+            r.read_line(&mut line).unwrap();
+            let req: LldDtltoIpcRequest = serde_json::from_str(line.trim()).unwrap();
+            assert!(matches!(req, LldDtltoIpcRequest::Distribute { .. }));
+            let resp = LldDtltoIpcResponse {
+                ok: true,
+                fallback_whole_link: false,
+                error: String::new(),
+                rewritten_args: vec![
+                    "-pie".to_string(),
+                    "/__shardc__/dtlto/prelink/00000_abc.o".to_string(),
+                    "-o".to_string(),
+                    "app".to_string(),
+                ],
+                staged_bitcode_count: 0,
+                staged_native_count: 0,
+                staged_total_bytes: 0,
+                prelink_cache_hit: false,
+                handoff_to_mold: true,
+                resumed_threads: 16,
+            };
+            let mut payload = serde_json::to_string(&resp).unwrap();
+            payload.push('\n');
+            s.write_all(payload.as_bytes()).unwrap();
+            s.flush().unwrap();
+        });
+        let dist_sentinel = dir.path().join("dist_sentinel");
+        let dist_handoff = dir.path().join("dist_handoff.json");
+        assert_eq!(
+            run_dtlto_distributor_inner(
+                &["/abs/out.dist-file.json".to_string()],
+                Some(&dist_sock),
+                Some(&dist_sentinel),
+                Some(&dist_handoff),
+            ),
+            DTLTO_MOLD_HANDOFF_EXIT_CODE
+        );
+        dist_srv.join().unwrap();
+        let _ = std::fs::remove_file(&dist_sock);
+        assert!(
+            !dist_sentinel.exists(),
+            "mold handoff must NOT write fallback sentinel"
+        );
+        let parsed_payload: DtltoMoldHandoffPayload =
+            serde_json::from_slice(&std::fs::read(&dist_handoff).unwrap()).unwrap();
+        assert_eq!(parsed_payload.resumed_threads, 16);
+        assert!(
+            parsed_payload
+                .rewritten_args
+                .contains(&"/__shardc__/dtlto/prelink/00000_abc.o".to_string())
+        );
+
+        // 2. Verify stderr capture drains > MAX_CAPTURED_LLD_STDERR_BYTES without pipe deadlock.
+        let big_stderr_bin = dir.path().join("big_stderr.sh");
+        std::fs::write(
+            &big_stderr_bin,
+            "#!/bin/sh\n/usr/bin/python3 -c 'import sys; sys.stderr.write(\"X\" * (300 * 1024)); sys.stderr.flush()'\nexit 7\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&big_stderr_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (cap_code, cap_bytes) = spawn_lld_with_optional_rsp_with_opts(
+            &big_stderr_bin,
+            &[],
+            &[],
+            dir.path(),
+            meta.flavor,
+            None,
+            None,
+            true,
+        );
+        assert_eq!(cap_code, 7);
+        assert_eq!(cap_bytes.len(), MAX_CAPTURED_LLD_STDERR_BYTES);
+
+        // 3. Full run_lld_driver_inner handoff: rust-lld emits >64 KiB stderr (suppressed!),
+        //    writes handoff payload, exits non-zero, and driver invokes mold with resumed_threads.
+        let ipc_sock = std::env::temp_dir().join(format!(
+            "mr-test-mold-e2e-{}.sock",
+            &uuid::Uuid::new_v4().simple().to_string()[..12]
+        ));
+        let _ = std::fs::remove_file(&ipc_sock);
+        let listener = UnixListener::bind(&ipc_sock).unwrap();
+
+        let dep_rlib_str = dep_rlib.to_string_lossy().into_owned();
+        let main_o_srv = main_o.clone();
+        let lld_seen_handoff_env = dir.path().join("lld_handoff_env.txt");
+        let lld_invocations = dir.path().join("lld_invocations.txt");
+        let mold_args_out = dir.path().join("mold_args.txt");
+        let fake_rust_lld = dir.path().join("rust-lld");
+        let fake_mold = dir.path().join("mold");
+        let fake_helper = dir.path().join("shardc-helper");
+        std::fs::write(&fake_helper, b"#!/bin/sh\nexit 0\n").unwrap();
+
+        std::fs::write(
+            &fake_rust_lld,
+            format!(
+                r#"#!/bin/sh
+set -eu
+printf 'lld\n' >> '{inv}'
+printf '%s\n' "${{SHARDC_LLD_DTLTO_MOLD_HANDOFF_FILE:-}}" > '{env_out}'
+/usr/bin/python3 -c '
+import json, os, socket, sys
+sock = sys.argv[1]
+handoff = os.environ["SHARDC_LLD_DTLTO_MOLD_HANDOFF_FILE"]
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(sock)
+s.sendall((json.dumps({{"kind": "distribute", "dist_file_path": "/__shardc__/emit/out.dist-file.json"}}) + "\n").encode())
+resp = json.loads(s.recv(65536).decode().strip())
+assert resp["ok"] and resp["handoff_to_mold"], resp
+with open(handoff, "w") as f:
+    json.dump({{"rewritten_args": resp["rewritten_args"], "resumed_threads": resp["resumed_threads"]}}, f)
+sys.stderr.write("SUPPRESSED_LLD_ERR " * 6000)
+sys.stderr.flush()
+' '{sock}'
+exit 1
+"#,
+                inv = lld_invocations.display(),
+                env_out = lld_seen_handoff_env.display(),
+                sock = ipc_sock.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_rust_lld, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        std::fs::write(
+            &fake_mold,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexit 0\n",
+                mold_args_out.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_mold, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (mut s1, _) = listener.accept().unwrap();
+            let mut r1 = BufReader::new(&mut s1);
+            let mut l1 = String::new();
+            r1.read_line(&mut l1).unwrap();
+            let req1: LldDtltoIpcRequest = serde_json::from_str(l1.trim()).unwrap();
+            let rewritten = match req1 {
+                LldDtltoIpcRequest::StageInputs {
+                    lld_args,
+                    mold_handoff_capable,
+                    ..
+                } => {
+                    assert!(mold_handoff_capable);
+                    lld_args
+                        .into_iter()
+                        .map(|a| {
+                            if a == dep_rlib_str {
+                                "/__shardc__/dtlto/deadbeef.bc".to_string()
+                            } else {
+                                a
+                            }
+                        })
+                        .collect()
+                }
+                other => panic!("expected StageInputs, got {other:?}"),
+            };
+            let resp1 = LldDtltoIpcResponse {
+                ok: true,
+                fallback_whole_link: false,
+                error: String::new(),
+                rewritten_args: rewritten,
+                staged_bitcode_count: 1,
+                staged_native_count: 0,
+                staged_total_bytes: 64,
+                prelink_cache_hit: false,
+                handoff_to_mold: false,
+                resumed_threads: 0,
+            };
+            let mut p1 = serde_json::to_string(&resp1).unwrap();
+            p1.push('\n');
+            s1.write_all(p1.as_bytes()).unwrap();
+            s1.flush().unwrap();
+
+            let (mut s2, _) = listener.accept().unwrap();
+            let mut r2 = BufReader::new(&mut s2);
+            let mut l2 = String::new();
+            r2.read_line(&mut l2).unwrap();
+            let req2: LldDtltoIpcRequest = serde_json::from_str(l2.trim()).unwrap();
+            assert!(matches!(req2, LldDtltoIpcRequest::Distribute { .. }));
+            let resp2 = LldDtltoIpcResponse {
+                ok: true,
+                fallback_whole_link: false,
+                error: String::new(),
+                rewritten_args: vec![
+                    "-pie".to_string(),
+                    main_o_srv.to_string_lossy().into_owned(),
+                    "/__shardc__/dtlto/prelink/00000_obj.o".to_string(),
+                    "--thinlto-jobs=4".to_string(),
+                    "-o".to_string(),
+                    "app".to_string(),
+                ],
+                staged_bitcode_count: 0,
+                staged_native_count: 0,
+                staged_total_bytes: 0,
+                prelink_cache_hit: false,
+                handoff_to_mold: true,
+                resumed_threads: 12,
+            };
+            let mut p2 = serde_json::to_string(&resp2).unwrap();
+            p2.push('\n');
+            s2.write_all(p2.as_bytes()).unwrap();
+            s2.flush().unwrap();
+        });
+
+        let sentinel = dir.path().join("dtlto_fallback");
+        let fallback_file = dir.path().join("lld_fallback.txt");
+        let code = run_lld_driver_inner(
+            &[
+                "-pie".to_string(),
+                main_o.to_string_lossy().into_owned(),
+                dep_rlib.to_string_lossy().into_owned(),
+                "-o".to_string(),
+                "app".to_string(),
+            ],
+            &fake_rust_lld,
+            &sysroot_dir,
+            &rustc_sysroot,
+            Some(&fallback_file),
+            None,
+            None,
+            Some(2),
+            None,
+            Some(DtltoDriverConfig {
+                ipc_sock: &ipc_sock,
+                dtlto_dir: &dtlto_dir,
+                helper: &fake_helper,
+                fallback_sentinel: Some(&sentinel),
+                transparent_dtlto: true,
+                extract_embedded_llvmbc: true,
+                host_stage: true,
+                mold_bin: Some(&fake_mold),
+            }),
+        );
+        server.join().unwrap();
+        let _ = std::fs::remove_file(&ipc_sock);
+
+        assert_eq!(code, 0);
+        assert!(!sentinel.exists());
+        assert!(!fallback_file.exists());
+        let seen_handoff = std::fs::read_to_string(&lld_seen_handoff_env).unwrap();
+        let seen_handoff = seen_handoff.trim();
+        assert!(
+            !seen_handoff.is_empty(),
+            "ENV_LLD_DTLTO_MOLD_HANDOFF_FILE must be passed to rust-lld"
+        );
+        assert!(
+            !Path::new(seen_handoff).exists(),
+            "handoff file/dir must be cleaned up after handoff"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&lld_invocations)
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+        let mold_args: Vec<String> = std::fs::read_to_string(&mold_args_out)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert!(mold_args.contains(&"/__shardc__/dtlto/prelink/00000_obj.o".to_string()));
+        assert!(mold_args.contains(&"--no-fork".to_string()));
+        assert!(mold_args.contains(&"--threads=12".to_string()));
+        assert!(!mold_args.iter().any(|a| a.contains("thinlto")));
+    }
+
+    #[test]
+    fn dtlto_mold_handoff_falls_back_to_lld_native_if_mold_fails() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sysroot_dir = dir.path().join("sysroot");
+        let rustc_sysroot = dir.path().join("rustc_sysroot");
+        let dtlto_dir = dir.path().join("dtlto");
+        std::fs::create_dir_all(sysroot_dir.join("crt")).unwrap();
+        for crt in ["Scrt1.o", "crti.o", "crtbeginS.o", "crtendS.o", "crtn.o"] {
+            std::fs::write(sysroot_dir.join("crt").join(crt), b"\x7fELF\x02\x01\x01\x00").unwrap();
+        }
+        std::fs::create_dir_all(&rustc_sysroot).unwrap();
+        std::fs::create_dir_all(&dtlto_dir).unwrap();
+        let meta = sample_meta(true);
+        std::fs::write(
+            sysroot_dir.join(crate::client::sysroot::SYSROOT_METADATA_REL_PATH),
+            serde_json::to_vec(&meta).unwrap(),
+        )
+        .unwrap();
+
+        let main_o = dir.path().join("main.o");
+        let dep_rlib = dir.path().join("libdep.rlib");
+        std::fs::write(&main_o, b"\x7fELF\x02\x01\x01\x00").unwrap();
+        std::fs::write(&dep_rlib, b"rlib").unwrap();
+
+        let ipc_sock = std::env::temp_dir().join(format!(
+            "mr-test-mold-fb-{}.sock",
+            &uuid::Uuid::new_v4().simple().to_string()[..12]
+        ));
+        let _ = std::fs::remove_file(&ipc_sock);
+        let listener = UnixListener::bind(&ipc_sock).unwrap();
+
+        let lld_native_args_out = dir.path().join("lld_native_args.txt");
+        let lld_count_out = dir.path().join("lld_count.txt");
+        let mold_count_out = dir.path().join("mold_count.txt");
+        let fake_rust_lld = dir.path().join("rust-lld");
+        let fake_mold = dir.path().join("mold");
+        let fake_helper = dir.path().join("shardc-helper");
+        std::fs::write(&fake_helper, b"#!/bin/sh\nexit 0\n").unwrap();
+
+        std::fs::write(
+            &fake_rust_lld,
+            format!(
+                r#"#!/bin/sh
+set -eu
+printf 'lld\n' >> '{cnt}'
+is_dtlto=0
+for a in "$@"; do
+  case "$a" in
+    --thinlto-distributor=*) is_dtlto=1 ;;
+  esac
+done
+if [ "$is_dtlto" = "1" ]; then
+  /usr/bin/python3 -c '
+import json, os, socket, sys
+sock = sys.argv[1]
+handoff = os.environ["SHARDC_LLD_DTLTO_MOLD_HANDOFF_FILE"]
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(sock)
+s.sendall((json.dumps({{"kind": "distribute", "dist_file_path": "/__shardc__/emit/out.dist-file.json"}}) + "\n").encode())
+resp = json.loads(s.recv(65536).decode().strip())
+with open(handoff, "w") as f:
+    json.dump({{"rewritten_args": resp["rewritten_args"], "resumed_threads": resp["resumed_threads"]}}, f)
+' '{sock}'
+  exit 1
+fi
+printf '%s\n' "$@" > '{native_out}'
+exit 0
+"#,
+                cnt = lld_count_out.display(),
+                sock = ipc_sock.display(),
+                native_out = lld_native_args_out.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_rust_lld, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        std::fs::write(
+            &fake_mold,
+            format!(
+                "#!/bin/sh\nprintf 'mold\\n' >> '{}'\nexit 2\n",
+                mold_count_out.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_mold, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let dep_rlib_str = dep_rlib.to_string_lossy().into_owned();
+        let main_o_str = main_o.to_string_lossy().into_owned();
+        let server = std::thread::spawn(move || {
+            let (mut s1, _) = listener.accept().unwrap();
+            let mut r1 = BufReader::new(&mut s1);
+            let mut l1 = String::new();
+            r1.read_line(&mut l1).unwrap();
+            let req1: LldDtltoIpcRequest = serde_json::from_str(l1.trim()).unwrap();
+            let rewritten = match req1 {
+                LldDtltoIpcRequest::StageInputs {
+                    lld_args,
+                    mold_handoff_capable,
+                    ..
+                } => {
+                    assert!(mold_handoff_capable);
+                    lld_args
+                        .into_iter()
+                        .map(|a| {
+                            if a == dep_rlib_str {
+                                "/__shardc__/dtlto/deadbeef.bc".to_string()
+                            } else {
+                                a
+                            }
+                        })
+                        .collect()
+                }
+                other => panic!("expected StageInputs, got {other:?}"),
+            };
+            let resp1 = LldDtltoIpcResponse {
+                ok: true,
+                fallback_whole_link: false,
+                error: String::new(),
+                rewritten_args: rewritten,
+                staged_bitcode_count: 1,
+                staged_native_count: 0,
+                staged_total_bytes: 64,
+                prelink_cache_hit: false,
+                handoff_to_mold: false,
+                resumed_threads: 0,
+            };
+            let mut p1 = serde_json::to_string(&resp1).unwrap();
+            p1.push('\n');
+            s1.write_all(p1.as_bytes()).unwrap();
+            s1.flush().unwrap();
+
+            let (mut s2, _) = listener.accept().unwrap();
+            let mut r2 = BufReader::new(&mut s2);
+            let mut l2 = String::new();
+            r2.read_line(&mut l2).unwrap();
+            let _req2: LldDtltoIpcRequest = serde_json::from_str(l2.trim()).unwrap();
+            let resp2 = LldDtltoIpcResponse {
+                ok: true,
+                fallback_whole_link: false,
+                error: String::new(),
+                rewritten_args: vec![
+                    "-pie".to_string(),
+                    main_o_str,
+                    "/__shardc__/dtlto/prelink/00000_obj.o".to_string(),
+                    "-o".to_string(),
+                    "app".to_string(),
+                ],
+                staged_bitcode_count: 0,
+                staged_native_count: 0,
+                staged_total_bytes: 0,
+                prelink_cache_hit: false,
+                handoff_to_mold: true,
+                resumed_threads: 8,
+            };
+            let mut p2 = serde_json::to_string(&resp2).unwrap();
+            p2.push('\n');
+            s2.write_all(p2.as_bytes()).unwrap();
+            s2.flush().unwrap();
+        });
+
+        let sentinel = dir.path().join("dtlto_fallback");
+        let fallback_file = dir.path().join("lld_fallback.txt");
+        let code = run_lld_driver_inner(
+            &[
+                "-pie".to_string(),
+                main_o.to_string_lossy().into_owned(),
+                dep_rlib.to_string_lossy().into_owned(),
+                "-o".to_string(),
+                "app".to_string(),
+            ],
+            &fake_rust_lld,
+            &sysroot_dir,
+            &rustc_sysroot,
+            Some(&fallback_file),
+            None,
+            None,
+            Some(2),
+            None,
+            Some(DtltoDriverConfig {
+                ipc_sock: &ipc_sock,
+                dtlto_dir: &dtlto_dir,
+                helper: &fake_helper,
+                fallback_sentinel: Some(&sentinel),
+                transparent_dtlto: true,
+                extract_embedded_llvmbc: true,
+                host_stage: true,
+                mold_bin: Some(&fake_mold),
+            }),
+        );
+        server.join().unwrap();
+        let _ = std::fs::remove_file(&ipc_sock);
+
+        assert_eq!(code, 0);
+        assert!(!sentinel.exists());
+        assert!(!fallback_file.exists());
+        assert_eq!(
+            std::fs::read_to_string(&mold_count_out).unwrap().lines().count(),
+            1
+        );
+        assert_eq!(
+            std::fs::read_to_string(&lld_count_out).unwrap().lines().count(),
+            2
+        );
+        let native_args: Vec<String> = std::fs::read_to_string(&lld_native_args_out)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert!(native_args.contains(&"/__shardc__/dtlto/prelink/00000_obj.o".to_string()));
+        assert!(native_args.contains(&"--threads=8".to_string()));
+        assert!(!native_args.iter().any(|a| a.starts_with("--thinlto-distributor")));
     }
 }

@@ -103,6 +103,8 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "SHARDC_THIN_TARGET_LOCAL_OVERFLOW",
     "SHARDC_THIN_TARGET_MAX_LOCAL_HYDRATE_BYTES",
     "SHARDC_THIN_TARGET_MAX_EXTERNAL_STATIC_BYTES",
+    "SHARDC_THINLTO_SCOPE",
+    "SHARDC_THINLTO_CODEGEN_UNITS",
     "SHARDC_DIRECT_FETCH",
     "SHARDC_BUILD_ID",
     "SHARDC_AUTH_TOKEN",
@@ -1498,7 +1500,7 @@ async fn m1_linker_plugin_lto_remote_link_with_databend_style_flags_thin_target_
     write_file(
         &cfg_path,
         &format!(
-            "[client]\ncoordinator_url = \"{}\"\nthin_target = true\nthin_binaries = \"off\"\nlocal_ac_enabled = false\n",
+            "[client]\ncoordinator_url = \"{}\"\nthin_target = true\nthin_binaries = \"off\"\nthinlto_scope = \"full\"\nlocal_ac_enabled = false\n",
             client_proxy.proxy_url
         ),
     );
@@ -1551,7 +1553,7 @@ async fn m1_linker_plugin_lto_remote_link_with_databend_style_flags_thin_target_
         "expected worker AssignJob for app_bin with ClientVirtualSysroot, got {assigned1:?}"
     );
 
-    let profile1 = ws.path().join("target/shardc/debug");
+    let profile1 = ws.path().join("target/shardc-full/debug");
     let app_bin1 = profile1.join("app_bin");
     assert_is_elf64_executable_0755(&app_bin1);
     assert_eq!(run_binary_stdout(&app_bin1).await, "m1-dtlto-ok:42");
@@ -1701,6 +1703,7 @@ async fn m1_linker_plugin_lto_rejects_worker_without_bundled_rust_lld() {
             max_job_memory_bytes: 0,
             dtlto_clang_backends: Vec::new(),
             supports_binary_delta: false,
+            supports_dtlto_split_debuginfo: false,
         })),
     })
     .await
@@ -1998,6 +2001,7 @@ async fn m1_multitenant_cluster_status_propagates_and_clamps_dtlto_capabilities(
                     max_job_memory_bytes: 0,
                     dtlto_clang_backends,
                     supports_binary_delta: false,
+                    supports_dtlto_split_debuginfo: false,
                 })),
             })
             .await

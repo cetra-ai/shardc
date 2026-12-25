@@ -398,6 +398,39 @@ mod imp {
         }
     }
 
+    pub(super) fn is_confined_dir_empty_nofollow(
+        root_dir: &Path,
+        parts: &[&OsStr],
+    ) -> io::Result<bool> {
+        let dir_fd = open_confined_dir_nofollow(root_dir, parts)?;
+        let raw_dir_fd = dir_fd.into_raw_fd();
+        let dir_ptr = unsafe { libc::fdopendir(raw_dir_fd) };
+        if dir_ptr.is_null() {
+            let err = io::Error::last_os_error();
+            unsafe {
+                libc::close(raw_dir_fd);
+            }
+            return Err(err);
+        }
+        let dir_guard = DirGuard(dir_ptr);
+        loop {
+            unsafe { clear_errno() };
+            let entry = unsafe { libc::readdir(dir_guard.0) };
+            if entry.is_null() {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error().unwrap_or(0) != 0 {
+                    return Err(err);
+                }
+                return Ok(true);
+            }
+            let entry_name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+            let bytes = entry_name.to_bytes();
+            if bytes != b"." && bytes != b".." {
+                return Ok(false);
+            }
+        }
+    }
+
     pub(super) fn remove_dir_all_confined(root_dir: &Path, parts: &[&OsStr]) -> io::Result<()> {
         let (leaf, parents) = parts
             .split_last()
@@ -630,6 +663,68 @@ mod imp {
         Ok(())
     }
 
+    pub(super) fn ensure_confined_dir_all(root_dir: &Path, parts: &[&OsStr]) -> io::Result<()> {
+        let mut dir_fd = open_confined_dir_nofollow(root_dir, &[])?;
+        for seg in parts {
+            let seg_c = os_str_to_cstr(seg)?;
+            loop {
+                let rc = unsafe {
+                    libc::mkdirat(dir_fd.as_raw_fd(), seg_c.as_ptr(), 0o755 as libc::mode_t)
+                };
+                if rc == 0 {
+                    break;
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if err.raw_os_error() == Some(libc::EEXIST) {
+                    break;
+                }
+                return Err(err);
+            }
+            dir_fd = open_with_retry(|| unsafe {
+                libc::openat(
+                    dir_fd.as_raw_fd(),
+                    seg_c.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            })?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn remove_empty_confined_dir(root_dir: &Path, parts: &[&OsStr]) -> io::Result<()> {
+        let (leaf, parents) = parts
+            .split_last()
+            .expect("validated rel_dir has >= 1 component");
+        let parent_fd = match open_confined_dir_nofollow(root_dir, parents) {
+            Ok(fd) => fd,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let leaf_c = os_str_to_cstr(leaf)?;
+        loop {
+            let rc = unsafe {
+                libc::unlinkat(parent_fd.as_raw_fd(), leaf_c.as_ptr(), libc::AT_REMOVEDIR)
+            };
+            if rc == 0 {
+                return Ok(());
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if matches!(
+                err.raw_os_error(),
+                Some(libc::ENOENT | libc::ENOTEMPTY | libc::EEXIST)
+            ) {
+                return Ok(());
+            }
+            return Err(err);
+        }
+    }
+
     pub(super) fn connect_confined_unix_stream(
         root_dir: &Path,
         rel_path: &Path,
@@ -790,6 +885,23 @@ mod imp {
             "unlink_confined_file is only supported on Unix",
         ))
     }
+
+    pub(super) fn ensure_confined_dir_all(_root_dir: &Path, _parts: &[&OsStr]) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "ensure_confined_dir_all is only supported on Unix",
+        ))
+    }
+
+    pub(super) fn remove_empty_confined_dir(
+        _root_dir: &Path,
+        _parts: &[&OsStr],
+    ) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "remove_empty_confined_dir is only supported on Unix",
+        ))
+    }
 }
 
 /// Opens `rel_path` strictly beneath `root_dir` as a directory fd using
@@ -805,6 +917,18 @@ pub fn open_confined_dir_nofollow(
     }
     let parts = validate_rel_components(rel_path)?;
     imp::open_confined_dir_nofollow(root_dir, &parts)
+}
+
+/// Checks whether `rel_path` strictly beneath `root_dir` is an empty directory without following
+/// symlinks at any component (`O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`).
+/// Supports `rel_path == Path::new("")` (checking `root_dir` itself).
+#[cfg(unix)]
+pub fn is_confined_dir_empty_nofollow(root_dir: &Path, rel_path: &Path) -> io::Result<bool> {
+    if rel_path.as_os_str().is_empty() {
+        return imp::is_confined_dir_empty_nofollow(root_dir, &[]);
+    }
+    let parts = validate_rel_components(rel_path)?;
+    imp::is_confined_dir_empty_nofollow(root_dir, &parts)
 }
 
 /// Verifies `src_rel` under `src_root` is a regular file (`open_confined_regular_file`: `O_NOFOLLOW`, `S_IFREG`)
@@ -897,6 +1021,25 @@ pub fn unlink_confined_file(root_dir: &Path, rel_path: &Path) -> io::Result<()> 
     imp::unlink_confined_file(root_dir, &parts)
 }
 
+/// Creates all relative directory components of `rel_dir` under `root_dir` using per-component
+/// `mkdirat` (ignoring `EEXIST`) followed by `openat(O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`
+/// so symlinks or path traversals can never escape `root_dir`.
+/// Rejects empty, absolute, `..`, or `.` components via `validate_rel_components`.
+pub fn ensure_confined_dir_all(root_dir: &Path, rel_dir: &Path) -> io::Result<()> {
+    let parts = validate_rel_components(rel_dir)?;
+    imp::ensure_confined_dir_all(root_dir, &parts)
+}
+
+/// Removes `rel_dir` strictly beneath `root_dir` iff it is an empty directory via
+/// `open_confined_dir_nofollow(root_dir, parents)` + `unlinkat(..., AT_REMOVEDIR)`.
+/// Missing parent or missing leaf (`ENOENT`) and non-empty directory (`ENOTEMPTY` / `EEXIST`)
+/// return `Ok(())`. Symlinks or non-directory leaves (`ELOOP` / `ENOTDIR`) return `Err`.
+/// Rejects empty, absolute, `..`, or `.` components via `validate_rel_components`.
+pub fn remove_empty_confined_dir(root_dir: &Path, rel_dir: &Path) -> io::Result<()> {
+    let parts = validate_rel_components(rel_dir)?;
+    imp::remove_empty_confined_dir(root_dir, &parts)
+}
+
 /// Race-free, symlink-proof Unix Domain Socket connect strictly beneath `root_dir`.
 #[cfg(unix)]
 pub fn connect_confined_unix_stream(
@@ -955,21 +1098,63 @@ pub fn read_confined_string_capped(
 }
 
 /// Streams BLAKE3 hash + exact byte count strictly from an already-opened verified `File` fd
-/// (rewinding to 0 first).
+/// (rewinding to 0 first). Uses parallel `pread` subtree hashing (`blake3::hazmat`) for files
+/// `> 16 MiB`, rayon-parallel BLAKE3 (`update_rayon`) on `2 MiB` chunks for `2..=16 MiB`, and
+/// a `64 KiB` buffer for small files.
 pub fn hash_opened_file_streaming(file: &mut File) -> anyhow::Result<(String, u64)> {
+    const PARALLEL_PREAD_THRESHOLD_BYTES: u64 = 16 * 1024 * 1024;
+    const PARALLEL_HASH_THRESHOLD_BYTES: u64 = 2 * 1024 * 1024;
+    const PARALLEL_HASH_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+
+    let hint_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if hint_len > PARALLEL_PREAD_THRESHOLD_BYTES {
+        let max_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(16);
+        if max_threads > 1 {
+            let hash = crate::binary_delta::hash_file_parallel_pread(file, hint_len, max_threads)?;
+            // Re-verify immutable regular file length after hashing.
+            if file.metadata().map(|m| m.len()).unwrap_or(0) == hint_len {
+                return Ok((hash.to_hex().to_string(), hint_len));
+            }
+        }
+    }
+
     file.seek(io::SeekFrom::Start(0))?;
     let mut hasher = blake3::Hasher::new();
-    let mut buf = vec![0u8; 64 * 1024];
     let mut total_bytes = 0u64;
-    loop {
-        match file.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                hasher.update(&buf[..n]);
-                total_bytes = total_bytes.saturating_add(n as u64);
+
+    if hint_len >= PARALLEL_HASH_THRESHOLD_BYTES {
+        let mut buf = vec![0u8; PARALLEL_HASH_CHUNK_BYTES];
+        loop {
+            let mut filled = 0usize;
+            while filled < buf.len() {
+                match file.read(&mut buf[filled..]) {
+                    Ok(0) => break,
+                    Ok(n) => filled += n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e.into()),
+                }
             }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e.into()),
+            if filled == 0 {
+                break;
+            }
+            hasher.update_rayon(&buf[..filled]);
+            total_bytes = total_bytes.saturating_add(filled as u64);
+        }
+    } else {
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    hasher.update(&buf[..n]);
+                    total_bytes = total_bytes.saturating_add(n as u64);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            }
         }
     }
     Ok((hasher.finalize().to_hex().to_string(), total_bytes))
@@ -1620,5 +1805,100 @@ mod tests {
         assert_eq!(sym_err.kind(), io::ErrorKind::InvalidInput);
         assert_eq!(std::fs::read(&outside_canary).unwrap(), b"untouched");
         assert_no_leftovers(&sub_dir, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_confined_dir_all_and_remove_empty_confined_dir() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::Builder::new()
+            .prefix("sfs-dir-")
+            .tempdir_in("/tmp")
+            .expect("tempdir");
+        let root = dir.path();
+
+        // 1. Nested creation & idempotency.
+        ensure_confined_dir_all(root, Path::new("dwo/app-123")).expect("create nested dir");
+        assert!(root.join("dwo/app-123").is_dir());
+        ensure_confined_dir_all(root, Path::new("dwo/app-123")).expect("idempotent create");
+
+        // 2. Rejects empty, absolute, `.`, and `..` components.
+        for bad in ["", "/abs", ".", "dwo/../escape", "../escape"] {
+            let err_mk = ensure_confined_dir_all(root, Path::new(bad))
+                .expect_err("bad rel_dir must fail ensure_confined_dir_all");
+            assert_eq!(err_mk.kind(), io::ErrorKind::InvalidInput, "bad={bad}");
+            let err_rm = remove_empty_confined_dir(root, Path::new(bad))
+                .expect_err("bad rel_dir must fail remove_empty_confined_dir");
+            assert_eq!(err_rm.kind(), io::ErrorKind::InvalidInput, "bad={bad}");
+        }
+
+        // 3. Rejects symlinks (intermediate and leaf) without escaping.
+        let outside = tempfile::Builder::new()
+            .prefix("sfs-dir-out-")
+            .tempdir_in("/tmp")
+            .expect("outside tempdir");
+        symlink(outside.path(), root.join("sym_parent")).expect("symlink parent");
+        let sym_mk = ensure_confined_dir_all(root, Path::new("sym_parent/sub"))
+            .expect_err("symlink parent must fail ensure_confined_dir_all");
+        assert!(
+            matches!(
+                sym_mk.raw_os_error(),
+                Some(libc::ELOOP) | Some(libc::ENOTDIR)
+            ),
+            "unexpected errno: {sym_mk:?}"
+        );
+        assert!(!outside.path().join("sub").exists());
+
+        symlink(outside.path(), root.join("dwo/sym_leaf")).expect("symlink leaf");
+        let sym_leaf_mk = ensure_confined_dir_all(root, Path::new("dwo/sym_leaf"))
+            .expect_err("symlink leaf must fail ensure_confined_dir_all");
+        assert!(
+            matches!(
+                sym_leaf_mk.raw_os_error(),
+                Some(libc::ELOOP) | Some(libc::ENOTDIR)
+            ),
+            "unexpected errno: {sym_leaf_mk:?}"
+        );
+        let sym_leaf_rm = remove_empty_confined_dir(root, Path::new("dwo/sym_leaf"))
+            .expect_err("symlink leaf must fail remove_empty_confined_dir");
+        assert!(
+            matches!(
+                sym_leaf_rm.raw_os_error(),
+                Some(libc::ELOOP) | Some(libc::ENOTDIR)
+            ),
+            "unexpected errno: {sym_leaf_rm:?}"
+        );
+
+        // 4. Rejects regular file leaf in both helpers.
+        std::fs::write(root.join("dwo/regular.txt"), b"hello").unwrap();
+        let file_mk = ensure_confined_dir_all(root, Path::new("dwo/regular.txt"))
+            .expect_err("regular file leaf must fail ensure_confined_dir_all");
+        assert_eq!(file_mk.raw_os_error(), Some(libc::ENOTDIR));
+        let file_rm = remove_empty_confined_dir(root, Path::new("dwo/regular.txt"))
+            .expect_err("regular file leaf must fail remove_empty_confined_dir");
+        assert_eq!(file_rm.raw_os_error(), Some(libc::ENOTDIR));
+
+        // 5. remove_empty_confined_dir removes empty leaf while leaving non-empty parent intact.
+        remove_empty_confined_dir(root, Path::new("dwo/app-123")).expect("remove empty leaf");
+        assert!(!root.join("dwo/app-123").exists());
+        assert!(root.join("dwo").is_dir());
+
+        // Non-empty parent returns Ok(()) without removing it.
+        remove_empty_confined_dir(root, Path::new("dwo")).expect("non-empty dir returns Ok(())");
+        assert!(root.join("dwo").is_dir());
+        assert!(root.join("dwo/regular.txt").is_file());
+
+        // 6. Missing parent or missing leaf returns Ok(()).
+        remove_empty_confined_dir(root, Path::new("missing/nested/leaf"))
+            .expect("missing parent returns Ok(())");
+        remove_empty_confined_dir(root, Path::new("dwo/does_not_exist"))
+            .expect("missing leaf returns Ok(())");
+
+        // 7. Once parent is emptied, remove_empty_confined_dir removes it too.
+        std::fs::remove_file(root.join("dwo/sym_leaf")).unwrap();
+        std::fs::remove_file(root.join("dwo/regular.txt")).unwrap();
+        remove_empty_confined_dir(root, Path::new("dwo")).expect("remove now-empty parent");
+        assert!(!root.join("dwo").exists());
     }
 }

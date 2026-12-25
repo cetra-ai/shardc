@@ -121,9 +121,13 @@ pub fn request_is_transparent_dtlto(req: &ExecuteRequest) -> bool {
     request_thinlto_mode(req) == crate::proto::ThinLtoMode::TransparentDtlto
 }
 
+pub fn request_is_scoped_rlib_dtlto(req: &ExecuteRequest) -> bool {
+    request_thinlto_mode(req) == crate::proto::ThinLtoMode::ScopedRlibDtlto
+}
+
 pub fn request_requires_dtlto_leader(req: &ExecuteRequest) -> bool {
     req.link_mode == crate::proto::LinkMode::ClientVirtualSysroot as i32
-        && request_is_transparent_dtlto(req)
+        && (request_is_transparent_dtlto(req) || request_is_scoped_rlib_dtlto(req))
 }
 
 fn parse_rustc_major_minor(rustc_release: &str) -> Option<(u32, u32)> {
@@ -994,6 +998,127 @@ pub fn args_request_packed_split_debuginfo(args: &[String]) -> bool {
     packed
 }
 
+/// Returns `true` when `args` (stopping at `"--"`) set `-C`/`--codegen` `split-debuginfo=unpacked`
+/// (or `split_debuginfo=unpacked`, last flag wins, case-insensitive).
+pub fn args_request_unpacked_split_debuginfo(args: &[String]) -> bool {
+    let mut unpacked = false;
+    scan_codegen_flags_until_dashdash(args, |item| {
+        if let ScannedArg::Codegen("split-debuginfo", opt_val) = item {
+            unpacked = opt_val.is_some_and(|v| v.eq_ignore_ascii_case("unpacked"));
+        }
+    });
+    unpacked
+}
+
+/// Extracts the last `--remap-path-prefix` target for `/__shardc__/emit=<target>` (stopping at
+/// `"--"`), skipping values of `-C`/`--codegen` and `is_non_codegen_two_arg_flag` (guarding
+/// `next != "--"`) so flag values cannot spoof `--remap-path-prefix`.
+/// Handles both two-token `["--remap-path-prefix", "/__shardc__/emit=<target>"]` and single-token
+/// `"--remap-path-prefix=/__shardc__/emit=<target>"`. Last matching `/__shardc__/emit=` wins; an
+/// empty target resets the result to `None`.
+pub fn extract_emit_dir_remap_target(args: &[String]) -> Option<String> {
+    let prefix = format!("{}/emit=", crate::proto::CANONICAL_PREFIX);
+    let mut out: Option<String> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            break;
+        }
+        if arg == "--remap-path-prefix" {
+            if let Some(val) = args.get(i + 1)
+                && val != "--"
+            {
+                if let Some(target) = val.strip_prefix(&prefix) {
+                    out = (!target.is_empty()).then(|| target.to_string());
+                }
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--remap-path-prefix=") {
+            if let Some(target) = val.strip_prefix(&prefix) {
+                out = (!target.is_empty()).then(|| target.to_string());
+            }
+            i += 1;
+            continue;
+        }
+        if (arg == "-C" || arg == "--codegen" || is_non_codegen_two_arg_flag(arg))
+            && args.get(i + 1).is_some_and(|next| next != "--")
+        {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Extracts the sanitized per-binary `.dwo` scope directory `<crate_name><extra_filename>` from
+/// `args` (stopping at `"--"`):
+/// - Reads last `--crate-name <v>` / `--crate-name=<v>` using the same two-arg skip loop
+///   (defaults to `"crate"` if absent).
+/// - Reads last `-C`/`--codegen` `extra-filename` (with `_` normalized to `-` by
+///   `scan_codegen_flags_until_dashdash`; `opt_val.unwrap_or("")`, defaults to `""`).
+/// - Returns `None` if the combined `<crate_name><extra_filename>` is empty, equals `"."` or
+///   `".."`, exceeds 255 bytes, or contains `/`, `\`, NUL, ASCII control characters, or
+///   whitespace.
+pub fn extract_dtlto_dwo_scope_dir(args: &[String]) -> Option<String> {
+    let mut crate_name = "crate".to_string();
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            break;
+        }
+        if arg == "--crate-name" {
+            if let Some(val) = args.get(i + 1)
+                && val != "--"
+            {
+                crate_name = val.clone();
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--crate-name=") {
+            crate_name = val.to_string();
+            i += 1;
+            continue;
+        }
+        if (arg == "-C" || arg == "--codegen" || is_non_codegen_two_arg_flag(arg))
+            && args.get(i + 1).is_some_and(|next| next != "--")
+        {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+
+    let mut extra_filename = String::new();
+    scan_codegen_flags_until_dashdash(args, |item| {
+        if let ScannedArg::Codegen("extra-filename", opt_val) = item {
+            extra_filename = opt_val.unwrap_or("").to_string();
+        }
+    });
+
+    let scope = format!("{crate_name}{extra_filename}");
+    if scope.is_empty()
+        || scope == "."
+        || scope == ".."
+        || scope.len() > 255
+        || scope.chars().any(|c| {
+            c == '/' || c == '\\' || c == '\0' || c.is_ascii_control() || c.is_whitespace()
+        })
+    {
+        return None;
+    }
+    Some(scope)
+}
+
 /// Returns `true` when `req` is a Darwin `ClientVirtualSysroot` link invocation requesting
 /// packed split-debuginfo WITH debuginfo enabled (`args_request_packed_split_debuginfo` &&
 /// `args_enable_debuginfo`), requiring a Linux worker with `dsymutil` installed
@@ -1047,6 +1172,32 @@ pub fn args_have_linker_plugin_lto(args: &[String]) -> bool {
         }
     });
     enabled
+}
+
+/// Determines `extract_embedded_llvmbc` for proactively pre-unpacking a compiled `.rlib`
+/// from the crate's normalized `rustc` args (stopping at `"--"`, last-flag-wins):
+/// - `Some(false)` when `-C linker-plugin-lto` is enabled (raw LLVM bitcode members),
+/// - `None` when `-C embed-bitcode=no|off|false|n` is set without `-C linker-plugin-lto`,
+/// - `Some(true)` otherwise (standard embedded `.llvmbc` inside ELF `.o` members).
+pub fn args_rlib_extract_embedded_llvmbc(args: &[String]) -> Option<bool> {
+    let mut linker_plugin_lto = false;
+    let mut embed_bitcode = true;
+    scan_codegen_flags_until_dashdash(args, |item| match item {
+        ScannedArg::Codegen("linker-plugin-lto", v) => {
+            linker_plugin_lto = v.is_none_or(|val| !is_off_value(val));
+        }
+        ScannedArg::Codegen("embed-bitcode", v) => {
+            embed_bitcode = v.is_none_or(|val| !is_off_value(val));
+        }
+        _ => {}
+    });
+    if linker_plugin_lto {
+        Some(false)
+    } else if embed_bitcode {
+        Some(true)
+    } else {
+        None
+    }
 }
 
 /// Returns `true` when the execute request is a `ClientVirtualSysroot` link
@@ -4403,6 +4554,19 @@ mod tests {
         assert!(request_is_transparent_dtlto(&req_dtlto));
         assert!(request_requires_dtlto_leader(&req_dtlto));
 
+        let mut req_scoped = req_default.clone();
+        req_scoped.thinlto_mode = crate::proto::ThinLtoMode::ScopedRlibDtlto as i32;
+        let key_scoped = compute_action_key(&req_scoped);
+        assert_ne!(key_default, key_scoped);
+        assert_ne!(key_dtlto, key_scoped);
+        assert_eq!(
+            request_thinlto_mode(&req_scoped),
+            crate::proto::ThinLtoMode::ScopedRlibDtlto
+        );
+        assert!(!request_is_transparent_dtlto(&req_scoped));
+        assert!(request_is_scoped_rlib_dtlto(&req_scoped));
+        assert!(request_requires_dtlto_leader(&req_scoped));
+
         let mut req_none_link = req_dtlto.clone();
         req_none_link.link_mode = crate::proto::LinkMode::None as i32;
         assert!(!request_requires_dtlto_leader(&req_none_link));
@@ -4631,6 +4795,277 @@ mod tests {
         assert_eq!(
             Some(k_bc),
             compute_bitcode_sharded_action_key(&req_bc_with_base)
+        );
+    }
+
+    #[test]
+    fn args_rlib_extract_embedded_llvmbc_handles_all_spellings_and_last_flag_wins() {
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+
+        // Default (no flags): standard embedded `.llvmbc` in ELF `.o` members.
+        assert_eq!(args_rlib_extract_embedded_llvmbc(&s(&["src/lib.rs"])), Some(true));
+
+        // `-C linker-plugin-lto` / `--codegen linker_plugin_lto=yes` -> raw bitcode members.
+        assert_eq!(
+            args_rlib_extract_embedded_llvmbc(&s(&["-C", "linker-plugin-lto", "src/lib.rs"])),
+            Some(false)
+        );
+        assert_eq!(
+            args_rlib_extract_embedded_llvmbc(&s(&[
+                "--codegen",
+                "linker_plugin_lto=yes",
+                "src/lib.rs"
+            ])),
+            Some(false)
+        );
+        // Even with `-C embed-bitcode=no`, `-C linker-plugin-lto` produces raw bitcode members.
+        assert_eq!(
+            args_rlib_extract_embedded_llvmbc(&s(&[
+                "-C",
+                "embed-bitcode=no",
+                "-Clinker-plugin-lto",
+                "src/lib.rs"
+            ])),
+            Some(false)
+        );
+
+        // `-C embed-bitcode=no|off|false|n` without linker-plugin-lto -> None.
+        assert_eq!(
+            args_rlib_extract_embedded_llvmbc(&s(&["-C", "embed-bitcode=no", "src/lib.rs"])),
+            None
+        );
+        assert_eq!(
+            args_rlib_extract_embedded_llvmbc(&s(&["--codegen=embed_bitcode=off", "src/lib.rs"])),
+            None
+        );
+        assert_eq!(
+            args_rlib_extract_embedded_llvmbc(&s(&["-Cembed-bitcode=FALSE", "src/lib.rs"])),
+            None
+        );
+        assert_eq!(
+            args_rlib_extract_embedded_llvmbc(&s(&["-Cembed_bitcode=n", "src/lib.rs"])),
+            None
+        );
+
+        // Two-arg non-codegen flag (`--cfg`) must not swallow next arg as codegen, or rather
+        // `--cfg -Cembed-bitcode=no` treats `-Cembed-bitcode=no` as `--cfg`'s value? Wait:
+        // scan_codegen_flags_until_dashdash calls on_item(Flag("--cfg")) then skips i+2,
+        // so `-Cembed-bitcode=no` after `--cfg` is ignored as cfg value.
+        assert_eq!(
+            args_rlib_extract_embedded_llvmbc(&s(&[
+                "--cfg",
+                "-Cembed-bitcode=no",
+                "src/lib.rs"
+            ])),
+            Some(true)
+        );
+
+        // `--` stops codegen flag scanning.
+        assert_eq!(
+            args_rlib_extract_embedded_llvmbc(&s(&[
+                "src/lib.rs",
+                "--",
+                "-C",
+                "embed-bitcode=no",
+                "-C",
+                "linker-plugin-lto"
+            ])),
+            Some(true)
+        );
+
+        // Last-flag-wins overrides.
+        assert_eq!(
+            args_rlib_extract_embedded_llvmbc(&s(&[
+                "-C",
+                "embed-bitcode=no",
+                "-C",
+                "embed_bitcode=yes",
+                "src/lib.rs"
+            ])),
+            Some(true)
+        );
+        assert_eq!(
+            args_rlib_extract_embedded_llvmbc(&s(&[
+                "-C",
+                "linker-plugin-lto",
+                "-C",
+                "linker-plugin-lto=no",
+                "src/lib.rs"
+            ])),
+            Some(true)
+        );
+        assert_eq!(
+            args_rlib_extract_embedded_llvmbc(&s(&[
+                "-C",
+                "embed-bitcode=no",
+                "-C",
+                "linker-plugin-lto",
+                "-C",
+                "linker-plugin-lto=off",
+                "src/lib.rs"
+            ])),
+            None
+        );
+    }
+
+    #[test]
+    fn args_request_unpacked_split_debuginfo_handles_spellings_and_last_wins() {
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+
+        assert!(!args_request_unpacked_split_debuginfo(&s(&["src/lib.rs"])));
+        assert!(args_request_unpacked_split_debuginfo(&s(&[
+            "-C",
+            "split-debuginfo=unpacked",
+            "src/lib.rs"
+        ])));
+        assert!(args_request_unpacked_split_debuginfo(&s(&[
+            "--codegen=split_debuginfo=UNPACKED",
+            "src/lib.rs"
+        ])));
+        assert!(args_request_unpacked_split_debuginfo(&s(&[
+            "-Csplit-debuginfo=off",
+            "-C",
+            "split-debuginfo=unpacked",
+            "src/lib.rs"
+        ])));
+        assert!(!args_request_unpacked_split_debuginfo(&s(&[
+            "-C",
+            "split-debuginfo=unpacked",
+            "-C",
+            "split-debuginfo=off",
+            "src/lib.rs"
+        ])));
+        assert!(!args_request_unpacked_split_debuginfo(&s(&[
+            "src/lib.rs",
+            "--",
+            "-C",
+            "split-debuginfo=unpacked"
+        ])));
+    }
+
+    #[test]
+    fn extract_emit_dir_remap_target_handles_forms_spoofing_and_reset() {
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+
+        assert_eq!(
+            extract_emit_dir_remap_target(&s(&[
+                "--remap-path-prefix",
+                "/__shardc__/emit=/ws/target/release/deps",
+                "src/main.rs"
+            ])),
+            Some("/ws/target/release/deps".to_string())
+        );
+        assert_eq!(
+            extract_emit_dir_remap_target(&s(&[
+                "--remap-path-prefix=/__shardc__/emit=/first",
+                "--remap-path-prefix",
+                "/__shardc__/emit=/second",
+                "src/main.rs"
+            ])),
+            Some("/second".to_string())
+        );
+        // Empty target resets result to None.
+        assert_eq!(
+            extract_emit_dir_remap_target(&s(&[
+                "--remap-path-prefix=/__shardc__/emit=/first",
+                "--remap-path-prefix=/__shardc__/emit=",
+                "src/main.rs"
+            ])),
+            None
+        );
+        // Spoofed inside `--cfg` value is ignored; unrelated remaps are ignored.
+        assert_eq!(
+            extract_emit_dir_remap_target(&s(&[
+                "--cfg",
+                "--remap-path-prefix=/__shardc__/emit=/evil",
+                "--remap-path-prefix=/__shardc__/src=/ws",
+                "src/main.rs"
+            ])),
+            None
+        );
+        // Stops at `--`, including `["--remap-path-prefix", "--", ...]`.
+        assert_eq!(
+            extract_emit_dir_remap_target(&s(&[
+                "--remap-path-prefix",
+                "--",
+                "/__shardc__/emit=/after"
+            ])),
+            None
+        );
+        assert_eq!(
+            extract_emit_dir_remap_target(&s(&[
+                "src/main.rs",
+                "--",
+                "--remap-path-prefix=/__shardc__/emit=/after"
+            ])),
+            None
+        );
+    }
+
+    #[test]
+    fn extract_dtlto_dwo_scope_dir_validates_and_combines_crate_and_extra() {
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+
+        assert_eq!(
+            extract_dtlto_dwo_scope_dir(&s(&[
+                "--crate-name",
+                "my_bin",
+                "-C",
+                "extra-filename=-abc123",
+                "src/main.rs"
+            ])),
+            Some("my_bin-abc123".to_string())
+        );
+        assert_eq!(
+            extract_dtlto_dwo_scope_dir(&s(&["--crate-name=app", "src/main.rs"])),
+            Some("app".to_string())
+        );
+        // Defaults to "crate" if `--crate-name` is absent.
+        assert_eq!(
+            extract_dtlto_dwo_scope_dir(&s(&["-Cextra_filename=-123", "src/main.rs"])),
+            Some("crate-123".to_string())
+        );
+        // Bare `-C extra-filename` resets extra-filename to empty.
+        assert_eq!(
+            extract_dtlto_dwo_scope_dir(&s(&[
+                "--crate-name",
+                "app",
+                "-C",
+                "extra-filename=-abc",
+                "-C",
+                "extra-filename",
+                "src/main.rs"
+            ])),
+            Some("app".to_string())
+        );
+        // Spoofed `--cfg --crate-name=evil` is ignored.
+        assert_eq!(
+            extract_dtlto_dwo_scope_dir(&s(&[
+                "--cfg",
+                "--crate-name=evil",
+                "--crate-name",
+                "good",
+                "src/main.rs"
+            ])),
+            Some("good".to_string())
+        );
+        // Rejects unsafe scope names: `/`, `..`, whitespace, > 255 bytes.
+        assert_eq!(
+            extract_dtlto_dwo_scope_dir(&s(&["--crate-name=bad/name"])),
+            None
+        );
+        assert_eq!(
+            extract_dtlto_dwo_scope_dir(&s(&["--crate-name=.."])),
+            None
+        );
+        assert_eq!(
+            extract_dtlto_dwo_scope_dir(&s(&["--crate-name=has space"])),
+            None
+        );
+        let long_name = "a".repeat(256);
+        assert_eq!(
+            extract_dtlto_dwo_scope_dir(&[format!("--crate-name={long_name}")]),
+            None
         );
     }
 }

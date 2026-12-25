@@ -28,8 +28,8 @@ pub const GRPC_HTTP2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Smaller HTTP/2 flow-control windows for WAN links (EWMA RTT >= wan_rtt_threshold_ms)
 /// so large uploads do not queue multi-second bursts of DATA frames ahead of HTTP/2 PING ACKs.
-pub const WAN_HTTP2_STREAM_WINDOW_BYTES: u32 = 512 * 1024; // 512 KiB
-pub const WAN_HTTP2_CONN_WINDOW_BYTES: u32 = 2 * 1024 * 1024; // 2 MiB
+pub const WAN_HTTP2_STREAM_WINDOW_BYTES: u32 = 1024 * 1024; // 1 MiB
+pub const WAN_HTTP2_CONN_WINDOW_BYTES: u32 = 8 * 1024 * 1024; // 8 MiB
 
 /// Redacted secret wrapper so `Config` / `Debug` formatting never leaks cluster tokens.
 #[derive(Clone, Eq)]

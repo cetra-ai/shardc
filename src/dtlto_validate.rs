@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::proto::{ThinLtoBackendTask, ThinLtoBatchSubmit, ThinLtoImportInput};
 
@@ -15,6 +15,23 @@ pub const MAX_DTLTO_SINGLE_INPUT_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
 pub const DTLTO_TASK_TIMEOUT_SECS: u64 = 300;
 pub const DTLTO_MAX_PEER_ATTEMPTS: u32 = 3; // attempt 1 (4 GiB) -> OOM retry 2 (8 GiB) -> OOM retry 3 (16 GiB)
 pub const DTLTO_OBJECT_CACHE_KEY_DOMAIN: &[u8] = b"shardc-dtlto-obj-v1\0";
+pub const MAX_DTLTO_DWO_FILE_NAME_BYTES: usize = 4_096;
+pub const DTLTO_DWO_CACHE_KEY_TAG: &[u8] = b"dwo-file-name-v1\0";
+pub const DTLTO_CANONICAL_INDEX_CACHE_KEY_TAG: &[u8] = b"shardc.dtlto.canonical_index.v1\0";
+pub const RLIB_SPLIT_CACHE_KEY_DOMAIN: &[u8] = b"shardc-rlib-split-v1\0";
+pub const RLIB_SPLIT_MANIFEST_SCHEMA_VERSION: u32 = 7;
+pub const RLIB_SPLIT_MIN_MEMBER_BYTES: u64 = 10 * 1024 * 1024; // 10 MiB
+pub const RLIB_SPLIT_MEDIUM_MEMBER_BYTES: u64 = 20 * 1024 * 1024; // 20 MiB
+pub const RLIB_SPLIT_LARGE_MEMBER_BYTES: u64 = 40 * 1024 * 1024; // 40 MiB
+pub const RLIB_SPLIT_XLARGE_MEMBER_BYTES: u64 = 80 * 1024 * 1024; // 80 MiB
+pub const RLIB_SPLIT_MEGA_MEMBER_BYTES: u64 = 384 * 1024 * 1024; // 384 MiB
+pub const RLIB_SPLIT_WAYS_SMALL: usize = 2;
+pub const RLIB_SPLIT_WAYS_MEDIUM: usize = 4;
+pub const RLIB_SPLIT_WAYS_DEFAULT: usize = 8;
+pub const RLIB_SPLIT_WAYS_XLARGE: usize = 16;
+pub const RLIB_SPLIT_WAYS_MEGA: usize = 32;
+pub const RLIB_SPLIT_MAX_SLICE_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB
+pub const RLIB_SPLIT_MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024 * 1024; // 16 GiB
 
 const MIN_DTLTO_LLVM_MAJOR: u32 = 22;
 const MAX_DTLTO_LLVM_MAJOR: u32 = 1000;
@@ -83,6 +100,48 @@ pub fn validate_dtlto_stage_filename(name: &str) -> Result<(), String> {
     {
         return Err(format!(
             "DTLTO stage filename {name:?} contains disallowed characters"
+        ));
+    }
+    Ok(())
+}
+
+/// Validates an optional DTLTO `-split-dwarf-file` path embedded into `DW_AT_GNU_dwo_name`.
+/// Empty string means Split DWARF is disabled for this job.
+pub fn validate_dtlto_dwo_file_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Ok(());
+    }
+    if name.len() > MAX_DTLTO_DWO_FILE_NAME_BYTES {
+        return Err(format!(
+            "DTLTO dwo_file_name length ({}) exceeds max ({MAX_DTLTO_DWO_FILE_NAME_BYTES})",
+            name.len()
+        ));
+    }
+    if name.starts_with('-') || name.starts_with('@') {
+        return Err(format!(
+            "DTLTO dwo_file_name {name:?} must not start with '-' or '@'"
+        ));
+    }
+    if !name.ends_with(".dwo") {
+        return Err(format!(
+            "DTLTO dwo_file_name {name:?} must end with '.dwo'"
+        ));
+    }
+    if name.bytes().any(|b| b == 0 || b.is_ascii_control())
+        || name.chars().any(char::is_whitespace)
+    {
+        return Err(format!(
+            "DTLTO dwo_file_name {name:?} contains disallowed control or whitespace characters"
+        ));
+    }
+    if name.contains('\\') || name.split('/').any(|seg| seg == "__shardc__") {
+        return Err(format!(
+            "DTLTO dwo_file_name {name:?} contains disallowed backslash or sandbox prefix"
+        ));
+    }
+    if name.split('/').any(|seg| seg == "..") {
+        return Err(format!(
+            "DTLTO dwo_file_name {name:?} must not contain '..' path traversal"
         ));
     }
     Ok(())
@@ -298,6 +357,7 @@ pub fn validate_dtlto_batch_submit(
             &job.index_bc_digest,
             &job.imports,
         )?;
+        validate_dtlto_dwo_file_name(&job.dwo_file_name)?;
         if job.primary_bc_raw_size > MAX_DTLTO_SINGLE_INPUT_BYTES {
             return Err(format!(
                 "DTLTO job {} primary_bc_raw_size ({}) exceeds max ({MAX_DTLTO_SINGLE_INPUT_BYTES})",
@@ -309,6 +369,14 @@ pub fn validate_dtlto_batch_submit(
         {
             return Err(format!(
                 "DTLTO job {} has invalid cluster_affinity_digest",
+                job.job_index
+            ));
+        }
+        if !job.canonical_index_digest.is_empty()
+            && !is_valid_blake3_hex(&job.canonical_index_digest)
+        {
+            return Err(format!(
+                "DTLTO job {} has invalid canonical_index_digest",
                 job.job_index
             ));
         }
@@ -382,6 +450,7 @@ pub fn validate_dtlto_backend_task(task: &ThinLtoBackendTask) -> Result<Vec<Stri
         &task.index_bc_digest,
         &task.imports,
     )?;
+    validate_dtlto_dwo_file_name(&task.dwo_file_name)?;
     if task.s3_download_plans.len() > MAX_DTLTO_UNIQUE_INPUTS_PER_BATCH {
         return Err(format!(
             "DTLTO task s3_download_plans count ({}) exceeds max ({MAX_DTLTO_UNIQUE_INPUTS_PER_BATCH})",
@@ -486,7 +555,12 @@ pub fn compute_dtlto_object_cache_key(
 
     feed_len_prefixed_str(&mut h, &job.primary_bc_name);
     feed_len_prefixed_str(&mut h, &job.primary_bc_digest);
-    feed_len_prefixed_str(&mut h, &job.index_bc_digest);
+    if job.canonical_index_digest.is_empty() {
+        feed_len_prefixed_str(&mut h, &job.index_bc_digest);
+    } else {
+        feed_len_prefixed_bytes(&mut h, DTLTO_CANONICAL_INDEX_CACHE_KEY_TAG);
+        feed_len_prefixed_str(&mut h, &job.canonical_index_digest);
+    }
 
     let sorted_imports: BTreeSet<(&str, &str)> = job
         .imports
@@ -499,7 +573,190 @@ pub fn compute_dtlto_object_cache_key(
         feed_len_prefixed_str(&mut h, imp_digest);
     }
 
+    if !job.dwo_file_name.is_empty() {
+        feed_len_prefixed_bytes(&mut h, DTLTO_DWO_CACHE_KEY_TAG);
+        feed_len_prefixed_str(&mut h, &job.dwo_file_name);
+    }
+
     Ok(h.finalize().to_hex().to_string())
+}
+
+pub fn rlib_split_expected_ways(orig_bitcode_size: u64) -> usize {
+    if orig_bitcode_size >= RLIB_SPLIT_MEGA_MEMBER_BYTES {
+        RLIB_SPLIT_WAYS_MEGA
+    } else if orig_bitcode_size >= RLIB_SPLIT_XLARGE_MEMBER_BYTES {
+        RLIB_SPLIT_WAYS_XLARGE
+    } else if orig_bitcode_size >= RLIB_SPLIT_LARGE_MEMBER_BYTES {
+        RLIB_SPLIT_WAYS_DEFAULT
+    } else if orig_bitcode_size >= RLIB_SPLIT_MEDIUM_MEMBER_BYTES {
+        RLIB_SPLIT_WAYS_MEDIUM
+    } else {
+        RLIB_SPLIT_WAYS_SMALL
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedRlibSplitSlice {
+    pub digest: String,
+    pub raw_size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedRlibSplitManifest {
+    /// Deduplicated slices in deterministic first-appearance order.
+    pub unique_slices: Vec<ValidatedRlibSplitSlice>,
+    /// Sum of `raw_size` across deduplicated slices (stored as `total_slice_bytes` in `rlib_split_cache`).
+    pub unique_slice_bytes: u64,
+    /// Sum of `raw_size` across all member slice entries (bounded by `RLIB_SPLIT_MAX_MANIFEST_BYTES`).
+    pub total_manifest_bytes: u64,
+}
+
+/// Computes the canonical, tenant-scoped Shared-CAS Split-Bitcode Cache key for one `.rlib`.
+///
+/// Rejects empty or `"public"` namespaces, invalid BLAKE3 digests, out-of-range LLVM major
+/// versions, and mismatched manifest schema versions.
+pub fn compute_rlib_split_cache_key(
+    namespace: &str,
+    rlib_digest: &str,
+    extract_embedded_llvmbc: bool,
+    split_llvm_major: u32,
+    split_uniquified: bool,
+    split_manifest_version: u32,
+) -> Result<String, String> {
+    if namespace.is_empty() || namespace == "public" {
+        return Err(format!(
+            "rlib split cache key requires a non-public tenant namespace, got {namespace:?}"
+        ));
+    }
+    if !is_valid_blake3_hex(rlib_digest) {
+        return Err(format!(
+            "invalid rlib_digest {rlib_digest:?}: expected 64 lowercase hex chars"
+        ));
+    }
+    if !(MIN_DTLTO_LLVM_MAJOR..=MAX_DTLTO_LLVM_MAJOR).contains(&split_llvm_major) {
+        return Err(format!(
+            "unsupported split_llvm_major {split_llvm_major}: expected {MIN_DTLTO_LLVM_MAJOR}..={MAX_DTLTO_LLVM_MAJOR}"
+        ));
+    }
+    if split_manifest_version != RLIB_SPLIT_MANIFEST_SCHEMA_VERSION {
+        return Err(format!(
+            "unsupported split_manifest_version {split_manifest_version}: expected {RLIB_SPLIT_MANIFEST_SCHEMA_VERSION}"
+        ));
+    }
+
+    let mut h = blake3::Hasher::new();
+    feed_len_prefixed_bytes(&mut h, RLIB_SPLIT_CACHE_KEY_DOMAIN);
+    feed_len_prefixed_str(&mut h, namespace);
+    feed_len_prefixed_str(&mut h, rlib_digest);
+    h.update(&[u8::from(extract_embedded_llvmbc)]);
+    h.update(&split_llvm_major.to_le_bytes());
+    h.update(&[u8::from(split_uniquified)]);
+    h.update(&split_manifest_version.to_le_bytes());
+    Ok(h.finalize().to_hex().to_string())
+}
+
+/// Validates a sparse giant-`.rlib` split-bitcode manifest and returns deduplicated slices
+/// in first-appearance order alongside deduplicated and total byte sums.
+pub fn validate_rlib_split_manifest(
+    manifest: &crate::proto::RlibSplitManifestProto,
+) -> Result<ValidatedRlibSplitManifest, String> {
+    if manifest.members.is_empty() {
+        return Err("rlib split manifest must contain at least one split member".to_string());
+    }
+
+    let mut seen_members: HashSet<u32> = HashSet::with_capacity(manifest.members.len());
+    let mut seen_slices: HashMap<&str, u64> = HashMap::new();
+    let mut unique_slices: Vec<ValidatedRlibSplitSlice> = Vec::new();
+    let mut unique_slice_bytes: u64 = 0;
+    let mut total_manifest_bytes: u64 = 0;
+    let mut total_slices: usize = 0;
+
+    for member in &manifest.members {
+        if !seen_members.insert(member.member_idx) {
+            return Err(format!(
+                "duplicate member_idx {} in rlib split manifest",
+                member.member_idx
+            ));
+        }
+        if member.orig_bitcode_size < RLIB_SPLIT_MIN_MEMBER_BYTES {
+            return Err(format!(
+                "member {} orig_bitcode_size ({}) is below minimum ({RLIB_SPLIT_MIN_MEMBER_BYTES})",
+                member.member_idx, member.orig_bitcode_size
+            ));
+        }
+        let expected_ways = rlib_split_expected_ways(member.orig_bitcode_size);
+        if member.slices.len() != expected_ways {
+            return Err(format!(
+                "member {} slice count ({}) does not match expected ways ({expected_ways}) for orig_bitcode_size {}",
+                member.member_idx,
+                member.slices.len(),
+                member.orig_bitcode_size
+            ));
+        }
+        total_slices = total_slices
+            .checked_add(member.slices.len())
+            .ok_or_else(|| "rlib split manifest total slice count overflow".to_string())?;
+        if total_slices > crate::proto::MAX_PRESIGNED_RPC_ITEMS {
+            return Err(format!(
+                "rlib split manifest total slice count ({total_slices}) exceeds max ({})",
+                crate::proto::MAX_PRESIGNED_RPC_ITEMS
+            ));
+        }
+
+        for (p, slice) in member.slices.iter().enumerate() {
+            let expected_name = format!("m{}_p{p}.bc", member.member_idx);
+            if slice.file_name != expected_name {
+                return Err(format!(
+                    "member {} slice {p} file_name {:?} does not match expected {expected_name:?}",
+                    member.member_idx, slice.file_name
+                ));
+            }
+            if !is_valid_blake3_hex(&slice.digest) {
+                return Err(format!(
+                    "member {} slice {p} has invalid digest {:?}",
+                    member.member_idx, slice.digest
+                ));
+            }
+            if slice.raw_size == 0 || slice.raw_size > RLIB_SPLIT_MAX_SLICE_BYTES {
+                return Err(format!(
+                    "member {} slice {p} raw_size ({}) out of range 1..={RLIB_SPLIT_MAX_SLICE_BYTES}",
+                    member.member_idx, slice.raw_size
+                ));
+            }
+            total_manifest_bytes = total_manifest_bytes
+                .checked_add(slice.raw_size)
+                .ok_or_else(|| "rlib split manifest total_manifest_bytes overflow".to_string())?;
+            if total_manifest_bytes > RLIB_SPLIT_MAX_MANIFEST_BYTES {
+                return Err(format!(
+                    "rlib split manifest total_manifest_bytes ({total_manifest_bytes}) exceeds max ({RLIB_SPLIT_MAX_MANIFEST_BYTES})"
+                ));
+            }
+
+            if let Some(&prev_size) = seen_slices.get(slice.digest.as_str()) {
+                if prev_size != slice.raw_size {
+                    return Err(format!(
+                        "conflicting raw_size for duplicate slice digest {}: {prev_size} vs {}",
+                        slice.digest, slice.raw_size
+                    ));
+                }
+            } else {
+                seen_slices.insert(slice.digest.as_str(), slice.raw_size);
+                unique_slice_bytes = unique_slice_bytes
+                    .checked_add(slice.raw_size)
+                    .ok_or_else(|| "rlib split manifest unique_slice_bytes overflow".to_string())?;
+                unique_slices.push(ValidatedRlibSplitSlice {
+                    digest: slice.digest.clone(),
+                    raw_size: slice.raw_size,
+                });
+            }
+        }
+    }
+
+    Ok(ValidatedRlibSplitManifest {
+        unique_slices,
+        unique_slice_bytes,
+        total_manifest_bytes,
+    })
 }
 
 #[cfg(test)]
@@ -524,6 +781,8 @@ mod tests {
             }],
             primary_bc_raw_size: 0,
             cluster_affinity_digest: String::new(),
+            dwo_file_name: String::new(),
+            canonical_index_digest: String::new(),
         }
     }
 
@@ -710,6 +969,7 @@ mod tests {
             tenant_id: "legacy".to_string(),
             min_memory_bytes: 0,
             s3_download_plans: Vec::new(),
+            dwo_file_name: String::new(),
         };
         assert!(validate_dtlto_backend_task(&task).is_ok());
     }
@@ -734,6 +994,8 @@ mod tests {
             ],
             primary_bc_raw_size: 0,
             cluster_affinity_digest: String::new(),
+            dwo_file_name: String::new(),
+            canonical_index_digest: String::new(),
         };
         let args = vec![
             "--target=x86_64-unknown-linux-gnu".to_string(),
@@ -919,6 +1181,8 @@ mod tests {
             }],
             primary_bc_raw_size: 0,
             cluster_affinity_digest: String::new(),
+            dwo_file_name: String::new(),
+            canonical_index_digest: String::new(),
         };
         let mut hinted = base.clone();
         hinted.primary_bc_raw_size = 123_456_789;
@@ -1071,6 +1335,7 @@ mod tests {
             tenant_id: "acme".to_string(),
             min_memory_bytes: 0,
             s3_download_plans,
+            dwo_file_name: String::new(),
         };
 
         // Valid pack + standalone plans pass.
@@ -1148,5 +1413,792 @@ mod tests {
             }]))
             .is_err()
         );
+    }
+
+    #[test]
+    fn validate_dtlto_dwo_file_name_accepts_safe_and_rejects_unsafe() {
+        assert!(validate_dtlto_dwo_file_name("").is_ok());
+        assert!(validate_dtlto_dwo_file_name("/abs/path/dwo/app/mod.dwo").is_ok());
+        assert!(validate_dtlto_dwo_file_name("dwo/app_0.dwo").is_ok());
+
+        let exact_max = format!("{}.dwo", "a".repeat(MAX_DTLTO_DWO_FILE_NAME_BYTES - 4));
+        assert_eq!(exact_max.len(), MAX_DTLTO_DWO_FILE_NAME_BYTES);
+        assert!(validate_dtlto_dwo_file_name(&exact_max).is_ok());
+
+        let over_max = format!("{}.dwo", "a".repeat(MAX_DTLTO_DWO_FILE_NAME_BYTES - 3));
+        assert_eq!(over_max.len(), MAX_DTLTO_DWO_FILE_NAME_BYTES + 1);
+
+        for bad in [
+            "-split.dwo",
+            "@rsp.dwo",
+            "/abs/path/mod.o",
+            "/abs/path/mod",
+            "mod.dwo.tmp",
+            "../mod.dwo",
+            "/abs/../mod.dwo",
+            "a/b/..//mod.dwo",
+            "mod\0.dwo",
+            "mod\n.dwo",
+            "mod\x1f.dwo",
+            "mod 1.dwo",
+            "mod\t.dwo",
+            "a\\mod.dwo",
+            "/__shardc__/emit/mod.dwo",
+            "__shardc__/mod.dwo",
+            &over_max,
+        ] {
+            assert!(
+                validate_dtlto_dwo_file_name(bad).is_err(),
+                "expected rejection for dwo_file_name {bad:?}"
+            );
+        }
+
+        // Also verified end-to-end inside validate_dtlto_batch_submit and validate_dtlto_backend_task.
+        let mut ok_job = sample_job(0, 'c');
+        ok_job.dwo_file_name = "/abs/path/dwo/app/mod.dwo".to_string();
+        let ok_submit = ThinLtoBatchSubmit {
+            batch_id: "batch-dwo".to_string(),
+            parent_job_id: "job-dwo".to_string(),
+            llvm_major: 22,
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            common_backend_args: vec!["-O2".to_string()],
+            jobs: vec![ok_job.clone()],
+            input_sizes: Vec::new(),
+        };
+        assert!(validate_dtlto_batch_submit(&ok_submit).is_ok());
+
+        let mut bad_submit = ok_submit;
+        bad_submit.jobs[0].dwo_file_name = "/abs/../escape.dwo".to_string();
+        assert!(validate_dtlto_batch_submit(&bad_submit).is_err());
+
+        let mut task = ThinLtoBackendTask {
+            task_id: "task-dwo".to_string(),
+            batch_id: "batch-dwo".to_string(),
+            parent_job_id: "job-dwo".to_string(),
+            job_index: 0,
+            llvm_major: 22,
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            common_backend_args: vec!["-O2".to_string()],
+            primary_bc_name: "mod0.bc".to_string(),
+            primary_bc_digest: digest('a'),
+            index_bc_name: "mod0.thinlto.bc".to_string(),
+            index_bc_digest: digest('b'),
+            imports: Vec::new(),
+            tenant_id: "acme".to_string(),
+            min_memory_bytes: 0,
+            s3_download_plans: Vec::new(),
+            dwo_file_name: "/abs/path/dwo/app/mod.dwo".to_string(),
+        };
+        assert!(validate_dtlto_backend_task(&task).is_ok());
+        task.dwo_file_name = "/__shardc__/emit/mod.dwo".to_string();
+        assert!(validate_dtlto_backend_task(&task).is_err());
+    }
+
+    #[test]
+    fn compute_dtlto_object_cache_key_binds_dwo_file_name_preserving_empty_parity() {
+        let mut job_empty = sample_job(0, 'c');
+        job_empty.imports.push(ThinLtoImportInput {
+            name: "imp_a.bc".to_string(),
+            digest: digest('d'),
+        });
+        let args = vec![
+            "--target=x86_64-unknown-linux-gnu".to_string(),
+            "-O2".to_string(),
+        ];
+
+        // Compute the exact pre-M2a digest independently (no DTLTO_DWO_CACHE_KEY_TAG).
+        let expected_pre_m2a = {
+            let mut h = blake3::Hasher::new();
+            feed_len_prefixed_bytes(&mut h, DTLTO_OBJECT_CACHE_KEY_DOMAIN);
+            feed_len_prefixed_str(&mut h, "acme");
+            h.update(&22u32.to_le_bytes());
+            feed_len_prefixed_str(&mut h, "x86_64-unknown-linux-gnu");
+            h.update(&(args.len() as u64).to_le_bytes());
+            for a in &args {
+                feed_len_prefixed_str(&mut h, a);
+            }
+            feed_len_prefixed_str(&mut h, &job_empty.primary_bc_name);
+            feed_len_prefixed_str(&mut h, &job_empty.primary_bc_digest);
+            feed_len_prefixed_str(&mut h, &job_empty.index_bc_digest);
+            let sorted: BTreeSet<(&str, &str)> = job_empty
+                .imports
+                .iter()
+                .map(|i| (i.name.as_str(), i.digest.as_str()))
+                .collect();
+            h.update(&(sorted.len() as u64).to_le_bytes());
+            for (n, d) in sorted {
+                feed_len_prefixed_str(&mut h, n);
+                feed_len_prefixed_str(&mut h, d);
+            }
+            h.finalize().to_hex().to_string()
+        };
+
+        let k_empty = compute_dtlto_object_cache_key(
+            "acme",
+            22,
+            "x86_64-unknown-linux-gnu",
+            &args,
+            &job_empty,
+        )
+        .unwrap();
+        assert_eq!(k_empty, expected_pre_m2a);
+
+        let mut job_dwo_a = job_empty.clone();
+        job_dwo_a.dwo_file_name = "/abs/out/dwo/app/mod0.dwo".to_string();
+        let k_dwo_a = compute_dtlto_object_cache_key(
+            "acme",
+            22,
+            "x86_64-unknown-linux-gnu",
+            &args,
+            &job_dwo_a,
+        )
+        .unwrap();
+
+        let mut job_dwo_b = job_empty;
+        job_dwo_b.dwo_file_name = "/abs/out/dwo/app/mod1.dwo".to_string();
+        let k_dwo_b = compute_dtlto_object_cache_key(
+            "acme",
+            22,
+            "x86_64-unknown-linux-gnu",
+            &args,
+            &job_dwo_b,
+        )
+        .unwrap();
+
+        assert_ne!(k_empty, k_dwo_a);
+        assert_ne!(k_empty, k_dwo_b);
+        assert_ne!(k_dwo_a, k_dwo_b);
+    }
+
+    #[test]
+    fn validate_dtlto_batch_submit_canonical_index_digest_bounds() {
+        use crate::proto::DtltoInputSize;
+
+        let make_submit = |canonical_index_digest: String, input_sizes: Vec<DtltoInputSize>| {
+            let mut job = sample_job(0, 'c');
+            job.canonical_index_digest = canonical_index_digest;
+            ThinLtoBatchSubmit {
+                batch_id: "batch-canon".to_string(),
+                parent_job_id: "job-canon".to_string(),
+                llvm_major: 22,
+                target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                common_backend_args: vec!["-O2".to_string()],
+                jobs: vec![job],
+                input_sizes,
+            }
+        };
+
+        // Empty canonical_index_digest accepted.
+        let validated_empty =
+            validate_dtlto_batch_submit(&make_submit(String::new(), Vec::new())).unwrap();
+        assert_eq!(
+            validated_empty.unique_digests,
+            vec![digest('a'), digest('b'), digest('c')]
+        );
+
+        // Valid 64-hex lowercase canonical_index_digest accepted and NOT added to unique_digests
+        // or expected in input_sizes.
+        let canon = digest('e');
+        let sizes = vec![
+            DtltoInputSize {
+                digest: digest('a'),
+                raw_size: 100,
+            },
+            DtltoInputSize {
+                digest: digest('b'),
+                raw_size: 200,
+            },
+            DtltoInputSize {
+                digest: digest('c'),
+                raw_size: 300,
+            },
+        ];
+        let validated_canon = validate_dtlto_batch_submit(&make_submit(canon.clone(), sizes)).unwrap();
+        assert_eq!(
+            validated_canon.unique_digests,
+            vec![digest('a'), digest('b'), digest('c')]
+        );
+        assert!(!validated_canon.unique_digests.contains(&canon));
+
+        // Including canonical_index_digest in input_sizes fails because it is not a batch input.
+        let bad_sizes = vec![
+            DtltoInputSize {
+                digest: digest('a'),
+                raw_size: 100,
+            },
+            DtltoInputSize {
+                digest: digest('b'),
+                raw_size: 200,
+            },
+            DtltoInputSize {
+                digest: digest('c'),
+                raw_size: 300,
+            },
+            DtltoInputSize {
+                digest: canon,
+                raw_size: 400,
+            },
+        ];
+        assert!(
+            validate_dtlto_batch_submit(&make_submit(digest('e'), bad_sizes)).is_err()
+        );
+
+        // Malformed canonical_index_digest (uppercase, wrong length, non-hex) rejected.
+        for bad in [
+            "E".repeat(64),
+            "e".repeat(63),
+            "e".repeat(65),
+            format!("{}g", "e".repeat(63)),
+            "not-hex".to_string(),
+        ] {
+            let err = validate_dtlto_batch_submit(&make_submit(bad.clone(), Vec::new()))
+                .unwrap_err();
+            assert!(
+                err.contains("canonical_index_digest"),
+                "expected canonical_index_digest error for {bad:?}, got {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn compute_dtlto_object_cache_key_canonical_index_invariants() {
+        let mut job_legacy = sample_job(0, 'c');
+        job_legacy.imports.push(ThinLtoImportInput {
+            name: "imp_a.bc".to_string(),
+            digest: digest('d'),
+        });
+        let args = vec![
+            "--target=x86_64-unknown-linux-gnu".to_string(),
+            "-O2".to_string(),
+        ];
+
+        // 1. Legacy parity: empty canonical_index_digest matches exact legacy preimage.
+        let expected_legacy = {
+            let mut h = blake3::Hasher::new();
+            feed_len_prefixed_bytes(&mut h, DTLTO_OBJECT_CACHE_KEY_DOMAIN);
+            feed_len_prefixed_str(&mut h, "acme");
+            h.update(&22u32.to_le_bytes());
+            feed_len_prefixed_str(&mut h, "x86_64-unknown-linux-gnu");
+            h.update(&(args.len() as u64).to_le_bytes());
+            for a in &args {
+                feed_len_prefixed_str(&mut h, a);
+            }
+            feed_len_prefixed_str(&mut h, &job_legacy.primary_bc_name);
+            feed_len_prefixed_str(&mut h, &job_legacy.primary_bc_digest);
+            feed_len_prefixed_str(&mut h, &job_legacy.index_bc_digest);
+            let sorted: BTreeSet<(&str, &str)> = job_legacy
+                .imports
+                .iter()
+                .map(|i| (i.name.as_str(), i.digest.as_str()))
+                .collect();
+            h.update(&(sorted.len() as u64).to_le_bytes());
+            for (n, d) in sorted {
+                feed_len_prefixed_str(&mut h, n);
+                feed_len_prefixed_str(&mut h, d);
+            }
+            h.finalize().to_hex().to_string()
+        };
+        let k_legacy = compute_dtlto_object_cache_key(
+            "acme",
+            22,
+            "x86_64-unknown-linux-gnu",
+            &args,
+            &job_legacy,
+        )
+        .unwrap();
+        assert_eq!(k_legacy, expected_legacy);
+
+        // 2. Invariance: different raw index_bc_digest + index_bc_name, same canonical_index_digest.
+        let mut job_canon_1 = job_legacy.clone();
+        job_canon_1.index_bc_name = "perm1.thinlto.bc".to_string();
+        job_canon_1.index_bc_digest = digest('1');
+        job_canon_1.canonical_index_digest = digest('e');
+
+        let mut job_canon_2 = job_legacy.clone();
+        job_canon_2.index_bc_name = "perm2.thinlto.bc".to_string();
+        job_canon_2.index_bc_digest = digest('2');
+        job_canon_2.canonical_index_digest = digest('e');
+
+        let k_canon_1 = compute_dtlto_object_cache_key(
+            "acme",
+            22,
+            "x86_64-unknown-linux-gnu",
+            &args,
+            &job_canon_1,
+        )
+        .unwrap();
+        let k_canon_2 = compute_dtlto_object_cache_key(
+            "acme",
+            22,
+            "x86_64-unknown-linux-gnu",
+            &args,
+            &job_canon_2,
+        )
+        .unwrap();
+        assert_eq!(k_canon_1, k_canon_2);
+
+        // 3. Domain separation: canonical_index_digest = X differs from empty + index_bc_digest = X.
+        let mut job_raw_x = job_legacy.clone();
+        job_raw_x.index_bc_digest = digest('e');
+        job_raw_x.canonical_index_digest = String::new();
+        let k_raw_x = compute_dtlto_object_cache_key(
+            "acme",
+            22,
+            "x86_64-unknown-linux-gnu",
+            &args,
+            &job_raw_x,
+        )
+        .unwrap();
+        assert_ne!(k_canon_1, k_raw_x);
+
+        // 4. Sensitivity: different canonical_index_digest produces a different cache key.
+        let mut job_canon_diff = job_canon_1;
+        job_canon_diff.canonical_index_digest = digest('f');
+        let k_canon_diff = compute_dtlto_object_cache_key(
+            "acme",
+            22,
+            "x86_64-unknown-linux-gnu",
+            &args,
+            &job_canon_diff,
+        )
+        .unwrap();
+        assert_ne!(k_canon_1, k_canon_diff);
+    }
+
+    #[test]
+    fn rlib_split_cache_key_and_manifest_validation() {
+        use crate::proto::{RlibSplitManifestProto, RlibSplitMemberSpec, RlibSplitSliceSpec};
+
+        let rlib_d = digest('a');
+        let k_base = compute_rlib_split_cache_key(
+            "acme",
+            &rlib_d,
+            true,
+            22,
+            true,
+            RLIB_SPLIT_MANIFEST_SCHEMA_VERSION,
+        )
+        .unwrap();
+        assert!(is_valid_blake3_hex(&k_base));
+        assert_eq!(
+            k_base,
+            compute_rlib_split_cache_key(
+                "acme",
+                &rlib_d,
+                true,
+                22,
+                true,
+                RLIB_SPLIT_MANIFEST_SCHEMA_VERSION,
+            )
+            .unwrap()
+        );
+
+        // Sensitive to every key parameter.
+        assert_ne!(
+            k_base,
+            compute_rlib_split_cache_key(
+                "globex",
+                &rlib_d,
+                true,
+                22,
+                true,
+                RLIB_SPLIT_MANIFEST_SCHEMA_VERSION
+            )
+            .unwrap()
+        );
+        assert_ne!(
+            k_base,
+            compute_rlib_split_cache_key(
+                "acme",
+                &digest('b'),
+                true,
+                22,
+                true,
+                RLIB_SPLIT_MANIFEST_SCHEMA_VERSION
+            )
+            .unwrap()
+        );
+        assert_ne!(
+            k_base,
+            compute_rlib_split_cache_key(
+                "acme",
+                &rlib_d,
+                false,
+                22,
+                true,
+                RLIB_SPLIT_MANIFEST_SCHEMA_VERSION
+            )
+            .unwrap()
+        );
+        assert_ne!(
+            k_base,
+            compute_rlib_split_cache_key(
+                "acme",
+                &rlib_d,
+                true,
+                23,
+                true,
+                RLIB_SPLIT_MANIFEST_SCHEMA_VERSION
+            )
+            .unwrap()
+        );
+        assert_ne!(
+            k_base,
+            compute_rlib_split_cache_key(
+                "acme",
+                &rlib_d,
+                true,
+                22,
+                false,
+                RLIB_SPLIT_MANIFEST_SCHEMA_VERSION
+            )
+            .unwrap()
+        );
+
+        // Rejects invalid namespace, digest, llvm_major, schema version.
+        assert!(
+            compute_rlib_split_cache_key(
+                "",
+                &rlib_d,
+                true,
+                22,
+                true,
+                RLIB_SPLIT_MANIFEST_SCHEMA_VERSION
+            )
+            .is_err()
+        );
+        assert!(
+            compute_rlib_split_cache_key(
+                "public",
+                &rlib_d,
+                true,
+                22,
+                true,
+                RLIB_SPLIT_MANIFEST_SCHEMA_VERSION
+            )
+            .is_err()
+        );
+        assert!(
+            compute_rlib_split_cache_key(
+                "acme",
+                "bad-digest",
+                true,
+                22,
+                true,
+                RLIB_SPLIT_MANIFEST_SCHEMA_VERSION
+            )
+            .is_err()
+        );
+        assert!(
+            compute_rlib_split_cache_key(
+                "acme",
+                &rlib_d,
+                true,
+                21,
+                true,
+                RLIB_SPLIT_MANIFEST_SCHEMA_VERSION
+            )
+            .is_err()
+        );
+        assert!(
+            compute_rlib_split_cache_key(
+                "acme",
+                &rlib_d,
+                true,
+                1001,
+                true,
+                RLIB_SPLIT_MANIFEST_SCHEMA_VERSION
+            )
+            .is_err()
+        );
+        assert!(compute_rlib_split_cache_key("acme", &rlib_d, true, 22, true, 1).is_err());
+        assert!(compute_rlib_split_cache_key("acme", &rlib_d, true, 22, true, 2).is_err());
+        assert!(compute_rlib_split_cache_key("acme", &rlib_d, true, 22, true, 3).is_err());
+        assert!(compute_rlib_split_cache_key("acme", &rlib_d, true, 22, true, 4).is_err());
+        assert!(compute_rlib_split_cache_key("acme", &rlib_d, true, 22, true, 5).is_err());
+        assert!(compute_rlib_split_cache_key("acme", &rlib_d, true, 22, true, 6).is_err());
+        assert!(
+            compute_rlib_split_cache_key(
+                "acme",
+                &rlib_d,
+                true,
+                22,
+                true,
+                RLIB_SPLIT_MANIFEST_SCHEMA_VERSION + 1
+            )
+            .is_err()
+        );
+
+        let slice_digest = |member_idx: u32, p: usize| -> String {
+            blake3::hash(format!("slice-{member_idx}-{p}").as_bytes())
+                .to_hex()
+                .to_string()
+        };
+        let make_member =
+            |member_idx: u32, orig_bitcode_size: u64, ways: usize, slice_size: u64| {
+                RlibSplitMemberSpec {
+                    member_idx,
+                    orig_bitcode_size,
+                    slices: (0..ways)
+                        .map(|p| RlibSplitSliceSpec {
+                            file_name: format!("m{member_idx}_p{p}.bc"),
+                            digest: slice_digest(member_idx, p),
+                            raw_size: slice_size,
+                        })
+                        .collect(),
+                }
+            };
+
+        // Valid 2-way (10 MiB) + 8-way (40 MiB) + 32-way (384 MiB) manifest with shared duplicate slice digest.
+        let mut m_valid = RlibSplitManifestProto {
+            members: vec![
+                make_member(1, RLIB_SPLIT_MIN_MEMBER_BYTES, RLIB_SPLIT_WAYS_SMALL, 12_000_000),
+                make_member(2, RLIB_SPLIT_LARGE_MEMBER_BYTES, RLIB_SPLIT_WAYS_DEFAULT, 16_000_000),
+                make_member(7, RLIB_SPLIT_MEGA_MEMBER_BYTES, RLIB_SPLIT_WAYS_MEGA, 24_000_000),
+            ],
+        };
+        // Share slice (2, 0) into (7, 0) with identical raw_size (16_000_000).
+        m_valid.members[2].slices[0].digest = m_valid.members[1].slices[0].digest.clone();
+        m_valid.members[2].slices[0].raw_size = 16_000_000;
+        let validated = validate_rlib_split_manifest(&m_valid).unwrap();
+        assert_eq!(validated.unique_slices.len(), 2 + 8 + 32 - 1);
+        let expected_total = 2 * 12_000_000 + 8 * 16_000_000 + 16_000_000 + 31 * 24_000_000;
+        assert_eq!(validated.total_manifest_bytes, expected_total);
+        assert_eq!(validated.unique_slice_bytes, expected_total - 16_000_000);
+
+        // Rejects empty members.
+        assert!(validate_rlib_split_manifest(&RlibSplitManifestProto { members: vec![] }).is_err());
+
+        // Rejects duplicate member_idx.
+        assert!(
+            validate_rlib_split_manifest(&RlibSplitManifestProto {
+                members: vec![
+                    make_member(1, RLIB_SPLIT_MIN_MEMBER_BYTES, RLIB_SPLIT_WAYS_SMALL, 1024),
+                    make_member(1, RLIB_SPLIT_MIN_MEMBER_BYTES, RLIB_SPLIT_WAYS_SMALL, 1024),
+                ],
+            })
+            .is_err()
+        );
+
+        // Rejects orig_bitcode_size < 10 MiB.
+        assert!(
+            validate_rlib_split_manifest(&RlibSplitManifestProto {
+                members: vec![make_member(
+                    0,
+                    RLIB_SPLIT_MIN_MEMBER_BYTES - 1,
+                    RLIB_SPLIT_WAYS_SMALL,
+                    1024
+                )],
+            })
+            .is_err()
+        );
+
+        // Rejects wrong slice count for size across tiers (10..20, 20..40, 40..80, 80..384, >= 384 MiB).
+        assert!(
+            validate_rlib_split_manifest(&RlibSplitManifestProto {
+                members: vec![make_member(0, 32 * 1024 * 1024, 8, 1024)],
+            })
+            .is_err()
+        );
+        assert!(
+            validate_rlib_split_manifest(&RlibSplitManifestProto {
+                members: vec![make_member(0, 400 * 1024 * 1024, 8, 1024)],
+            })
+            .is_err()
+        );
+        assert!(
+            validate_rlib_split_manifest(&RlibSplitManifestProto {
+                members: vec![make_member(0, 200 * 1024 * 1024, 8, 1024)],
+            })
+            .is_err()
+        );
+        assert!(
+            validate_rlib_split_manifest(&RlibSplitManifestProto {
+                members: vec![make_member(0, RLIB_SPLIT_LARGE_MEMBER_BYTES, 4, 1024)],
+            })
+            .is_err()
+        );
+
+        // Rejects wrong slice filename.
+        let mut bad_name = RlibSplitManifestProto {
+            members: vec![make_member(0, RLIB_SPLIT_MEDIUM_MEMBER_BYTES, RLIB_SPLIT_WAYS_MEDIUM, 1024)],
+        };
+        bad_name.members[0].slices[0].file_name = "m0_p1.bc".to_string();
+        assert!(validate_rlib_split_manifest(&bad_name).is_err());
+        bad_name.members[0].slices[0].file_name = "bad.bc".to_string();
+        assert!(validate_rlib_split_manifest(&bad_name).is_err());
+
+        // Rejects invalid slice digest.
+        let mut bad_slice_digest = RlibSplitManifestProto {
+            members: vec![make_member(0, RLIB_SPLIT_MEDIUM_MEMBER_BYTES, RLIB_SPLIT_WAYS_MEDIUM, 1024)],
+        };
+        bad_slice_digest.members[0].slices[3].digest = "A".repeat(64);
+        assert!(validate_rlib_split_manifest(&bad_slice_digest).is_err());
+
+        // Rejects raw_size == 0 and raw_size > 1 GiB.
+        let mut zero_size = RlibSplitManifestProto {
+            members: vec![make_member(0, RLIB_SPLIT_MEDIUM_MEMBER_BYTES, RLIB_SPLIT_WAYS_MEDIUM, 1024)],
+        };
+        zero_size.members[0].slices[2].raw_size = 0;
+        assert!(validate_rlib_split_manifest(&zero_size).is_err());
+
+        let mut huge_slice = RlibSplitManifestProto {
+            members: vec![make_member(0, RLIB_SPLIT_MEDIUM_MEMBER_BYTES, RLIB_SPLIT_WAYS_MEDIUM, 1024)],
+        };
+        huge_slice.members[0].slices[2].raw_size = RLIB_SPLIT_MAX_SLICE_BYTES + 1;
+        assert!(validate_rlib_split_manifest(&huge_slice).is_err());
+
+        // Rejects conflicting raw_size for duplicate slice_digest.
+        let mut conflicting_dup = RlibSplitManifestProto {
+            members: vec![make_member(0, RLIB_SPLIT_MEDIUM_MEMBER_BYTES, RLIB_SPLIT_WAYS_MEDIUM, 1024)],
+        };
+        conflicting_dup.members[0].slices[1].digest =
+            conflicting_dup.members[0].slices[0].digest.clone();
+        conflicting_dup.members[0].slices[1].raw_size = 2048;
+        assert!(validate_rlib_split_manifest(&conflicting_dup).is_err());
+
+        // Rejects total slices > 256 (33 * 8 = 264 > 256; 32 * 8 = 256 passes).
+        let ok_256 = RlibSplitManifestProto {
+            members: (0..32u32)
+                .map(|idx| make_member(idx, RLIB_SPLIT_LARGE_MEMBER_BYTES, 8, 1024))
+                .collect(),
+        };
+        assert_eq!(validate_rlib_split_manifest(&ok_256).unwrap().unique_slices.len(), 256);
+
+        let too_many_slices = RlibSplitManifestProto {
+            members: (0..33u32)
+                .map(|idx| make_member(idx, RLIB_SPLIT_LARGE_MEMBER_BYTES, 8, 1024))
+                .collect(),
+        };
+        assert!(validate_rlib_split_manifest(&too_many_slices).is_err());
+
+        // Rejects total manifest bytes > 16 GiB (e.g. 16 slices of 1 GiB + 2 slices of 1B > 16 GiB).
+        let m_16gib = RlibSplitManifestProto {
+            members: vec![make_member(
+                0,
+                RLIB_SPLIT_XLARGE_MEMBER_BYTES,
+                RLIB_SPLIT_WAYS_XLARGE,
+                RLIB_SPLIT_MAX_SLICE_BYTES,
+            )],
+        };
+        assert_eq!(
+            validate_rlib_split_manifest(&m_16gib).unwrap().total_manifest_bytes,
+            RLIB_SPLIT_MAX_MANIFEST_BYTES
+        );
+        let m_over_16gib = RlibSplitManifestProto {
+            members: vec![
+                make_member(
+                    0,
+                    RLIB_SPLIT_XLARGE_MEMBER_BYTES,
+                    RLIB_SPLIT_WAYS_XLARGE,
+                    RLIB_SPLIT_MAX_SLICE_BYTES,
+                ),
+                make_member(1, RLIB_SPLIT_MIN_MEMBER_BYTES, RLIB_SPLIT_WAYS_SMALL, 1),
+            ],
+        };
+        assert!(validate_rlib_split_manifest(&m_over_16gib).is_err());
+    }
+
+    #[test]
+    fn rlib_split_expected_ways_tiers() {
+        let mib = 1024 * 1024;
+        assert_eq!(rlib_split_expected_ways(10 * mib), 2);
+        assert_eq!(rlib_split_expected_ways(20 * mib - 1), 2);
+        assert_eq!(rlib_split_expected_ways(20 * mib), 4);
+        assert_eq!(rlib_split_expected_ways(40 * mib - 1), 4);
+        assert_eq!(rlib_split_expected_ways(40 * mib), 8);
+        assert_eq!(rlib_split_expected_ways(80 * mib - 1), 8);
+        assert_eq!(rlib_split_expected_ways(80 * mib), 16);
+        assert_eq!(rlib_split_expected_ways(384 * mib - 1), 16);
+        assert_eq!(rlib_split_expected_ways(384 * mib), 32);
+        assert_eq!(rlib_split_expected_ways(587 * mib), 32);
+
+        let below_min = crate::proto::RlibSplitManifestProto {
+            members: vec![crate::proto::RlibSplitMemberSpec {
+                member_idx: 0,
+                orig_bitcode_size: 10 * mib - 1,
+                slices: (0..2)
+                    .map(|p| crate::proto::RlibSplitSliceSpec {
+                        file_name: format!("m0_p{p}.bc"),
+                        digest: blake3::hash(format!("s-{p}").as_bytes())
+                            .to_hex()
+                            .to_string(),
+                        raw_size: 1024,
+                    })
+                    .collect(),
+            }],
+        };
+        assert!(validate_rlib_split_manifest(&below_min).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rlib_split_worker_constant_parity() {
+        assert_eq!(
+            RLIB_SPLIT_MIN_MEMBER_BYTES,
+            crate::worker::rlib_unpack::GIANT_BITCODE_SPLIT_THRESHOLD_BYTES
+        );
+        assert_eq!(
+            RLIB_SPLIT_MEDIUM_MEMBER_BYTES,
+            crate::worker::rlib_unpack::MEDIUM_BITCODE_SPLIT_THRESHOLD_BYTES
+        );
+        assert_eq!(
+            RLIB_SPLIT_LARGE_MEMBER_BYTES,
+            crate::worker::rlib_unpack::LARGE_BITCODE_SPLIT_THRESHOLD_BYTES
+        );
+        assert_eq!(
+            RLIB_SPLIT_XLARGE_MEMBER_BYTES,
+            crate::worker::rlib_unpack::XLARGE_BITCODE_SPLIT_THRESHOLD_BYTES
+        );
+        assert_eq!(
+            RLIB_SPLIT_MEGA_MEMBER_BYTES,
+            crate::worker::rlib_unpack::MEGA_BITCODE_SPLIT_THRESHOLD_BYTES
+        );
+        assert_eq!(
+            RLIB_SPLIT_WAYS_SMALL,
+            crate::worker::rlib_unpack::SMALL_BITCODE_SPLIT_WAYS
+        );
+        assert_eq!(
+            RLIB_SPLIT_WAYS_MEDIUM,
+            crate::worker::rlib_unpack::MEDIUM_BITCODE_SPLIT_WAYS
+        );
+        assert_eq!(
+            RLIB_SPLIT_WAYS_DEFAULT,
+            crate::worker::rlib_unpack::GIANT_BITCODE_SPLIT_WAYS
+        );
+        assert_eq!(
+            RLIB_SPLIT_WAYS_XLARGE,
+            crate::worker::rlib_unpack::XLARGE_BITCODE_SPLIT_WAYS
+        );
+        assert_eq!(
+            RLIB_SPLIT_WAYS_MEGA,
+            crate::worker::rlib_unpack::MEGA_BITCODE_SPLIT_WAYS
+        );
+        for sz in [
+            RLIB_SPLIT_MIN_MEMBER_BYTES,
+            RLIB_SPLIT_MEDIUM_MEMBER_BYTES - 1,
+            RLIB_SPLIT_MEDIUM_MEMBER_BYTES,
+            RLIB_SPLIT_LARGE_MEMBER_BYTES - 1,
+            RLIB_SPLIT_LARGE_MEMBER_BYTES,
+            RLIB_SPLIT_XLARGE_MEMBER_BYTES - 1,
+            RLIB_SPLIT_XLARGE_MEMBER_BYTES,
+            RLIB_SPLIT_MEGA_MEMBER_BYTES - 1,
+            RLIB_SPLIT_MEGA_MEMBER_BYTES,
+            RLIB_SPLIT_MEGA_MEMBER_BYTES + 1,
+        ] {
+            assert_eq!(
+                rlib_split_expected_ways(sz),
+                crate::worker::rlib_unpack::giant_bitcode_split_ways(sz)
+            );
+        }
+        assert_eq!(
+            RLIB_SPLIT_MAX_SLICE_BYTES,
+            crate::worker::bitcode::MAX_BITCODE_OBJECT_BYTES as u64
+        );
+        assert_eq!(
+            RLIB_SPLIT_MAX_MANIFEST_BYTES,
+            crate::worker::rlib_unpack::DEFAULT_MAX_DTLTO_STAGED_BYTES
+        );
+        assert_eq!(MIN_DTLTO_LLVM_MAJOR, crate::worker::clang::MIN_DTLTO_CLANG_MAJOR);
     }
 }

@@ -1,14 +1,17 @@
-use std::collections::HashSet;
-use std::io::ErrorKind;
+use std::collections::{HashMap, HashSet};
+use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
 
 use crate::coordinator::validate::{
-    SUPPORTED_REMOTE_C_LANGUAGES, SUPPORTED_REMOTE_C_TARGETS, clang_cpp_output_language,
-    supported_remote_c_languages_for_target, validate_c_msvc_compat_version,
+    MAX_REMOTE_C_PREPROCESSED_BYTES, SUPPORTED_REMOTE_C_LANGUAGES, SUPPORTED_REMOTE_C_TARGETS,
+    clang_cpp_output_language, find_trusted_x86_intrin_splice_directive,
+    supported_remote_c_languages_for_target, validate_c_compile_flags,
+    validate_c_msvc_compat_version,
 };
 use crate::path_leak::{PathLeakNeedles, scan_bytes_for_canonical_path_leaks};
 use crate::proto::{
@@ -450,8 +453,8 @@ pub(crate) fn discover_dtlto_clang_backends_in_dirs(
     let mut seen_majors = HashSet::new();
     let mut discovered = Vec::new();
 
-    for &name in names {
-        for &dir in dirs {
+    for &dir in dirs {
+        for &name in names {
             let candidate = dir.join(name);
             if !is_executable_file(&candidate) {
                 continue;
@@ -495,18 +498,75 @@ pub(crate) fn discover_dtlto_clang_backends_in_dirs(
     discovered
 }
 
-/// Discovers DTLTO-capable `clang-22+` backends in `DEFAULT_CLANG_DIRS` using
-/// `DEFAULT_DTLTO_CLANG_NAMES`, sorted by `llvm_major` ascending.
-pub fn discover_dtlto_clang_backends() -> Vec<DiscoveredDtltoClang> {
-    let dirs: Vec<&Path> = DEFAULT_CLANG_DIRS.iter().map(Path::new).collect();
-    discover_dtlto_clang_backends_in_dirs(&dirs, DEFAULT_DTLTO_CLANG_NAMES)
+pub const ENV_SHARDC_DTLTO_CLANG_DIR: &str = "SHARDC_DTLTO_CLANG_DIR";
+pub(crate) const DEFAULT_DTLTO_LLVM_DIRS: &[&str] = &[
+    "/opt/shardc-llvm-25/bin",
+    "/opt/shardc-llvm-24/bin",
+    "/opt/shardc-llvm-23/bin",
+    "/opt/shardc-llvm-22/bin",
+];
+
+/// Returns ordered DTLTO `clang` search directories:
+/// 1. Any non-empty entries from `SHARDC_DTLTO_CLANG_DIR` (colon/path-list separated),
+/// 2. `/opt/shardc-llvm-{25,24,23,22}/bin` (PGO+BOLT toolchain installs),
+/// 3. `DEFAULT_CLANG_DIRS` (`/usr/bin`, `/usr/local/bin`).
+pub(crate) fn dtlto_clang_search_dirs_with_env(
+    env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(raw) = env(ENV_SHARDC_DTLTO_CLANG_DIR) {
+        for p in std::env::split_paths(&raw) {
+            if !p.as_os_str().is_empty() && !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        }
+    }
+    for &d in DEFAULT_DTLTO_LLVM_DIRS {
+        let p = PathBuf::from(d);
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    }
+    for &d in DEFAULT_CLANG_DIRS {
+        let p = PathBuf::from(d);
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    }
+    dirs
 }
+
+/// Discovers DTLTO-capable `clang-22+` backends in `SHARDC_DTLTO_CLANG_DIR`,
+/// `/opt/shardc-llvm-*/bin`, and `DEFAULT_CLANG_DIRS` using `DEFAULT_DTLTO_CLANG_NAMES`,
+/// sorted by `llvm_major` ascending.
+pub fn discover_dtlto_clang_backends() -> Vec<DiscoveredDtltoClang> {
+    let dirs = dtlto_clang_search_dirs_with_env(&|k| std::env::var_os(k));
+    let dir_refs: Vec<&Path> = dirs.iter().map(PathBuf::as_path).collect();
+    discover_dtlto_clang_backends_in_dirs(&dir_refs, DEFAULT_DTLTO_CLANG_NAMES)
+}
+
+pub const ENV_SHARDC_BC_SPLIT_BIN: &str = "SHARDC_BC_SPLIT_BIN";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LlvmSplitTools {
     pub llvm_major: u32,
     pub llvm_split_bin: PathBuf,
     pub opt_bin: PathBuf,
+    /// Optional path to `libLLVM.so.<major>*` / `libLLVM-<major>.so` used by the isolated
+    /// `__internal-uniquify-bc` subprocess to suffix `internal`/`private` definitions before
+    /// `llvm-split` so promoted locals never collide across crates or CGUs.
+    pub libllvm_path: Option<PathBuf>,
+    /// Optional fused C++ `shardc-bc-split-{major}` helper that performs uniquify + split +
+    /// dead-metadata pruning + ThinLTO summary emission in a single process.
+    pub fused_split_bin: Option<PathBuf>,
+}
+
+impl LlvmSplitTools {
+    /// Returns `true` when giant bitcode splitting can uniquify internal/private symbols
+    /// (via either the fused `shardc-bc-split` binary or `libLLVM` `__internal-uniquify-bc`).
+    pub fn supports_uniquified_split(&self) -> bool {
+        self.llvm_major > 0 && (self.fused_split_bin.is_some() || self.libllvm_path.is_some())
+    }
 }
 
 /// Parses an LLVM tool `--version` banner (e.g. `LLVM version 23.1.4`, multi-line
@@ -568,22 +628,92 @@ fn probe_llvm_tool_major_version(bin: &Path) -> Option<u32> {
 
 fn dir_has_llvm_major_segment(dir: &Path, llvm_major: u32) -> bool {
     let target_seg = format!("llvm-{llvm_major}");
-    dir.components()
-        .any(|c| c.as_os_str() == target_seg.as_str())
+    let shardc_seg = format!("shardc-llvm-{llvm_major}");
+    dir.components().any(|c| {
+        let s = c.as_os_str();
+        s == target_seg.as_str() || s == shardc_seg.as_str()
+    })
+}
+
+fn find_libllvm_in_dir(dir: &Path, llvm_major: u32) -> Option<PathBuf> {
+    let exact_candidates = [
+        format!("libLLVM-{llvm_major}.so"),
+        format!("libLLVM-{llvm_major}.so.1"),
+        format!("libLLVM.so.{llvm_major}"),
+        format!("libLLVM.so.{llvm_major}.1"),
+    ];
+    for name in &exact_candidates {
+        let p = dir.join(name);
+        if std::fs::metadata(&p).is_ok_and(|m| m.is_file()) {
+            return Some(p);
+        }
+    }
+    let prefix_a = format!("libLLVM.so.{llvm_major}.");
+    let prefix_b = format!("libLLVM-{llvm_major}.so.");
+    let mut matches: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let file_name = entry.file_name();
+            let s = file_name.to_str()?;
+            if (s.starts_with(&prefix_a) || s.starts_with(&prefix_b))
+                && std::fs::metadata(entry.path()).is_ok_and(|m| m.is_file())
+            {
+                Some(entry.path())
+            } else {
+                None
+            }
+        })
+        .collect();
+    matches.sort();
+    matches.into_iter().next()
+}
+
+fn discover_libllvm_for_tool(
+    llvm_major: u32,
+    llvm_split_bin: &Path,
+    extra_lib_dirs: &[&Path],
+) -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::with_capacity(2 + extra_lib_dirs.len());
+    if let Ok(canon) = std::fs::canonicalize(llvm_split_bin)
+        && let Some(parent) = canon.parent().and_then(|p| p.parent())
+    {
+        dirs.push(parent.join("lib"));
+    }
+    if let Some(parent) = llvm_split_bin.parent().and_then(|p| p.parent()) {
+        dirs.push(parent.join("lib"));
+    }
+    for &d in extra_lib_dirs {
+        dirs.push(d.to_path_buf());
+    }
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    for dir in dirs {
+        if !seen.insert(dir.clone()) {
+            continue;
+        }
+        if let Some(found) = find_libllvm_in_dir(&dir, llvm_major) {
+            return Some(found);
+        }
+    }
+    None
 }
 
 fn check_split_tools_dir(
     dir: &Path,
     llvm_major: u32,
     allow_unversioned_probe: bool,
+    extra_lib_dirs: &[&Path],
 ) -> Option<LlvmSplitTools> {
     let split_versioned = dir.join(format!("llvm-split-{llvm_major}"));
     let opt_versioned = dir.join(format!("opt-{llvm_major}"));
     if is_executable_file(&split_versioned) && is_executable_file(&opt_versioned) {
+        let libllvm_path = discover_libllvm_for_tool(llvm_major, &split_versioned, extra_lib_dirs);
         return Some(LlvmSplitTools {
             llvm_major,
             llvm_split_bin: split_versioned,
             opt_bin: opt_versioned,
+            libllvm_path,
+            fused_split_bin: None,
         });
     }
 
@@ -597,11 +727,87 @@ fn check_split_tools_dir(
                 || (probe_llvm_tool_major_version(&split_unversioned) == Some(llvm_major)
                     && probe_llvm_tool_major_version(&opt_unversioned) == Some(llvm_major)))
         {
+            let libllvm_path =
+                discover_libllvm_for_tool(llvm_major, &split_unversioned, extra_lib_dirs);
             return Some(LlvmSplitTools {
                 llvm_major,
                 llvm_split_bin: split_unversioned,
                 opt_bin: opt_unversioned,
+                libllvm_path,
+                fused_split_bin: None,
             });
+        }
+    }
+
+    None
+}
+
+fn discover_fused_split_bin(
+    llvm_major: u32,
+    llvm_split_bin: &Path,
+    exe_dir: Option<&Path>,
+    system_dirs: &[&Path],
+    path_env: Option<&std::ffi::OsStr>,
+    env_override: Option<&Path>,
+) -> Option<PathBuf> {
+    let mut seen_cands: HashSet<PathBuf> = HashSet::new();
+    let mut check_cand = |cand: &Path| -> Option<PathBuf> {
+        if !seen_cands.insert(cand.to_path_buf()) {
+            return None;
+        }
+        if is_executable_file(cand) && probe_llvm_tool_major_version(cand) == Some(llvm_major) {
+            Some(cand.to_path_buf())
+        } else {
+            None
+        }
+    };
+
+    if let Some(p) = env_override.filter(|p| !p.as_os_str().is_empty())
+        && let Some(found) = check_cand(p)
+    {
+        return Some(found);
+    }
+
+    let versioned_name = format!("shardc-bc-split-{llvm_major}");
+    if let Some(dir) = exe_dir.filter(|p| !p.as_os_str().is_empty())
+        && let Some(found) = check_cand(&dir.join(&versioned_name))
+    {
+        return Some(found);
+    }
+
+    let mut check_dir = |dir: &Path, allow_unversioned_in_llvm_dir: bool| -> Option<PathBuf> {
+        if let Some(found) = check_cand(&dir.join(&versioned_name)) {
+            return Some(found);
+        }
+        if allow_unversioned_in_llvm_dir && dir_has_llvm_major_segment(dir, llvm_major) {
+            return check_cand(&dir.join("shardc-bc-split"));
+        }
+        None
+    };
+
+    if let Some(parent) = llvm_split_bin.parent().filter(|p| !p.as_os_str().is_empty())
+        && let Some(found) = check_dir(parent, true)
+    {
+        return Some(found);
+    }
+    if let Ok(canon) = std::fs::canonicalize(llvm_split_bin)
+        && let Some(parent) = canon.parent().filter(|p| !p.as_os_str().is_empty())
+        && let Some(found) = check_dir(parent, true)
+    {
+        return Some(found);
+    }
+
+    for &dir in system_dirs {
+        if let Some(found) = check_dir(dir, true) {
+            return Some(found);
+        }
+    }
+
+    if let Some(path_os) = path_env {
+        for dir in std::env::split_paths(path_os) {
+            if let Some(found) = check_dir(&dir, false) {
+                return Some(found);
+            }
         }
     }
 
@@ -619,17 +825,39 @@ fn check_split_tools_dir(
 ///    `llvm-split` + `opt` inside `/llvm-{major}/`).
 /// 3. `path_env` entries (`std::env::split_paths`) for `llvm-split-{major}` + `opt-{major}`.
 /// Returns `None` if either binary is missing or unexecutable (caller fails open cleanly).
+#[cfg(test)]
 pub(crate) fn discover_llvm_split_tools_in_dirs(
     llvm_major: u32,
     clang_bin: Option<&Path>,
     system_dirs: &[&Path],
     path_env: Option<&std::ffi::OsStr>,
 ) -> Option<LlvmSplitTools> {
+    discover_llvm_split_tools_in_dirs_with_libs(
+        llvm_major,
+        clang_bin,
+        system_dirs,
+        path_env,
+        &[],
+        None,
+        None,
+    )
+}
+
+fn discover_llvm_split_tools_in_dirs_with_libs(
+    llvm_major: u32,
+    clang_bin: Option<&Path>,
+    system_dirs: &[&Path],
+    path_env: Option<&std::ffi::OsStr>,
+    extra_lib_dirs: &[&Path],
+    exe_dir: Option<&Path>,
+    fused_env_override: Option<&Path>,
+) -> Option<LlvmSplitTools> {
     if llvm_major < MIN_DTLTO_CLANG_MAJOR {
         return None;
     }
 
     let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut found_tools: Option<LlvmSplitTools> = None;
 
     if let Some(clang) = clang_bin {
         let mut sibling_dirs: Vec<PathBuf> = Vec::with_capacity(2);
@@ -645,22 +873,28 @@ pub(crate) fn discover_llvm_split_tools_in_dirs(
             if !seen_dirs.insert(dir.clone()) {
                 continue;
             }
-            if let Some(tools) = check_split_tools_dir(&dir, llvm_major, true) {
-                return Some(tools);
+            if let Some(tools) = check_split_tools_dir(&dir, llvm_major, true, extra_lib_dirs) {
+                found_tools = Some(tools);
+                break;
             }
         }
     }
 
-    for &dir in system_dirs {
-        if !seen_dirs.insert(dir.to_path_buf()) {
-            continue;
-        }
-        if let Some(tools) = check_split_tools_dir(dir, llvm_major, false) {
-            return Some(tools);
+    if found_tools.is_none() {
+        for &dir in system_dirs {
+            if !seen_dirs.insert(dir.to_path_buf()) {
+                continue;
+            }
+            if let Some(tools) = check_split_tools_dir(dir, llvm_major, false, extra_lib_dirs) {
+                found_tools = Some(tools);
+                break;
+            }
         }
     }
 
-    if let Some(path_os) = path_env {
+    if found_tools.is_none()
+        && let Some(path_os) = path_env
+    {
         let split_name = format!("llvm-split-{llvm_major}");
         let opt_name = format!("opt-{llvm_major}");
         for dir in std::env::split_paths(path_os) {
@@ -670,31 +904,91 @@ pub(crate) fn discover_llvm_split_tools_in_dirs(
             let split_bin = dir.join(&split_name);
             let opt_bin = dir.join(&opt_name);
             if is_executable_file(&split_bin) && is_executable_file(&opt_bin) {
-                return Some(LlvmSplitTools {
+                let libllvm_path =
+                    discover_libllvm_for_tool(llvm_major, &split_bin, extra_lib_dirs);
+                found_tools = Some(LlvmSplitTools {
                     llvm_major,
                     llvm_split_bin: split_bin,
                     opt_bin,
+                    libllvm_path,
+                    fused_split_bin: None,
                 });
+                break;
             }
         }
     }
 
-    None
+    let mut tools = found_tools?;
+    tools.fused_split_bin = discover_fused_split_bin(
+        llvm_major,
+        &tools.llvm_split_bin,
+        exe_dir,
+        system_dirs,
+        path_env,
+        fused_env_override,
+    );
+    Some(tools)
 }
 
-/// Production wrapper passing `/usr/lib/llvm-{major}/bin` + `DEFAULT_CLANG_DIRS` and `std::env::var_os("PATH")`.
+/// Production wrapper passing `SHARDC_DTLTO_CLANG_DIR` + `/opt/shardc-llvm-{major}/bin` +
+/// `/usr/lib/llvm-{major}/bin` + `DEFAULT_CLANG_DIRS` and `std::env::var_os("PATH")`.
 pub fn discover_llvm_split_tools(
     llvm_major: u32,
     clang_bin: Option<&Path>,
 ) -> Option<LlvmSplitTools> {
+    let env_dirs: Vec<PathBuf> = std::env::var_os(ENV_SHARDC_DTLTO_CLANG_DIR)
+        .map(|raw| {
+            std::env::split_paths(&raw)
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let env_lib_dirs: Vec<PathBuf> = env_dirs
+        .iter()
+        .filter_map(|d| d.parent().map(|p| p.join("lib")))
+        .collect();
+    let opt_llvm_dir = PathBuf::from(format!("/opt/shardc-llvm-{llvm_major}/bin"));
+    let opt_llvm_lib_dir = PathBuf::from(format!("/opt/shardc-llvm-{llvm_major}/lib"));
     let llvm_dir = PathBuf::from(format!("/usr/lib/llvm-{llvm_major}/bin"));
-    let mut system_dirs: Vec<&Path> = Vec::with_capacity(1 + DEFAULT_CLANG_DIRS.len());
+    let llvm_lib_dir = PathBuf::from(format!("/usr/lib/llvm-{llvm_major}/lib"));
+    let mut system_dirs: Vec<&Path> =
+        Vec::with_capacity(env_dirs.len() + 2 + DEFAULT_CLANG_DIRS.len());
+    for d in &env_dirs {
+        system_dirs.push(d.as_path());
+    }
+    system_dirs.push(opt_llvm_dir.as_path());
     system_dirs.push(llvm_dir.as_path());
     for &d in DEFAULT_CLANG_DIRS {
         system_dirs.push(Path::new(d));
     }
+    let mut extra_lib_dirs: Vec<&Path> = Vec::with_capacity(env_lib_dirs.len() + 6);
+    for d in &env_lib_dirs {
+        extra_lib_dirs.push(d.as_path());
+    }
+    extra_lib_dirs.extend_from_slice(&[
+        opt_llvm_lib_dir.as_path(),
+        llvm_lib_dir.as_path(),
+        Path::new("/usr/lib/x86_64-linux-gnu"),
+        Path::new("/usr/lib/aarch64-linux-gnu"),
+        Path::new("/usr/lib64"),
+        Path::new("/usr/lib"),
+    ]);
     let path_env = std::env::var_os("PATH");
-    discover_llvm_split_tools_in_dirs(llvm_major, clang_bin, &system_dirs, path_env.as_deref())
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let fused_env_override = std::env::var_os(ENV_SHARDC_BC_SPLIT_BIN)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    discover_llvm_split_tools_in_dirs_with_libs(
+        llvm_major,
+        clang_bin,
+        &system_dirs,
+        path_env.as_deref(),
+        &extra_lib_dirs,
+        exe_dir.as_deref(),
+        fused_env_override.as_deref(),
+    )
 }
 
 /// Builds the exact `clang` argv for compiling `input_path` to `output_path`.
@@ -761,6 +1055,237 @@ pub fn build_remote_clang_args(
     args.push(output_path.display().to_string());
 
     Ok(args)
+}
+
+/// Discovers and caches `<clang_bin> -print-resource-dir` + `/include` (canonicalized,
+/// verified to contain `emmintrin.h`). Safe with bare `PATH`-resolved `clang_bin` names;
+/// never holds the cache mutex across subprocess execution.
+pub fn discover_clang_resource_include_dir(clang_bin: &Path) -> anyhow::Result<PathBuf> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, PathBuf>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = std::fs::canonicalize(clang_bin).unwrap_or_else(|_| clang_bin.to_path_buf());
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = guard.get(&key)
+            && cached.join("emmintrin.h").is_file()
+        {
+            return Ok(cached.clone());
+        }
+    }
+    let out = std::process::Command::new(clang_bin)
+        .arg("-print-resource-dir")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .with_context(|| {
+            format!(
+                "failed executing {} -print-resource-dir",
+                clang_bin.display()
+            )
+        })?;
+    anyhow::ensure!(
+        out.status.success(),
+        "{} -print-resource-dir failed with status {}",
+        clang_bin.display(),
+        out.status
+    );
+    let raw = String::from_utf8(out.stdout)
+        .context("clang -print-resource-dir emitted non-UTF-8 output")?;
+    let trimmed = raw.trim();
+    anyhow::ensure!(
+        !trimmed.is_empty(),
+        "clang -print-resource-dir returned empty output"
+    );
+    let inc = PathBuf::from(trimmed).join("include");
+    let canon_inc = std::fs::canonicalize(&inc).with_context(|| {
+        format!(
+            "clang resource include dir {} does not exist",
+            inc.display()
+        )
+    })?;
+    anyhow::ensure!(
+        canon_inc.join("emmintrin.h").is_file(),
+        "clang resource include dir {} is missing emmintrin.h",
+        canon_inc.display()
+    );
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    guard.insert(key, canon_inc.clone());
+    Ok(canon_inc)
+}
+
+/// Filters `compile_flags` down to the safe dialect & x86 ISA subset that affects Clang's
+/// builtin SIMD headers, gated defense-in-depth by `validate_c_compile_flags` (rejecting
+/// `-march=native`, path characters, `@response`, control/whitespace, and non-allowlisted flags).
+pub fn extract_trusted_header_preprocess_flags(compile_flags: &[String]) -> Vec<String> {
+    compile_flags
+        .iter()
+        .filter(|flag| {
+            validate_c_compile_flags(std::slice::from_ref(*flag)).is_ok()
+                && (flag.as_str() == "-ansi"
+                    || flag.as_str() == "-m64"
+                    || flag.starts_with("-std=")
+                    || flag.starts_with("-march=")
+                    || flag.starts_with("-mtune=")
+                    || flag.starts_with("-mcpu=")
+                    || flag.starts_with("-msse")
+                    || flag.starts_with("-mavx")
+                    || flag.starts_with("-mfma")
+                    || flag.starts_with("-mbmi")
+                    || flag.starts_with("-maes")
+                    || flag.starts_with("-mpclmul")
+                    || flag.starts_with("-msha")
+                    || flag.starts_with("-mf16c")
+                    || flag.starts_with("-madx")
+                    || flag.starts_with("-mrdrnd")
+                    || flag.starts_with("-mrdseed")
+                    || flag.starts_with("-mcrc32")
+                    || flag.starts_with("-mmovbe")
+                    || flag.starts_with("-mxsave")
+                    || flag.starts_with("-mpopcnt")
+                    || flag.starts_with("-mlzcnt")
+                    || flag.starts_with("-mno-"))
+        })
+        .cloned()
+        .collect()
+}
+
+const TRUSTED_INTRIN_CACHE_MAX_ENTRIES: usize = 32;
+const TRUSTED_INTRIN_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+type TrustedIntrinCacheKey = (PathBuf, String, Vec<String>, Vec<&'static str>);
+
+struct TrustedIntrinCache {
+    entries: HashMap<TrustedIntrinCacheKey, Arc<Vec<u8>>>,
+    total_bytes: usize,
+}
+
+/// If `preprocessed_bytes` contains a validated `/* shardc:splice-x86-intrin:v1 ... */` line,
+/// expands ONLY a worker-constructed trusted snippet (`#define __MM_MALLOC_H 1` + allowlisted
+/// `#include <<h>>` lines) via `clang_bin -x <lang> -E -P -nostdinc -isystem <inc_dir>`
+/// (cached in-memory per `(canon_clang, lang, flags, headers)`), splices the expanded text
+/// in place of the directive line, and returns the resulting pure `-x cpp-output` bytes.
+///
+/// Returns `Ok(None)` when no splice directive is present (zero overhead fast path).
+pub fn maybe_splice_trusted_clang_x86_intrinsics(
+    clang_bin: &Path,
+    req: &ExecuteCRequest,
+    preprocessed_bytes: &[u8],
+) -> anyhow::Result<Option<Vec<u8>>> {
+    let Some(splice) = find_trusted_x86_intrin_splice_directive(
+        &req.target_triple,
+        &req.language,
+        preprocessed_bytes,
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))?
+    else {
+        return Ok(None);
+    };
+
+    static CACHE: OnceLock<Mutex<TrustedIntrinCache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| {
+        Mutex::new(TrustedIntrinCache {
+            entries: HashMap::new(),
+            total_bytes: 0,
+        })
+    });
+
+    let pp_flags = extract_trusted_header_preprocess_flags(&req.compile_flags);
+    let clang_key = std::fs::canonicalize(clang_bin).unwrap_or_else(|_| clang_bin.to_path_buf());
+    let cache_key: TrustedIntrinCacheKey = (
+        clang_key,
+        req.language.clone(),
+        pp_flags.clone(),
+        splice.headers.clone(),
+    );
+
+    let expanded = {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.entries.get(&cache_key).cloned()
+    };
+
+    let expanded = match expanded {
+        Some(hit) => hit,
+        None => {
+            // Mutex is dropped before discovering resource dir or spawning `clang -E`.
+            let inc_dir = discover_clang_resource_include_dir(clang_bin)?;
+            let mut trusted_src = String::from("#define __MM_MALLOC_H 1\n");
+            for h in &splice.headers {
+                trusted_src.push_str("#include <");
+                trusted_src.push_str(h);
+                trusted_src.push_str(">\n");
+            }
+            let mut cmd = std::process::Command::new(clang_bin);
+            cmd.arg("-x")
+                .arg(&req.language)
+                .arg("-E")
+                .arg("-P")
+                .arg("-nostdinc")
+                .arg("-isystem")
+                .arg(&inc_dir)
+                .arg(format!("--target={}", req.target_triple))
+                .args(&pp_flags)
+                .arg("-")
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut child = cmd.spawn().with_context(|| {
+                format!(
+                    "failed spawning {} -E for trusted x86 intrinsic headers",
+                    clang_bin.display()
+                )
+            })?;
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin
+                    .write_all(trusted_src.as_bytes())
+                    .context("failed writing trusted x86 intrinsic snippet to clang stdin")?;
+            }
+            let out = child
+                .wait_with_output()
+                .context("failed waiting for trusted x86 intrinsic header expansion")?;
+            anyhow::ensure!(
+                out.status.success() && !out.stdout.is_empty(),
+                "trusted x86 intrinsic header expansion failed (status={}): {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let arc = Arc::new(out.stdout);
+            if arc.len() <= TRUSTED_INTRIN_CACHE_MAX_BYTES {
+                let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.entries.len() >= TRUSTED_INTRIN_CACHE_MAX_ENTRIES
+                    || guard.total_bytes.saturating_add(arc.len()) > TRUSTED_INTRIN_CACHE_MAX_BYTES
+                {
+                    guard.entries.clear();
+                    guard.total_bytes = 0;
+                }
+                if !guard.entries.contains_key(&cache_key) {
+                    guard.total_bytes += arc.len();
+                    guard.entries.insert(cache_key, Arc::clone(&arc));
+                }
+            }
+            arc
+        }
+    };
+
+    let base_len = preprocessed_bytes
+        .len()
+        .saturating_sub(splice.byte_end - splice.byte_start);
+    let final_len = base_len
+        .checked_add(expanded.len())
+        .ok_or_else(|| anyhow::anyhow!("spliced C input size overflow"))?;
+    anyhow::ensure!(
+        final_len <= MAX_REMOTE_C_PREPROCESSED_BYTES as usize,
+        "spliced C input size ({final_len}) exceeds MAX_REMOTE_C_PREPROCESSED_BYTES ({MAX_REMOTE_C_PREPROCESSED_BYTES})"
+    );
+    let mut out = Vec::with_capacity(final_len);
+    out.extend_from_slice(&preprocessed_bytes[..splice.byte_start]);
+    out.extend_from_slice(&expanded);
+    out.extend_from_slice(&preprocessed_bytes[splice.byte_end..]);
+    Ok(Some(out))
 }
 
 async fn recv_cancel(rx: &mut Option<tokio::sync::oneshot::Receiver<()>>) {
@@ -934,6 +1459,8 @@ pub async fn run_direct_clang_compile(
     let (_cpp_lang, input_filename) = clang_cpp_output_language(&req.language)
         .ok_or_else(|| anyhow::anyhow!("unsupported remote C language: {:?}", req.language))?;
 
+    let clang_bin_owned = clang_bin.to_path_buf();
+    let req_for_splice = req.clone();
     let bytes_owned = preprocessed_bytes.to_vec();
     let input_filename_owned = input_filename.to_string();
     let (dir_guard, root_dir, in_path, out_dir, out_path) =
@@ -956,7 +1483,15 @@ pub async fn run_direct_clang_compile(
             std::fs::create_dir_all(&out_dir)
                 .with_context(|| format!("failed creating {}", out_dir.display()))?;
             let in_path = in_dir.join(&input_filename_owned);
-            std::fs::write(&in_path, &bytes_owned)
+            let effective_bytes = match maybe_splice_trusted_clang_x86_intrinsics(
+                &clang_bin_owned,
+                &req_for_splice,
+                &bytes_owned,
+            )? {
+                Some(spliced) => spliced,
+                None => bytes_owned,
+            };
+            std::fs::write(&in_path, &effective_bytes)
                 .with_context(|| format!("failed writing {}", in_path.display()))?;
             let out_path = out_dir.join("output.o");
             Ok((guard, root, in_path, out_dir, out_path))
@@ -1936,6 +2471,8 @@ exit 0
                 llvm_major: 23,
                 llvm_split_bin: split_23.clone(),
                 opt_bin: opt_23.clone(),
+                libllvm_path: None,
+                fused_split_bin: None,
             })
         );
 
@@ -1978,6 +2515,8 @@ exit 0
                 llvm_major: 23,
                 llvm_split_bin: unversioned_dir.join("llvm-split"),
                 opt_bin: unversioned_dir.join("opt"),
+                libllvm_path: None,
+                fused_split_bin: None,
             })
         );
 
@@ -1994,6 +2533,8 @@ exit 0
                 llvm_major: 23,
                 llvm_split_bin: llvm23_bin_dir.join("llvm-split"),
                 opt_bin: llvm23_bin_dir.join("opt"),
+                libllvm_path: None,
+                fused_split_bin: None,
             })
         );
 
@@ -2006,6 +2547,8 @@ exit 0
                 llvm_major: 23,
                 llvm_split_bin: sys_dir.join("llvm-split-23"),
                 opt_bin: sys_dir.join("opt-23"),
+                libllvm_path: None,
+                fused_split_bin: None,
             })
         );
 
@@ -2017,7 +2560,372 @@ exit 0
                 llvm_major: 23,
                 llvm_split_bin: path_dir.join("llvm-split-23"),
                 opt_bin: path_dir.join("opt-23"),
+                libllvm_path: None,
+                fused_split_bin: None,
             })
         );
+
+        // 6. Sibling `../lib/libLLVM.so.23.1` is discovered automatically alongside `/llvm-23/bin`.
+        let llvm23_lib_dir = dir.path().join("usr/lib/llvm-23/lib");
+        std::fs::create_dir_all(&llvm23_lib_dir).unwrap();
+        let fake_libllvm = llvm23_lib_dir.join("libLLVM.so.23.1");
+        std::fs::write(&fake_libllvm, b"fake-so").unwrap();
+        let found = discover_llvm_split_tools_in_dirs(23, Some(&symlink_clang), &[], None)
+            .expect("should find tools with sibling libLLVM");
+        assert_eq!(found.libllvm_path, Some(fake_libllvm));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_llvm_split_tools_discovers_version_matched_fused_split_bin_and_rejects_mismatch() {
+        let write_exec_script = |path: &Path, body: &str| {
+            let status = std::process::Command::new("sh")
+                .args([
+                    "-c",
+                    "cat > \"$1\" && chmod 0755 \"$1\"",
+                    "sh",
+                    &path.to_string_lossy(),
+                ])
+                .stdin(Stdio::piped())
+                .spawn()
+                .and_then(|mut child| {
+                    use std::io::Write as _;
+                    if let Some(mut stdin) = child.stdin.take() {
+                        stdin.write_all(body.as_bytes())?;
+                    }
+                    child.wait()
+                })
+                .expect("write exec script via sh");
+            assert!(status.success());
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let anchor_dir = dir.path().join("anchor");
+        let llvm23_bin = dir.path().join("opt/llvm-23/bin");
+        let override_dir = dir.path().join("override");
+        for d in [&anchor_dir, &llvm23_bin, &override_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+
+        // 1. Version-matched shardc-bc-split-23 sets fused_split_bin and supports_uniquified_split()
+        //    even when libllvm_path is None.
+        let clang_anchor = anchor_dir.join("clang-23");
+        write_exec_script(&clang_anchor, "#!/bin/sh\nexit 0\n");
+        write_exec_script(&anchor_dir.join("llvm-split-23"), "#!/bin/sh\nexit 0\n");
+        write_exec_script(&anchor_dir.join("opt-23"), "#!/bin/sh\nexit 0\n");
+        let fused_anchor = anchor_dir.join("shardc-bc-split-23");
+        write_exec_script(
+            &fused_anchor,
+            "#!/bin/sh\nprintf 'shardc-bc-split LLVM version 23.1.8\\n'\n",
+        );
+
+        let tools = discover_llvm_split_tools_in_dirs(23, Some(&clang_anchor), &[], None)
+            .expect("should discover tools with fused_split_bin");
+        assert_eq!(tools.libllvm_path, None);
+        assert_eq!(tools.fused_split_bin, Some(fused_anchor.clone()));
+        assert!(tools.supports_uniquified_split());
+
+        // 2. Wrong-major shardc-bc-split-23 (22 vs 23) is rejected -> fused_split_bin == None.
+        write_exec_script(
+            &fused_anchor,
+            "#!/bin/sh\nprintf 'shardc-bc-split LLVM version 22.1.0\\n'\n",
+        );
+        let tools_mismatch = discover_llvm_split_tools_in_dirs(23, Some(&clang_anchor), &[], None)
+            .expect("should still discover 3-tool splitters");
+        assert_eq!(tools_mismatch.fused_split_bin, None);
+        assert!(!tools_mismatch.supports_uniquified_split());
+
+        // 3. Unversioned shardc-bc-split inside /llvm-23/bin/ with matching --version is discovered.
+        let clang_llvm23 = llvm23_bin.join("clang");
+        write_exec_script(&clang_llvm23, "#!/bin/sh\nexit 0\n");
+        write_exec_script(&llvm23_bin.join("llvm-split"), "#!/bin/sh\nexit 0\n");
+        write_exec_script(&llvm23_bin.join("opt"), "#!/bin/sh\nexit 0\n");
+        let unversioned_fused = llvm23_bin.join("shardc-bc-split");
+        write_exec_script(
+            &unversioned_fused,
+            "#!/bin/sh\nprintf 'shardc-bc-split LLVM version 23.1.8\\n'\n",
+        );
+        let tools_unver = discover_llvm_split_tools_in_dirs(23, Some(&clang_llvm23), &[], None)
+            .expect("should discover unversioned tools in /llvm-23/bin");
+        assert_eq!(tools_unver.fused_split_bin, Some(unversioned_fused.clone()));
+
+        // 4. Env override takes precedence when version matches, and falls through to anchor/unversioned
+        //    when env override has mismatched major (or None when anchor has none).
+        let override_bin = override_dir.join("custom-splitter");
+        write_exec_script(
+            &override_bin,
+            "#!/bin/sh\nprintf 'shardc-bc-split LLVM version 23.1.8\\n'\n",
+        );
+        let tools_override = discover_llvm_split_tools_in_dirs_with_libs(
+            23,
+            Some(&clang_llvm23),
+            &[],
+            None,
+            &[],
+            None,
+            Some(&override_bin),
+        )
+        .expect("should discover with matching override");
+        assert_eq!(tools_override.fused_split_bin, Some(override_bin.clone()));
+
+        // Mismatched override falls through to matching anchor (/llvm-23/bin/shardc-bc-split).
+        write_exec_script(
+            &override_bin,
+            "#!/bin/sh\nprintf 'shardc-bc-split LLVM version 22.1.0\\n'\n",
+        );
+        let tools_fallthrough = discover_llvm_split_tools_in_dirs_with_libs(
+            23,
+            Some(&clang_llvm23),
+            &[],
+            None,
+            &[],
+            None,
+            Some(&override_bin),
+        )
+        .expect("should fall through to matching anchor");
+        assert_eq!(tools_fallthrough.fused_split_bin, Some(unversioned_fused));
+
+        // Mismatched override with mismatched anchor -> None.
+        let tools_fallthrough_none = discover_llvm_split_tools_in_dirs_with_libs(
+            23,
+            Some(&clang_anchor),
+            &[],
+            None,
+            &[],
+            None,
+            Some(&override_bin),
+        )
+        .expect("should discover base tools even when no fused binary matches");
+        assert_eq!(tools_fallthrough_none.fused_split_bin, None);
+    }
+
+    #[test]
+    fn dtlto_clang_search_dirs_prefers_env_then_opt_shardc_llvm_then_default() {
+        let joined = std::env::join_paths([
+            Path::new("/custom/llvm23/bin"),
+            Path::new("/opt/shardc-llvm-23/bin"),
+            Path::new("/custom/llvm23/bin"),
+        ])
+        .unwrap();
+        let dirs = dtlto_clang_search_dirs_with_env(&|k| {
+            (k == ENV_SHARDC_DTLTO_CLANG_DIR).then(|| joined.clone())
+        });
+        assert_eq!(dirs[0], PathBuf::from("/custom/llvm23/bin"));
+        assert_eq!(dirs[1], PathBuf::from("/opt/shardc-llvm-23/bin"));
+        let pos_opt25 = dirs
+            .iter()
+            .position(|p| p == Path::new("/opt/shardc-llvm-25/bin"))
+            .unwrap();
+        let pos_usr_bin = dirs
+            .iter()
+            .position(|p| p == Path::new("/usr/bin"))
+            .unwrap();
+        assert!(pos_opt25 < pos_usr_bin);
+        // Deduplicated: /custom/llvm23/bin and /opt/shardc-llvm-23/bin each appear once.
+        assert_eq!(
+            dirs.iter()
+                .filter(|p| *p == Path::new("/custom/llvm23/bin"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            dirs.iter()
+                .filter(|p| *p == Path::new("/opt/shardc-llvm-23/bin"))
+                .count(),
+            1
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_dtlto_clang_backends_prefers_earlier_dir_unversioned_over_later_dir_versioned() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let preferred_dir = tmp.path().join("preferred");
+        let fallback_dir = tmp.path().join("fallback");
+        std::fs::create_dir_all(&preferred_dir).unwrap();
+        std::fs::create_dir_all(&fallback_dir).unwrap();
+
+        let write_fake_clang = |path: &Path, banner: &str| {
+            let script = format!(
+                "#!/bin/sh\n\
+                 if [ \"$1\" = \"--version\" ]; then\n\
+                   printf '%s\\n' '{banner}'\n\
+                   exit 0\n\
+                 fi\n\
+                 out=''\n\
+                 prev=''\n\
+                 for a in \"$@\"; do\n\
+                   if [ \"$prev\" = \"-o\" ]; then out=\"$a\"; fi\n\
+                   prev=\"$a\"\n\
+                 done\n\
+                 python3 -c 'import struct,sys; h=bytearray(64); h[0:4]=b\"\\x7fELF\"; h[4]=2; h[5]=1; h[6]=1; struct.pack_into(\"<HH\",h,16,1,62); open(sys.argv[1],\"wb\").write(h)' \"$out\"\n"
+            );
+            std::fs::write(path, script).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+
+        let preferred_clang = preferred_dir.join("clang");
+        let fallback_clang_23 = fallback_dir.join("clang-23");
+        write_fake_clang(&preferred_clang, "clang version 23.1.4");
+        write_fake_clang(&fallback_clang_23, "Ubuntu clang version 23.1.8");
+
+        let found = discover_dtlto_clang_backends_in_dirs(
+            &[preferred_dir.as_path(), fallback_dir.as_path()],
+            &["clang-23", "clang"],
+        );
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].info.llvm_major, 23);
+        assert_eq!(found[0].clang_bin, preferred_clang);
+        assert!(dir_has_llvm_major_segment(
+            Path::new("/opt/shardc-llvm-23/bin"),
+            23
+        ));
+    }
+
+    #[test]
+    fn extract_trusted_header_preprocess_flags_filters_to_safe_dialect_and_isa_flags() {
+        let input: Vec<String> = [
+            "-std=gnu23",
+            "-msse4.2",
+            "-mavx2",
+            "-march=x86-64-v3",
+            "-m64",
+            "-ansi",
+            "-O3",
+            "-g",
+            "-fPIC",
+            "-march=native",
+            "-Werror=implicit-function-declaration",
+            "-I/etc",
+            "-include",
+            "@resp",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let filtered = extract_trusted_header_preprocess_flags(&input);
+        assert_eq!(
+            filtered,
+            vec!["-std=gnu23", "-msse4.2", "-mavx2", "-march=x86-64-v3", "-m64", "-ansi"]
+        );
+    }
+
+    #[tokio::test]
+    async fn run_direct_clang_compile_splices_trusted_emmintrin_under_pure_cpp_output() {
+        let Some(clang) = discover_clang(None) else {
+            eprintln!("skipping: host clang 19+ not installed");
+            return;
+        };
+        let inc_dir = discover_clang_resource_include_dir(&clang.clang_bin)
+            .expect("host clang resource include dir must exist");
+        let inc_dir_bytes = inc_dir.to_string_lossy().as_bytes().to_vec();
+
+        // 1. Valid splice compiles with -g and leaks zero worker inc_dir paths.
+        let src = b"# 1 \"src/simd.c\"\n/* shardc:splice-x86-intrin:v1 emmintrin.h */\n__m128i test_vec(void) { return _mm_set1_epi32(42); }\n";
+        let req = ExecuteCRequest {
+            protocol_version: PROTOCOL_VERSION,
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            deployment_target: String::new(),
+            language: "c".to_string(),
+            compile_flags: vec!["-g".to_string(), "-O2".to_string()],
+            preprocessed_digest: blake3::hash(src).to_hex().to_string(),
+            preprocessed_size_bytes: src.len() as u64,
+            inline_preprocessed: None,
+            output_rel_path: "simd.o".to_string(),
+            no_cache: false,
+            session_id: String::new(),
+            local_idle_slots: 0,
+            prefer_remote_queue: false,
+            msvc_compat_version: String::new(),
+        };
+        let (_tx1, rx1) = tokio::sync::oneshot::channel();
+        let outcome = run_direct_clang_compile(
+            &clang.clang_bin,
+            &req,
+            src,
+            Duration::from_secs(30),
+            MAX_REMOTE_C_OBJECT_BYTES,
+            rx1,
+        )
+        .await
+        .expect("direct clang compile with trusted emmintrin splice should succeed");
+        assert_eq!(
+            outcome.exit_code,
+            0,
+            "stderr: {}",
+            String::from_utf8_lossy(&outcome.stderr)
+        );
+        assert!(!outcome.embeds_canonical_path);
+        let obj = outcome.object_bytes.expect("object bytes");
+        assert!(is_valid_object_for_target(&obj, "x86_64-unknown-linux-gnu"));
+        assert!(
+            !obj.windows(inc_dir_bytes.len()).any(|w| w == inc_dir_bytes.as_slice()),
+            "worker clang resource include path {} leaked into object bytes",
+            inc_dir.display()
+        );
+
+        // 2. Disallowed splice header returns Err before spawning Clang.
+        let bad_splice = b"/* shardc:splice-x86-intrin:v1 stdlib.h */\nint f(void) { return 0; }\n";
+        let bad_req = ExecuteCRequest {
+            preprocessed_digest: blake3::hash(bad_splice).to_hex().to_string(),
+            preprocessed_size_bytes: bad_splice.len() as u64,
+            ..req.clone()
+        };
+        let (_tx2, rx2) = tokio::sync::oneshot::channel();
+        assert!(
+            run_direct_clang_compile(
+                &clang.clang_bin,
+                &bad_req,
+                bad_splice,
+                Duration::from_secs(30),
+                MAX_REMOTE_C_OBJECT_BYTES,
+                rx2,
+            )
+            .await
+            .is_err()
+        );
+
+        // 3. Alongside a valid splice directive:
+        //    (a) user #define is NOT preprocessed (-x cpp-output rejects it / leaves SHARDC_NO_PP undefined).
+        let macro_src = b"# 1 \"src/no_pp.c\"\n/* shardc:splice-x86-intrin:v1 emmintrin.h */\n#define SHARDC_NO_PP 42\nint f(void) { return SHARDC_NO_PP; }\n";
+        let macro_req = ExecuteCRequest {
+            preprocessed_digest: blake3::hash(macro_src).to_hex().to_string(),
+            preprocessed_size_bytes: macro_src.len() as u64,
+            ..req.clone()
+        };
+        let (_tx3, rx3) = tokio::sync::oneshot::channel();
+        let macro_out = run_direct_clang_compile(
+            &clang.clang_bin,
+            &macro_req,
+            macro_src,
+            Duration::from_secs(30),
+            MAX_REMOTE_C_OBJECT_BYTES,
+            rx3,
+        )
+        .await
+        .expect("clang compile error should return Ok(outcome)");
+        assert_ne!(macro_out.exit_code, 0);
+
+        //    (b) user #include <stdlib.h> fails (zero -isystem/system include search paths).
+        let inc_src = b"# 1 \"src/no_inc.c\"\n/* shardc:splice-x86-intrin:v1 emmintrin.h */\n#include <stdlib.h>\nint f(void) { return 0; }\n";
+        let inc_req = ExecuteCRequest {
+            preprocessed_digest: blake3::hash(inc_src).to_hex().to_string(),
+            preprocessed_size_bytes: inc_src.len() as u64,
+            ..req
+        };
+        let (_tx4, rx4) = tokio::sync::oneshot::channel();
+        let inc_out = run_direct_clang_compile(
+            &clang.clang_bin,
+            &inc_req,
+            inc_src,
+            Duration::from_secs(30),
+            MAX_REMOTE_C_OBJECT_BYTES,
+            rx4,
+        )
+        .await
+        .expect("clang compile error should return Ok(outcome)");
+        assert_ne!(inc_out.exit_code, 0);
     }
 }

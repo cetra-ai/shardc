@@ -26,21 +26,24 @@ use shardc::proto::worker_service_server::{WorkerService, WorkerServiceServer};
 use shardc::proto::{
     BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse,
     BlobChunk, ClusterStatus, ConfirmDtltoOutputUploadRequest, ConfirmDtltoOutputUploadResponse,
-    ConfirmPresignedUploadsRequest, ConfirmPresignedUploadsResponse, CoordinatorToWorker,
+    ConfirmPresignedUploadsRequest, ConfirmPresignedUploadsResponse, ConfirmRlibSplitUploadRequest,
+    ConfirmRlibSplitUploadResponse, CoordinatorToWorker,
     DownloadBlobRequest, DtltoTransientChunk, DtltoTransientUploadResponse, ExecuteCRequest,
     ExecuteCResponse, ExecuteEvent, ExecuteRequest, ExecuteShardsEvent, ExecuteShardsRequest,
     FindMissingBlobsRequest, FindMissingBlobsResponse, GetActionResultRequest,
     GetActionResultResponse, GetCObjectResultRequest, GetCObjectResultResponse,
     GetClusterStatusRequest, GetPresignedDownloadUrlsRequest, GetPresignedDownloadUrlsResponse,
+    LookupRlibSplitCacheRequest, LookupRlibSplitCacheResponse,
     MAX_GRPC_MESSAGE_BYTES, PrepareActionRequest, PrepareActionResponse,
     PutCObjectResultRequest, PutCObjectResultResponse, ReleaseSessionLeaseRequest,
     ReleaseSessionLeaseResponse, RenewSessionLeaseRequest, RenewSessionLeaseResponse,
     RequestDtltoOutputUploadUrlRequest, RequestDtltoOutputUploadUrlResponse,
-    RequestPresignedUploadUrlsRequest, RequestPresignedUploadUrlsResponse, ThinLtoBackendDone,
+    RequestPresignedUploadUrlsRequest, RequestPresignedUploadUrlsResponse,
+    RequestRlibSplitUploadPlanRequest, RequestRlibSplitUploadPlanResponse, ThinLtoBackendDone,
     ThinLtoBackendTask, ThinLtoBatchInputsReady, ThinLtoBatchSubmit, ThinLtoJobResult,
-    ThinLtoRequestBlobs, UploadBlobLiveAck, UploadBlobResponse, VerifyAndPinOutputsRequest,
-    VerifyAndPinOutputsResponse, WorkerToCoordinator, coordinator_to_worker,
-    worker_to_coordinator,
+    ThinLtoRequestBlobs, UploadBlobLiveAck, UploadBlobResponse, VerifyAndPinJobDwoOutputsRequest,
+    VerifyAndPinJobDwoOutputsResponse, VerifyAndPinOutputsRequest, VerifyAndPinOutputsResponse,
+    WorkerToCoordinator, coordinator_to_worker, worker_to_coordinator,
 };
 use shardc::transport::AuthTokenSecret;
 use shardc::worker::bwrap::probe_bwrap_sandbox;
@@ -124,6 +127,8 @@ const SANITIZED_ENV_VARS: &[&str] = &[
     "SHARDC_THIN_TARGET_LOCAL_OVERFLOW",
     "SHARDC_THIN_TARGET_MAX_LOCAL_HYDRATE_BYTES",
     "SHARDC_THIN_TARGET_MAX_EXTERNAL_STATIC_BYTES",
+    "SHARDC_THINLTO_SCOPE",
+    "SHARDC_THINLTO_CODEGEN_UNITS",
     "SHARDC_DIRECT_FETCH",
     "SHARDC_BUILD_ID",
     "SHARDC_AUTH_TOKEN",
@@ -617,6 +622,21 @@ impl MultiTenantTestCoordinator {
             assert!(
                 Instant::now() < deadline,
                 "timed out waiting for worker {worker_id} registration; last admin list: {st:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    async fn wait_for_worker_deregistered(&self, worker_id: &str) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let st = self.state.list_workers_admin();
+            if !st.workers.iter().any(|w| w.worker_id == worker_id) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for worker {worker_id} deregistration; last admin list: {st:?}"
             );
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
@@ -1286,6 +1306,66 @@ impl DtltoService for ProxyDtltoService {
             .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
         client.confirm_dtlto_output_upload(out).await
     }
+
+    async fn verify_and_pin_job_dwo_outputs(
+        &self,
+        request: Request<VerifyAndPinJobDwoOutputsRequest>,
+    ) -> Result<Response<VerifyAndPinJobDwoOutputsResponse>, Status> {
+        let auth = request.metadata().get("authorization").cloned();
+        let mut out = Request::new(request.into_inner());
+        if let Some(val) = auth {
+            out.metadata_mut().insert("authorization", val);
+        }
+        let mut client = DtltoServiceClient::new(self.upstream.clone())
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+        client.verify_and_pin_job_dwo_outputs(out).await
+    }
+
+    async fn request_rlib_split_upload_plan(
+        &self,
+        request: Request<RequestRlibSplitUploadPlanRequest>,
+    ) -> Result<Response<RequestRlibSplitUploadPlanResponse>, Status> {
+        let auth = request.metadata().get("authorization").cloned();
+        let mut out = Request::new(request.into_inner());
+        if let Some(val) = auth {
+            out.metadata_mut().insert("authorization", val);
+        }
+        let mut client = DtltoServiceClient::new(self.upstream.clone())
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+        client.request_rlib_split_upload_plan(out).await
+    }
+
+    async fn confirm_rlib_split_upload(
+        &self,
+        request: Request<ConfirmRlibSplitUploadRequest>,
+    ) -> Result<Response<ConfirmRlibSplitUploadResponse>, Status> {
+        let auth = request.metadata().get("authorization").cloned();
+        let mut out = Request::new(request.into_inner());
+        if let Some(val) = auth {
+            out.metadata_mut().insert("authorization", val);
+        }
+        let mut client = DtltoServiceClient::new(self.upstream.clone())
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+        client.confirm_rlib_split_upload(out).await
+    }
+
+    async fn lookup_rlib_split_cache(
+        &self,
+        request: Request<LookupRlibSplitCacheRequest>,
+    ) -> Result<Response<LookupRlibSplitCacheResponse>, Status> {
+        let auth = request.metadata().get("authorization").cloned();
+        let mut out = Request::new(request.into_inner());
+        if let Some(val) = auth {
+            out.metadata_mut().insert("authorization", val);
+        }
+        let mut client = DtltoServiceClient::new(self.upstream.clone())
+            .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
+        client.lookup_rlib_split_cache(out).await
+    }
 }
 
 struct ClientProxy {
@@ -1619,7 +1699,7 @@ fn write_client_config(
     write_file(
         &cfg_path,
         &format!(
-            "[client]\ncoordinator_url = \"{coord_url}\"\nauth_token_file = \"{}\"\nallow_insecure_http_token = true\nthin_target = true\nthin_binaries = \"off\"\nlocal_ac_enabled = false\ncache_linked_binaries = false\n",
+            "[client]\ncoordinator_url = \"{coord_url}\"\nauth_token_file = \"{}\"\nallow_insecure_http_token = true\nthin_target = true\nthin_binaries = \"off\"\nthinlto_scope = \"full\"\nlocal_ac_enabled = false\ncache_linked_binaries = false\n",
             token_path.display()
         ),
     );
@@ -1661,7 +1741,7 @@ fn configure_mock_s3(cfg: &mut Config, endpoint_url: &str) {
 }
 
 fn clean_app_bin_target(target_root: &Path) {
-    let debug_dir = target_root.join("shardc/debug");
+    let debug_dir = target_root.join("shardc-full/debug");
     for name in ["app_bin", "app_bin.d"] {
         let p = debug_dir.join(name);
         if p.exists() {
@@ -1728,7 +1808,7 @@ async fn m2_s3_dtlto_packs_transient_inputs_bypasses_coordinator_disk_and_cleans
     .await;
     let client_proxy = ClientProxy::start(coord.channel.clone()).await;
 
-    let w_leader = RealWorkerHandle::spawn(&worker_proxy.proxy_url, "w-leader", leader_secret, 1);
+    let w_leader = RealWorkerHandle::spawn(&worker_proxy.proxy_url, "w-leader", leader_secret.clone(), 1);
     let w_peer = RealWorkerHandle::spawn(&worker_proxy.proxy_url, "w-peer", peer_secret, 4);
 
     coord.wait_for_worker_registered("w-leader").await;
@@ -1771,7 +1851,7 @@ async fn m2_s3_dtlto_packs_transient_inputs_bypasses_coordinator_disk_and_cleans
         .unwrap();
     assert_output_ok(&out1, "M2 S3 DTLTO Batch 1 build");
 
-    let app_bin = ws.path().join("target/shardc/debug/app_bin");
+    let app_bin = ws.path().join("target/shardc-full/debug/app_bin");
     assert_is_elf64_executable_0755(&app_bin);
     assert_eq!(
         run_binary_stdout(&app_bin).await,
@@ -1918,6 +1998,12 @@ async fn m2_s3_dtlto_packs_transient_inputs_bypasses_coordinator_disk_and_cleans
         .count();
 
     // --- Batch 2: Identical rebuild -> 100% Cloud ThinLTO Object Cache hit, 0 S3 transient PUTs ---
+    // Restart w-leader with a fresh data_dir/prelink cache so Batch 2 exercises Coordinator + S3
+    // Cloud ThinLTO Object Cache rather than hitting w-leader's local thinlto_prelink_v6 cache.
+    w_leader.shutdown().await;
+    coord.wait_for_worker_deregistered("w-leader").await;
+    let w_leader = RealWorkerHandle::spawn(&worker_proxy.proxy_url, "w-leader", leader_secret, 1);
+    coord.wait_for_worker_registered("w-leader").await;
     clean_app_bin_target(&ws.path().join("target"));
     let out2 = env
         .shardc_command(
@@ -2235,7 +2321,7 @@ async fn m2_s3_dtlto_private_duplicate_output_uses_non_promoted_transient_fallba
     let (env_b, out_b) = build_b_task.await.unwrap();
     assert_output_ok(&out_b, "Tenant B build");
 
-    let app_bin = ws.path().join("target/shardc/debug/app_bin");
+    let app_bin = ws.path().join("target/shardc-full/debug/app_bin");
     assert_is_elf64_executable_0755(&app_bin);
     assert_eq!(
         run_binary_stdout(&app_bin).await,
@@ -2326,7 +2412,7 @@ async fn m2_s3_dtlto_falls_back_to_coordinator_transient_when_s3_unconfigured() 
         .unwrap();
     assert_output_ok(&out, "non-S3 fallback DTLTO build");
 
-    let app_bin = ws.path().join("target/shardc/debug/app_bin");
+    let app_bin = ws.path().join("target/shardc-full/debug/app_bin");
     assert_is_elf64_executable_0755(&app_bin);
     assert_eq!(
         run_binary_stdout(&app_bin).await,
