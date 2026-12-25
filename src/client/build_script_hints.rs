@@ -360,20 +360,13 @@ pub fn day0_tikv_jemalloc_sys_seed(
     }
 
     let target_prefix = format!("{}_", target.to_uppercase().replace('-', "_"));
-    const DISALLOWED_OVERRIDES: &[&str] = &[
-        "JEMALLOC_OVERRIDE",
-        "JEMALLOC_SYS_WITH_MALLOC_CONF",
-        "JEMALLOC_SYS_WITH_LG_PAGE",
-        "JEMALLOC_SYS_WITH_LG_HUGEPAGE",
-        "JEMALLOC_SYS_WITH_LG_QUANTUM",
-        "JEMALLOC_SYS_WITH_LG_VADDR",
-        "LDFLAGS",
-        "CPPFLAGS",
-    ];
-    for var in DISALLOWED_OVERRIDES {
-        if env.contains_key(*var) || env.contains_key(&format!("{target_prefix}{var}")) {
-            return None;
-        }
+    // Only JEMALLOC_OVERRIDE alters emitted cargo:rustc-* directives (JEMALLOC_SYS_WITH_*,
+    // LDFLAGS, and CPPFLAGS only pass flags to ./configure and emit rerun-if-env-changed,
+    // which is rewritten from real stdout on verification success).
+    if env.contains_key("JEMALLOC_OVERRIDE")
+        || env.contains_key(&format!("{target_prefix}JEMALLOC_OVERRIDE"))
+    {
+        return None;
     }
 
     let mut canonical_directives = Vec::new();
@@ -609,12 +602,24 @@ mod tests {
 
         let mut with_target_override = env.clone();
         with_target_override.insert(
-            "X86_64_UNKNOWN_LINUX_GNU_JEMALLOC_SYS_WITH_MALLOC_CONF".to_string(),
-            "narenas:1".to_string(),
+            "X86_64_UNKNOWN_LINUX_GNU_JEMALLOC_OVERRIDE".to_string(),
+            "/opt/libjemalloc.a".to_string(),
         );
         assert!(
             day0_tikv_jemalloc_sys_seed("tikv-jemalloc-sys", "0.6.0", &with_target_override)
                 .is_none()
+        );
+
+        // Configure-only tuning vars (e.g. Databend's JEMALLOC_SYS_WITH_MALLOC_CONF) do NOT
+        // change cargo:rustc-* directives and remain eligible for Day-0 speculation.
+        let mut with_malloc_conf = env.clone();
+        with_malloc_conf.insert(
+            "JEMALLOC_SYS_WITH_MALLOC_CONF".to_string(),
+            "percpu_arena:percpu,background_thread:true".to_string(),
+        );
+        assert_eq!(
+            day0_tikv_jemalloc_sys_seed("tikv-jemalloc-sys", "0.6.0+5.3.0-patched", &with_malloc_conf),
+            Some(seed_06)
         );
 
         // Unsupported version / target / crate rejected.
