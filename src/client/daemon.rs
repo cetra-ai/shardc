@@ -3737,6 +3737,7 @@ fn build_report_request_from_spans(
                         fleet_compute_ms: t.fleet_compute_ms,
                         slowest_task_ms: t.slowest_task_ms,
                         slowest_bc_name,
+                        stage_breakdown: String::new(),
                     })
                 }
             }),
@@ -3846,6 +3847,7 @@ fn build_report_request_from_spans(
             fleet_compute_ms: dtlto_fleet_compute_ms,
             slowest_task_ms: dtlto_slowest_task_ms,
             slowest_bc_name: dtlto_slowest_bc_name,
+            stage_breakdown: String::new(),
         })
     };
 

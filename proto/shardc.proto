@@ -468,6 +468,7 @@ message DtltoJobTelemetry {
   uint64 fleet_compute_ms = 17;
   uint64 slowest_task_ms = 18;
   string slowest_bc_name = 19;
+  string stage_breakdown = 20;
 }
 
 message BinaryDeltaDelivery {

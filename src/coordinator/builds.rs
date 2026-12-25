@@ -949,6 +949,7 @@ fn stored_dtlto_to_proto(d: StoredDtltoTelemetry) -> DtltoJobTelemetry {
         fleet_compute_ms: d.fleet_compute_ms,
         slowest_task_ms: d.slowest_task_ms,
         slowest_bc_name: d.slowest_bc_name,
+        stage_breakdown: String::new(),
     }
 }
 
@@ -3951,6 +3952,7 @@ mod tests {
             fleet_compute_ms: 80,
             slowest_task_ms: 45,
             slowest_bc_name: "alpha.rcgu.o".to_string(),
+            stage_breakdown: String::new(),
         });
         span2.dtlto_telemetry = Some(DtltoJobTelemetry {
             jobs: 6,
@@ -3972,6 +3974,7 @@ mod tests {
             fleet_compute_ms: 120,
             slowest_task_ms: 90,
             slowest_bc_name: "beta\x1b[31m.rcgu.o".to_string(),
+            stage_breakdown: String::new(),
         });
         req_synth.spans.push(span2);
         let synth_id = store.record_build("acme", req_synth).unwrap();

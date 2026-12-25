@@ -3449,6 +3449,7 @@ mod tests {
                         fleet_compute_ms: 888,
                         slowest_task_ms: 999,
                         slowest_bc_name: "spoofed.bc".to_string(),
+                        stage_breakdown: String::new(),
                     }),
                 },
                 &default_rustc_spec(),
