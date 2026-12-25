@@ -693,6 +693,12 @@ pub enum DaemonRequest {
     InspectDepFiles {
         paths: Vec<PathBuf>,
     },
+    ResolveTransitiveDeps {
+        dag_root: PathBuf,
+        direct_extern_paths: Vec<PathBuf>,
+        dep_search_dirs: Vec<crate::client::classify::SearchDir>,
+        prefer_rmeta: bool,
+    },
     ExecuteRemote {
         coordinator_url: String,
         request: SerializedExecuteRequest,
@@ -1168,6 +1174,9 @@ pub enum DaemonResponse {
     },
     HashedFiles { digests: Vec<Option<String>> },
     InspectedDepFiles { entries: Vec<Option<DepFileInfo>> },
+    TransitiveDepsResolved {
+        resolved: Option<crate::client::dag::ResolvedDepsWire>,
+    },
     ExecuteRemotePipelinedMetadata {
         rel_path: String,
         digest: String,
@@ -4404,6 +4413,7 @@ pub struct BuildLeaseGuard {
 struct DaemonState {
     jobserver: LocalSlotBroker,
     hash_cache: Arc<FileHashCache>,
+    dag_cache: Arc<crate::client::dag::DagReadCache>,
     probe_cache: ProbeCache,
     transport: CoordinatorClientTransport,
     channels: Mutex<HashMap<(String, String), (u64, CoordinatorChannel)>>,
@@ -7040,6 +7050,7 @@ pub async fn run_daemon_with_shutdown(
     let state = Arc::new(DaemonState {
         jobserver,
         hash_cache: Arc::new(FileHashCache::new(FILE_HASH_CACHE_MAX_ENTRIES)),
+        dag_cache: Arc::new(crate::client::dag::DagReadCache::default()),
         probe_cache: ProbeCache::new(PROBE_CACHE_TTL),
         transport,
         channels: Mutex::new(HashMap::new()),
@@ -7537,6 +7548,34 @@ async fn handle_connection_with_guard(
             write_json_frame(
                 &mut write_half,
                 &DaemonResponse::InspectedDepFiles { entries },
+            )
+            .await?;
+        }
+
+        DaemonRequest::ResolveTransitiveDeps {
+            dag_root,
+            direct_extern_paths,
+            dep_search_dirs,
+            prefer_rmeta,
+        } => {
+            let hash_cache = state.hash_cache.clone();
+            let dag_cache = Arc::clone(&state.dag_cache);
+            let resolved = tokio::task::spawn_blocking(move || {
+                let dag_store = crate::client::dag::DagStore::with_read_cache(dag_root, dag_cache);
+                dag_store
+                    .resolve_transitive_closure_in_process(
+                        &direct_extern_paths,
+                        &dep_search_dirs,
+                        prefer_rmeta,
+                        |p| hash_cache.inspect_dep_file(p).ok(),
+                    )
+                    .map(crate::client::dag::ResolvedDepsWire::from)
+            })
+            .await
+            .context("ResolveTransitiveDeps blocking task failed")?;
+            write_json_frame(
+                &mut write_half,
+                &DaemonResponse::TransitiveDepsResolved { resolved },
             )
             .await?;
         }
@@ -20157,6 +20196,40 @@ impl DaemonClient {
         }
     }
 
+    pub async fn resolve_transitive_deps(
+        &self,
+        dag_root: &Path,
+        direct_extern_paths: &[PathBuf],
+        dep_search_dirs: &[crate::client::classify::SearchDir],
+        prefer_rmeta: bool,
+    ) -> anyhow::Result<Option<crate::client::dag::ResolvedDeps>> {
+        let mut stream = IpcStream::connect(&self.socket_path)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to connect to daemon socket {}",
+                    self.socket_path.display()
+                )
+            })?;
+        write_json_frame(
+            &mut stream,
+            &DaemonRequest::ResolveTransitiveDeps {
+                dag_root: dag_root.to_path_buf(),
+                direct_extern_paths: direct_extern_paths.to_vec(),
+                dep_search_dirs: dep_search_dirs.to_vec(),
+                prefer_rmeta,
+            },
+        )
+        .await?;
+        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            DaemonResponse::TransitiveDepsResolved { resolved } => {
+                Ok(resolved.map(crate::client::dag::ResolvedDeps::from))
+            }
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
     pub async fn execute_remote(
         &self,
         coordinator_url: &str,
@@ -22685,6 +22758,199 @@ esac
     }
 
     #[tokio::test]
+    async fn daemon_resolve_transitive_deps_single_rpc_matches_direct_closure() {
+        use crate::client::classify::{DirectExtern, SearchDir};
+        use crate::client::dag::{
+            ArtifactKind, DagStore, DepEntry, NativeLibKind, NativeLibSpec,
+            SHADOW_TAINT_RECORD_VERSION, ShadowTaintRecord,
+        };
+        use crate::stub::{StubArtifactKind, StubMetadata, write_stub_atomic};
+
+        let dir = tempfile::tempdir().unwrap();
+        let dag_root = dir.path().join("dag");
+        let deps_dir = dir.path().join("deps");
+        let extra_dir = dir.path().join("extra");
+        std::fs::create_dir_all(&deps_dir).unwrap();
+        std::fs::create_dir_all(&extra_dir).unwrap();
+
+        let dag = DagStore::new(dag_root.clone());
+
+        let write_file_and_hash = |path: &Path, bytes: &[u8]| -> String {
+            std::fs::write(path, bytes).unwrap();
+            blake3::hash(bytes).to_hex().to_string()
+        };
+
+        let leaf_path = extra_dir.join("libleaf-111.rlib");
+        let leaf_digest = write_file_and_hash(&leaf_path, b"leaf rlib bytes");
+        dag.record(&leaf_digest, &[]).unwrap();
+        dag.record_native_libs(
+            &leaf_digest,
+            &[NativeLibSpec {
+                kind: NativeLibKind::Dylib,
+                name: "z".to_string(),
+                verbatim: false,
+                bundle: true,
+            }],
+        )
+        .unwrap();
+        dag.record_shadow_taint(
+            &leaf_digest,
+            &ShadowTaintRecord {
+                version: SHADOW_TAINT_RECORD_VERSION,
+                crate_name: "leaf".to_string(),
+                rustc_path: PathBuf::from("/usr/bin/rustc"),
+                raw_args: vec![],
+                cwd: dir.path().to_path_buf(),
+                emit_root: deps_dir.clone(),
+                client_env: vec![],
+            },
+        )
+        .unwrap();
+
+        let mid_rlib_path = deps_dir.join("libmid-222.rlib");
+        let mid_rmeta_path = deps_dir.join("libmid-222.rmeta");
+        let mid_rlib_digest = write_file_and_hash(&mid_rlib_path, b"mid rlib bytes");
+        let mid_rmeta_digest = write_file_and_hash(&mid_rmeta_path, b"mid rmeta bytes");
+        dag.record_bidirectional_pair(
+            "libmid-222.rlib",
+            &mid_rlib_digest,
+            "libmid-222.rmeta",
+            &mid_rmeta_digest,
+        )
+        .unwrap();
+        let mid_deps = vec![DepEntry {
+            filename: "libleaf-111.rlib".to_string(),
+            digest: leaf_digest.clone(),
+            artifact_kind: ArtifactKind::Rlib,
+        }];
+        dag.record(&mid_rlib_digest, &mid_deps).unwrap();
+        dag.record(&mid_rmeta_digest, &mid_deps).unwrap();
+
+        let pm_so_path = deps_dir.join("libpm-333.so");
+        let pm_digest = blake3::hash(b"proc macro so bytes").to_hex().to_string();
+        write_stub_atomic(
+            &pm_so_path,
+            &StubMetadata {
+                digest: pm_digest.clone(),
+                size_bytes: 12_345,
+                is_executable: true,
+                artifact_kind: StubArtifactKind::So,
+                linked_glibc: Some((2, 34)),
+            },
+        )
+        .unwrap();
+        dag.record(&pm_digest, &[]).unwrap();
+
+        let top_rlib_path = deps_dir.join("libtop-444.rlib");
+        let top_rmeta_path = deps_dir.join("libtop-444.rmeta");
+        let top_rlib_digest = write_file_and_hash(&top_rlib_path, b"top rlib bytes");
+        let top_rmeta_digest = write_file_and_hash(&top_rmeta_path, b"top rmeta bytes");
+        dag.record_bidirectional_pair(
+            "libtop-444.rlib",
+            &top_rlib_digest,
+            "libtop-444.rmeta",
+            &top_rmeta_digest,
+        )
+        .unwrap();
+        let top_deps = vec![
+            DepEntry {
+                filename: "libmid-222.rlib".to_string(),
+                digest: mid_rlib_digest.clone(),
+                artifact_kind: ArtifactKind::Rlib,
+            },
+            DepEntry {
+                filename: "libpm-333.so".to_string(),
+                digest: pm_digest.clone(),
+                artifact_kind: ArtifactKind::So,
+            },
+        ];
+        dag.record(&top_rlib_digest, &top_deps).unwrap();
+        dag.record(&top_rmeta_digest, &top_deps).unwrap();
+
+        let socket_path = dir.path().join("resolve_dag.sock");
+        let cfg = test_config(dir.path(), Some(2));
+        let (_shutdown_tx, shutdown_rx) = oneshot::channel();
+        let daemon_sock = socket_path.clone();
+        let daemon_task = tokio::spawn(async move {
+            run_daemon_with_shutdown(&cfg, daemon_sock, Duration::from_secs(30), shutdown_rx).await
+        });
+        wait_socket_ready(&socket_path).await;
+
+        let client = DaemonClient::for_socket(&socket_path);
+        let search_dirs = vec![
+            SearchDir {
+                path: deps_dir.clone(),
+                idx: 0,
+            },
+            SearchDir {
+                path: extra_dir.clone(),
+                idx: 1,
+            },
+        ];
+        let direct_externs = vec![DirectExtern {
+            arg_idx: 0,
+            attached_eq: false,
+            prefix_with_eq: "top=".to_string(),
+            crate_name: "top".to_string(),
+            path: top_rlib_path.clone(),
+        }];
+
+        let expected_false = dag
+            .resolve_transitive_closure_with_daemon_mode(
+                &direct_externs,
+                &search_dirs,
+                &client,
+                false,
+            )
+            .await
+            .unwrap();
+        let actual_false = client
+            .resolve_transitive_deps(dag.root(), &[top_rlib_path.clone()], &search_dirs, false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(actual_false, expected_false);
+
+        let expected_true = dag
+            .resolve_transitive_closure_with_daemon_mode(
+                &direct_externs,
+                &search_dirs,
+                &client,
+                true,
+            )
+            .await
+            .unwrap();
+        let actual_true = client
+            .resolve_transitive_deps(dag.root(), &[top_rlib_path.clone()], &search_dirs, true)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(actual_true, expected_true);
+
+        // Missing extern returns Ok(None) (same as direct closure).
+        let missing_path = deps_dir.join("libmissing-999.rlib");
+        assert_eq!(
+            client
+                .resolve_transitive_deps(dag.root(), &[missing_path], &search_dirs, false)
+                .await
+                .unwrap(),
+            None
+        );
+
+        // Positive DagReadCache survives removal of DAG metadata files on disk.
+        std::fs::remove_dir_all(&dag_root).unwrap();
+        let cached_false = client
+            .resolve_transitive_deps(dag.root(), &[top_rlib_path], &search_dirs, false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cached_false, expected_false);
+
+        client.shutdown().await.unwrap();
+        daemon_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
     async fn daemon_idle_timeout_exits_and_removes_socket() {
         let dir = tempfile::tempdir().unwrap();
         let socket_path = dir.path().join("idle.sock");
@@ -23159,6 +23425,7 @@ esac
         let state = DaemonState {
             jobserver,
             hash_cache: Arc::new(FileHashCache::new(16)),
+            dag_cache: Arc::new(crate::client::dag::DagReadCache::default()),
             probe_cache: ProbeCache::new(PROBE_CACHE_TTL),
             transport: CoordinatorClientTransport::default(),
             channels: Mutex::new(HashMap::new()),
@@ -23309,6 +23576,7 @@ esac
         let state = Arc::new(DaemonState {
             jobserver,
             hash_cache: Arc::new(FileHashCache::new(16)),
+            dag_cache: Arc::new(crate::client::dag::DagReadCache::default()),
             probe_cache: ProbeCache::new(PROBE_CACHE_TTL),
             transport: CoordinatorClientTransport::default(),
             channels: Mutex::new(HashMap::new()),
@@ -23533,6 +23801,7 @@ esac
         let state = DaemonState {
             jobserver,
             hash_cache: Arc::new(FileHashCache::new(16)),
+            dag_cache: Arc::new(crate::client::dag::DagReadCache::default()),
             probe_cache: ProbeCache::new(PROBE_CACHE_TTL),
             transport: CoordinatorClientTransport::default(),
             channels: Mutex::new(HashMap::new()),
@@ -24716,6 +24985,7 @@ esac
         Arc::new(DaemonState {
             jobserver,
             hash_cache: Arc::new(FileHashCache::new(16)),
+            dag_cache: Arc::new(crate::client::dag::DagReadCache::default()),
             probe_cache: ProbeCache::new(PROBE_CACHE_TTL),
             transport: CoordinatorClientTransport::default(),
             channels: Mutex::new(HashMap::new()),
@@ -44244,6 +44514,7 @@ esac
             DaemonState {
                 jobserver,
                 hash_cache: Arc::new(FileHashCache::new(16)),
+                dag_cache: Arc::new(crate::client::dag::DagReadCache::default()),
                 probe_cache: ProbeCache::new(PROBE_CACHE_TTL),
                 transport: CoordinatorClientTransport::default(),
                 channels: Mutex::new(HashMap::new()),
@@ -50703,6 +50974,7 @@ esac
         let state = Arc::new(DaemonState {
             jobserver,
             hash_cache: Arc::new(FileHashCache::new(16)),
+            dag_cache: Arc::new(crate::client::dag::DagReadCache::default()),
             probe_cache: ProbeCache::new(PROBE_CACHE_TTL),
             transport: CoordinatorClientTransport::default(),
             channels: Mutex::new(HashMap::new()),
@@ -51026,6 +51298,7 @@ esac
             Arc::new(DaemonState {
                 jobserver: LocalSlotBroker::new(sub_dir.join("js"), 2).unwrap(),
                 hash_cache: Arc::clone(&base_state.hash_cache),
+                dag_cache: Arc::new(crate::client::dag::DagReadCache::default()),
                 probe_cache: ProbeCache::new(PROBE_CACHE_TTL),
                 transport: CoordinatorClientTransport::default(),
                 channels: Mutex::new(HashMap::new()),
@@ -51447,6 +51720,7 @@ esac
             let state = Arc::new(DaemonState {
                 jobserver: LocalSlotBroker::new(sub_dir.join("js"), 2).unwrap(),
                 hash_cache: Arc::clone(&base_state.hash_cache),
+                dag_cache: Arc::new(crate::client::dag::DagReadCache::default()),
                 probe_cache: ProbeCache::new(PROBE_CACHE_TTL),
                 transport: t,
                 channels: Mutex::new(HashMap::new()),
@@ -52075,6 +52349,7 @@ esac
             let state = Arc::new(DaemonState {
                 jobserver: LocalSlotBroker::new(sub_dir.join("js"), 2).unwrap(),
                 hash_cache: Arc::clone(&base_state.hash_cache),
+                dag_cache: Arc::new(crate::client::dag::DagReadCache::default()),
                 probe_cache: ProbeCache::new(PROBE_CACHE_TTL),
                 transport: t,
                 channels: Mutex::new(HashMap::new()),
@@ -52531,6 +52806,7 @@ esac
         let state = Arc::new(DaemonState {
             jobserver: LocalSlotBroker::new(dir.join("js"), 2).unwrap(),
             hash_cache: Arc::clone(&base_state.hash_cache),
+            dag_cache: Arc::new(crate::client::dag::DagReadCache::default()),
             probe_cache: ProbeCache::new(PROBE_CACHE_TTL),
             transport: CoordinatorClientTransport::default(),
             channels: Mutex::new(HashMap::new()),

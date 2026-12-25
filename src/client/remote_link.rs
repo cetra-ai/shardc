@@ -1008,6 +1008,19 @@ pub(crate) async fn resolve_transitive_deps(
     prefer_rmeta: bool,
 ) -> Option<ResolvedDeps> {
     if let Some(dc) = daemon {
+        let direct_extern_paths: Vec<PathBuf> =
+            direct_externs.iter().map(|e| e.path.clone()).collect();
+        if let Ok(resolved) = dc
+            .resolve_transitive_deps(
+                dag_store.root(),
+                &direct_extern_paths,
+                dep_search_dirs,
+                prefer_rmeta,
+            )
+            .await
+        {
+            return resolved;
+        }
         dag_store
             .resolve_transitive_closure_with_daemon_mode(
                 direct_externs,
