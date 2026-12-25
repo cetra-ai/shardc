@@ -1390,11 +1390,19 @@ pub enum DaemonResponse {
     BuildFinished {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         dtlto_summary: Option<DtltoTelemetry>,
+        #[serde(default)]
+        speculative_mismatch_retry_needed: bool,
     },
     Ack,
     Info(DaemonInfo),
     ShutdownAck,
     Error { message: String },
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct FinishBuildOutcome {
+    pub dtlto_summary: Option<DtltoTelemetry>,
+    pub speculative_mismatch_retry_needed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -8954,7 +8962,8 @@ async fn handle_connection_with_guard(
             wall_ms,
         } => {
             state.speculative_bs.cancel_build(&build_id);
-            let _ = state.speculative_bs.take_mismatch_retry_needed(&build_id);
+            let speculative_mismatch_retry_needed =
+                state.speculative_bs.take_mismatch_retry_needed(&build_id);
             {
                 let mut reg = state
                     .registered_builds
@@ -8995,11 +9004,13 @@ async fn handle_connection_with_guard(
             state
                 .drain_bg_bs_puts(BG_BS_PUT_FINISH_DRAIN_TIMEOUT)
                 .await;
-            let resp = match dtlto_summary {
-                Some(s) => DaemonResponse::BuildFinished {
-                    dtlto_summary: Some(s),
-                },
-                None => DaemonResponse::Ack,
+            let resp = if dtlto_summary.is_some() || speculative_mismatch_retry_needed {
+                DaemonResponse::BuildFinished {
+                    dtlto_summary,
+                    speculative_mismatch_retry_needed,
+                }
+            } else {
+                DaemonResponse::Ack
             };
             write_json_frame(&mut write_half, &resp).await?;
         }
@@ -21692,7 +21703,7 @@ impl DaemonClient {
         build_id: String,
         exit_code: i32,
         wall_ms: u64,
-    ) -> anyhow::Result<Option<DtltoTelemetry>> {
+    ) -> anyhow::Result<FinishBuildOutcome> {
         let mut stream = IpcStream::connect(&self.socket_path)
             .await
             .with_context(|| {
@@ -21711,8 +21722,14 @@ impl DaemonClient {
         )
         .await?;
         match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
-            DaemonResponse::Ack => Ok(None),
-            DaemonResponse::BuildFinished { dtlto_summary } => Ok(dtlto_summary),
+            DaemonResponse::Ack => Ok(FinishBuildOutcome::default()),
+            DaemonResponse::BuildFinished {
+                dtlto_summary,
+                speculative_mismatch_retry_needed,
+            } => Ok(FinishBuildOutcome {
+                dtlto_summary,
+                speculative_mismatch_retry_needed,
+            }),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
         }
@@ -53670,7 +53687,8 @@ esac
             .finish_build("bld-no-dtlto".to_string(), 0, 50)
             .await
             .unwrap();
-        assert_eq!(res_ack, None);
+        assert!(res_ack.dtlto_summary.is_none());
+        assert!(!res_ack.speculative_mismatch_retry_needed);
 
         // 2. Build with DTLTO spans (including >512 spans so pre-cap aggregation & scrubbing are exercised)
         //    returns BuildFinished { dtlto_summary: Some(...) } even without auth token (LAN build).
@@ -53785,10 +53803,13 @@ esac
             .await
             .unwrap();
 
-        let summary = client
+        let finish_outcome = client
             .finish_build("bld-with-dtlto".to_string(), 0, 500)
             .await
-            .unwrap()
+            .unwrap();
+        assert!(!finish_outcome.speculative_mismatch_retry_needed);
+        let summary = finish_outcome
+            .dtlto_summary
             .expect("BuildFinished should return dtlto_summary");
         assert_eq!(summary.jobs, 10);
         assert_eq!(summary.hits, 6);
@@ -56145,6 +56166,108 @@ esac
             client.wait_speculative_build_script(canon_other).await.unwrap(),
             None
         );
+
+        uds_task.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn finish_build_surfaces_speculative_mismatch_retry_needed() {
+        use crate::client::build_script_speculative::{
+            InternalRunObservedRequest, InternalRunObservedResponse, SpeculativeJobOutcome,
+        };
+        use crate::platform::canonicalize_clean;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (state, client, uds_task) = spawn_sweep_test_daemon(dir.path()).await;
+
+        let pkg_dir = dir.path().join("target/debug/build/foo-mismatch");
+        let out_dir = pkg_dir.join("out");
+        let tmp_parent = dir.path().join("tmp");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        std::fs::create_dir_all(&tmp_parent).unwrap();
+        let canon_out = canonicalize_clean(&out_dir).unwrap();
+
+        let resp_template = InternalRunObservedResponse {
+            exit_code: 0,
+            stdout: b"cargo:rustc-cfg=actual_different\n".to_vec(),
+            stderr: Vec::new(),
+            duration_ms: 10,
+            has_rs_files_in_out_dir: false,
+            observer_error: None,
+        };
+        let resp_template_path = dir.path().join("resp-mismatch.json");
+        std::fs::write(
+            &resp_template_path,
+            serde_json::to_string(&resp_template).unwrap(),
+        )
+        .unwrap();
+
+        let helper = dir.path().join("mock-mismatch-helper.sh");
+        std::fs::write(
+            &helper,
+            format!("#!/bin/sh\ncp \"{}\" \"$3\"\n", resp_template_path.display()),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&helper).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&helper, perms).unwrap();
+
+        let req = InternalRunObservedRequest {
+            manifest_dir: dir.path().to_path_buf(),
+            out_dir,
+            private_tmp_parent: tmp_parent,
+            real_binary_path: PathBuf::from("/bin/true"),
+            rustc_sysroot: None,
+            cargo_host_target_lib_dirs: Vec::new(),
+            relocatable_dep_roots: Vec::new(),
+            shardc_readonly_paths: Vec::new(),
+            shardc_rw_dirs: Vec::new(),
+            shardc_staging_dir: None,
+            daemon_socket_path: None,
+            daemon_socket_parent_dir: None,
+            outer_path_entries: Vec::new(),
+            allow_tier2: false,
+            private_jobserver_tokens: 4,
+            program: PathBuf::from("/bin/true"),
+            args: Vec::new(),
+            current_dir: dir.path().to_path_buf(),
+            env: Vec::new(),
+        };
+
+        let build_id = "bld-spec-mismatch".to_string();
+        state
+            .speculative_bs
+            .start_job(
+                build_id.clone(),
+                canon_out.clone(),
+                "hk-mismatch".to_string(),
+                vec!["cargo:rustc-cfg=predicted_value".to_string()],
+                helper,
+                req,
+                state.local_ac.clone(),
+            )
+            .unwrap();
+
+        let wait_outcome = client
+            .wait_speculative_build_script(canon_out)
+            .await
+            .unwrap();
+        assert!(matches!(
+            wait_outcome,
+            Some(SpeculativeJobOutcome::DirectiveMismatch { .. })
+        ));
+
+        let finish_outcome = client
+            .finish_build(build_id.clone(), 1, 100)
+            .await
+            .unwrap();
+        assert!(finish_outcome.dtlto_summary.is_none());
+        assert!(finish_outcome.speculative_mismatch_retry_needed);
+
+        let second_finish = client.finish_build(build_id, 0, 50).await.unwrap();
+        assert!(second_finish.dtlto_summary.is_none());
+        assert!(!second_finish.speculative_mismatch_retry_needed);
 
         uds_task.abort();
     }

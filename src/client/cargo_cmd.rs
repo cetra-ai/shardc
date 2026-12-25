@@ -691,6 +691,13 @@ fn is_builtin_cargo_subcommand(subcmd: &str) -> bool {
     )
 }
 
+fn is_speculative_eligible_cargo_subcommand(subcommand: Option<&str>) -> bool {
+    matches!(
+        subcommand,
+        Some("build" | "b" | "test" | "t" | "run" | "r" | "bench" | "nextest" | "install")
+    )
+}
+
 /// Parses optional leading `+<toolchain>` and leading Cargo global options to find the
 /// subcommand token and the index where outer `--config` flags may be injected.
 pub fn parse_cargo_command(args: &[String]) -> ParsedCargoCommand<'_> {
@@ -2453,6 +2460,12 @@ pub async fn run_cargo(
         None
     };
 
+    let spec_subcmd_eligible = config.client.speculative_build_scripts
+        && config.client.cache_build_scripts
+        && !effective_no_cache
+        && !config.client.disable
+        && is_speculative_eligible_cargo_subcommand(parsed.subcommand);
+
     let mut active_build_id: Option<String> = None;
     let mut build_started: Option<Instant> = None;
     let mut build_lease: Option<crate::client::daemon::BuildLeaseGuard> = None;
@@ -2469,6 +2482,14 @@ pub async fn run_cargo(
         active_build_id = Some(build_id);
         build_started = Some(started);
     }
+    cmd.env(
+        "SHARDC_SPECULATIVE_BUILD_SCRIPTS",
+        if spec_subcmd_eligible && active_build_id.is_some() && build_lease.is_some() {
+            "1"
+        } else {
+            "0"
+        },
+    );
 
     let mut latest_client_version: Option<String> = None;
     let mut cluster_cas_marker: Option<(String, u64)> = None;
@@ -2712,11 +2733,11 @@ pub async fn run_cargo(
         }
     }
 
-    let status = cmd
+    let mut last_status = cmd
         .status()
         .await
         .context("failed to execute cargo")?;
-    let mut exit_code = exit_code_from_status(status);
+    let mut exit_code = exit_code_from_status(last_status);
     if exit_code != 0
         && thin_target_enabled
         && !is_non_project
@@ -2771,6 +2792,14 @@ pub async fn run_cargo(
                 .ok()
                 .and_then(Result::ok);
                 cmd.env("SHARDC_BUILD_ID", &retry_build_id);
+                cmd.env(
+                    "SHARDC_SPECULATIVE_BUILD_SCRIPTS",
+                    if spec_subcmd_eligible && build_lease.is_some() {
+                        "1"
+                    } else {
+                        "0"
+                    },
+                );
                 active_build_id = Some(retry_build_id);
                 build_started = Some(retry_started);
             }
@@ -2784,6 +2813,7 @@ pub async fn run_cargo(
                 .status()
                 .await
                 .context("failed to execute cargo on stale-stub retry")?;
+            last_status = retry_status;
             exit_code = exit_code_from_status(retry_status);
         } else {
             active_build_id = Some(build_id);
@@ -2791,22 +2821,69 @@ pub async fn run_cargo(
         }
     }
     let mut dtlto_summary: Option<crate::client::trace::DtltoTelemetry> = None;
+    let mut speculative_mismatch_retry_needed = false;
     if let (Some(dc), Some(build_id), Some(started)) =
         (daemon.as_ref(), active_build_id, build_started)
     {
         let wall_ms = u64::try_from(started.elapsed().as_millis())
             .unwrap_or(u64::MAX)
             .max(1);
-        dtlto_summary = tokio::time::timeout(
+        let finish_outcome = tokio::time::timeout(
             FINISH_BUILD_RPC_TIMEOUT,
             dc.finish_build(build_id, exit_code, wall_ms),
         )
         .await
         .ok()
         .and_then(Result::ok)
-        .flatten();
+        .unwrap_or_default();
+        dtlto_summary = finish_outcome.dtlto_summary;
+        speculative_mismatch_retry_needed = finish_outcome.speculative_mismatch_retry_needed;
     }
     drop(build_lease);
+
+    if exit_code != 0
+        && speculative_mismatch_retry_needed
+        && !crate::platform::exit_status_signal_killed(&last_status)
+        && let (Some(dc), Some(tpl)) = (daemon.as_ref(), build_start_template.as_ref())
+    {
+        eprintln!(
+            "shardc: build.rs speculation mismatch detected; retrying cargo cleanly once..."
+        );
+        let (retry_build_id, retry_started) = tpl.start_build(dc).await;
+        let retry_lease = tokio::time::timeout(
+            Duration::from_millis(200),
+            dc.hold_build_lease(retry_build_id.clone()),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok);
+        cmd.env("SHARDC_BUILD_ID", &retry_build_id);
+        cmd.env("SHARDC_SPECULATIVE_BUILD_SCRIPTS", "0");
+        if hydration_run_id.is_some() {
+            let retry_run_id = uuid::Uuid::new_v4().to_string();
+            cmd.env(HYDRATION_RUN_ID_ENV, &retry_run_id);
+            hydration_run_id = Some(retry_run_id);
+        }
+
+        let retry_status = cmd
+            .status()
+            .await
+            .context("failed to execute cargo on speculative build-script mismatch retry")?;
+        exit_code = exit_code_from_status(retry_status);
+        let retry_wall_ms = u64::try_from(retry_started.elapsed().as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        let retry_finish_outcome = tokio::time::timeout(
+            FINISH_BUILD_RPC_TIMEOUT,
+            dc.finish_build(retry_build_id, exit_code, retry_wall_ms),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
+        dtlto_summary = retry_finish_outcome.dtlto_summary;
+        drop(retry_lease);
+    }
 
     let force_summary = std::env::var("SHARDC_SUMMARY")
         .ok()
@@ -5501,5 +5578,24 @@ mod tests {
                 "unpacked\n"
             );
         }
+    }
+
+    #[test]
+    fn is_speculative_eligible_cargo_subcommand_allows_build_test_and_blocks_check_clippy_doc() {
+        for allowed in [
+            "build", "b", "test", "t", "run", "r", "bench", "nextest", "install",
+        ] {
+            assert!(
+                is_speculative_eligible_cargo_subcommand(Some(allowed)),
+                "expected `{allowed}` to be speculative-eligible"
+            );
+        }
+        for blocked in ["check", "c", "clippy", "doc", "fix", "metadata", "clean"] {
+            assert!(
+                !is_speculative_eligible_cargo_subcommand(Some(blocked)),
+                "expected `{blocked}` to NOT be speculative-eligible"
+            );
+        }
+        assert!(!is_speculative_eligible_cargo_subcommand(None));
     }
 }

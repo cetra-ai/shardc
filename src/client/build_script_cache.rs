@@ -316,6 +316,24 @@ pub trait BuildScriptCacheBackend: Send + Sync {
     ) {
     }
 
+    async fn lookup_hint(
+        &self,
+        _hint_key: &str,
+    ) -> Option<crate::client::build_script_hints::BuildScriptHintRecord> {
+        None
+    }
+
+    async fn start_speculative(
+        &self,
+        _build_id: String,
+        _canonical_out_dir: PathBuf,
+        _hint_key: String,
+        _predicted_canonical_directives: Vec<String>,
+        _req: crate::client::build_script_speculative::InternalRunObservedRequest,
+    ) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
     async fn hash_files(&self, paths: &[PathBuf]) -> anyhow::Result<Vec<Option<String>>>;
 
     async fn get_host_glibc(&self) -> anyhow::Result<Option<(u32, u32)>>;
@@ -4399,6 +4417,46 @@ async fn capture_and_publish_build_script_run(
     CapturePublishOutcome::Done
 }
 
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn build_internal_run_observed_request(
+    observer_cfg: &crate::client::build_script_observer::ObserverConfig,
+    obs_cmd: &crate::client::build_script_observer::ObservedCommand,
+) -> Option<crate::client::build_script_speculative::InternalRunObservedRequest> {
+    let args: Option<Vec<String>> = obs_cmd
+        .args
+        .iter()
+        .map(|a| a.to_str().map(str::to_owned))
+        .collect();
+    let env: Option<Vec<(String, String)>> = obs_cmd
+        .env
+        .iter()
+        .map(|(k, v)| Some((k.to_str()?.to_owned(), v.to_str()?.to_owned())))
+        .collect();
+    Some(
+        crate::client::build_script_speculative::InternalRunObservedRequest {
+            manifest_dir: observer_cfg.manifest_dir.clone(),
+            out_dir: observer_cfg.out_dir.clone(),
+            private_tmp_parent: observer_cfg.private_tmp_parent.clone(),
+            real_binary_path: observer_cfg.real_binary_path.clone(),
+            rustc_sysroot: observer_cfg.rustc_sysroot.clone(),
+            cargo_host_target_lib_dirs: observer_cfg.cargo_host_target_lib_dirs.clone(),
+            relocatable_dep_roots: observer_cfg.relocatable_dep_roots.clone(),
+            shardc_readonly_paths: observer_cfg.shardc_readonly_paths.clone(),
+            shardc_rw_dirs: observer_cfg.shardc_rw_dirs.clone(),
+            shardc_staging_dir: observer_cfg.shardc_staging_dir.clone(),
+            daemon_socket_path: observer_cfg.daemon_socket_path.clone(),
+            daemon_socket_parent_dir: observer_cfg.daemon_socket_parent_dir.clone(),
+            outer_path_entries: observer_cfg.outer_path_entries.clone(),
+            allow_tier2: observer_cfg.allow_tier2,
+            private_jobserver_tokens: observer_cfg.private_jobserver_tokens.unwrap_or(1).max(1),
+            program: obs_cmd.program.clone(),
+            args: args?,
+            current_dir: obs_cmd.current_dir.clone(),
+            env: env?,
+        },
+    )
+}
+
 /// Executes the full dual-manifest Tier 1 + Tier 2 lookup (local or connected remote with
 /// 1-RTT Tier 1 inline fast path) -> miss (non-empty `OUT_DIR` guard -> M1a `run_observed`
 /// via `tokio::task::spawn_blocking` with `allow_tier2 = tier2_key.is_some()`) -> stdio
@@ -4786,6 +4844,67 @@ pub async fn run_build_script_trampoline_with_backend(
         current_dir: cwd.to_path_buf(),
         env: raw_env.to_vec(),
     };
+    if let Some(build_id) = env.get("SHARDC_BUILD_ID").filter(|v| !v.is_empty())
+        && env
+            .get("SHARDC_SPECULATIVE_BUILD_SCRIPTS")
+            .map(String::as_str)
+            == Some("1")
+    {
+        let hint_key = crate::client::build_script_hints::compute_hint_key(meta, env);
+        let stored_hint = backend.lookup_hint(&hint_key).await;
+        let hint = match stored_hint {
+            Some(h) => Some(h),
+            None => crate::client::build_script_hints::day0_tikv_jemalloc_sys_seed(
+                &meta.crate_name,
+                &meta.crate_version,
+                env,
+            ),
+        };
+        if let Some(hint) = hint
+            && !hint.poisoned
+            && !hint.has_rs_files_in_out_dir
+            && hint.observed_duration_ms
+                >= crate::client::build_script_hints::SPECULATIVE_HINT_MIN_DURATION_MS
+            && let Some(materialized) =
+                crate::client::build_script_hints::materialize_cargo_directives(
+                    &hint.canonical_directives,
+                    out_dir,
+                    manifest_dir,
+                    env,
+                )
+            && let Some(req) = build_internal_run_observed_request(&observer_cfg, &obs_cmd)
+        {
+            let canonical_out_dir =
+                canonicalize_clean(out_dir).unwrap_or_else(|_| out_dir.to_path_buf());
+            match backend
+                .start_speculative(
+                    build_id.to_string(),
+                    canonical_out_dir,
+                    hint_key,
+                    hint.canonical_directives,
+                    req,
+                )
+                .await
+            {
+                Ok(true) => {
+                    let out_bytes = if materialized.is_empty() {
+                        Vec::new()
+                    } else {
+                        format!("{}\n", materialized.join("\n")).into_bytes()
+                    };
+                    write_and_flush_stdio(&out_bytes, b"")?;
+                    return Ok(0);
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    tracing::debug!(
+                        error = %err,
+                        "start_speculative failed; falling back to synchronous build.rs"
+                    );
+                }
+            }
+        }
+    }
     let observed_res = tokio::task::spawn_blocking(move || run_observed(&observer_cfg, &obs_cmd))
         .await
         .context("build-script observer task panicked");
@@ -5319,6 +5438,39 @@ impl BuildScriptCacheBackend for DaemonBuildScriptBackend<'_> {
         if let Err(err) = self.dc.record_build_script_hint(hint_key, hint).await {
             tracing::debug!(error = %err, "record_build_script_hint failed");
         }
+    }
+
+    async fn lookup_hint(
+        &self,
+        hint_key: &str,
+    ) -> Option<crate::client::build_script_hints::BuildScriptHintRecord> {
+        match self.dc.lookup_build_script_hint(hint_key.to_string()).await {
+            Ok(hint) => hint,
+            Err(err) => {
+                tracing::debug!(error = %err, "lookup_build_script_hint failed");
+                None
+            }
+        }
+    }
+
+    async fn start_speculative(
+        &self,
+        build_id: String,
+        canonical_out_dir: PathBuf,
+        hint_key: String,
+        predicted_canonical_directives: Vec<String>,
+        req: crate::client::build_script_speculative::InternalRunObservedRequest,
+    ) -> anyhow::Result<bool> {
+        self.dc
+            .start_speculative_build_script(
+                build_id,
+                canonical_out_dir,
+                hint_key,
+                predicted_canonical_directives,
+                req,
+            )
+            .await
+            .map(|()| true)
     }
 
     async fn hash_files(&self, paths: &[PathBuf]) -> anyhow::Result<Vec<Option<String>>> {
@@ -12109,5 +12261,351 @@ fn main() {
                 PathBuf::from("/tmp/target/debug/build/foo-123/out"),
             ]
         );
+    }
+
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[tokio::test]
+    async fn trampoline_speculative_early_return_emits_materialized_directives_and_respects_poison() {
+        use std::sync::Mutex;
+
+        use crate::client::build_script_hints::{
+            BuildScriptHintRecord, SPECULATIVE_HINT_MIN_DURATION_MS, compute_hint_key,
+            materialize_cargo_directives,
+        };
+        use crate::client::build_script_observer::{ObserverSupportStatus, probe_observer_support};
+        use crate::client::build_script_speculative::InternalRunObservedRequest;
+        use crate::client::daemon::{BuildScriptHitSource, BuildScriptTelemetryEvent};
+
+        if probe_observer_support() != ObserverSupportStatus::Supported {
+            return;
+        }
+
+        #[derive(Default)]
+        struct SpecMockBackend {
+            hints: Mutex<HashMap<String, BuildScriptHintRecord>>,
+            started: Mutex<Vec<(String, PathBuf, String, Vec<String>, InternalRunObservedRequest)>>,
+        }
+
+        #[async_trait::async_trait]
+        impl BuildScriptCacheBackend for SpecMockBackend {
+            async fn lookup_manifest(
+                &self,
+                _tier1_manifest_key: Option<&str>,
+                _tier2_manifest_key: Option<&str>,
+            ) -> anyhow::Result<ManifestLookupResult> {
+                Ok(ManifestLookupResult::default())
+            }
+
+            async fn fetch_result(
+                &self,
+                _cache_epoch: &str,
+                _concrete_key: &str,
+            ) -> anyhow::Result<
+                Option<(
+                    crate::proto::BuildScriptResult,
+                    Vec<u8>,
+                    BuildScriptHitSource,
+                )>,
+            > {
+                Ok(None)
+            }
+
+            async fn publish(
+                &self,
+                _cache_epoch: &str,
+                _manifest_key: &str,
+                _variant_zstd: Vec<u8>,
+                _concrete_key: &str,
+                _result: crate::proto::BuildScriptResult,
+                _zstd_tree_bytes: Vec<u8>,
+            ) -> anyhow::Result<(bool, bool)> {
+                Ok((false, false))
+            }
+
+            async fn record_event(&self, _event: BuildScriptTelemetryEvent) {}
+
+            async fn lookup_hint(&self, hint_key: &str) -> Option<BuildScriptHintRecord> {
+                self.hints.lock().unwrap().get(hint_key).cloned()
+            }
+
+            async fn start_speculative(
+                &self,
+                build_id: String,
+                canonical_out_dir: PathBuf,
+                hint_key: String,
+                predicted_canonical_directives: Vec<String>,
+                req: InternalRunObservedRequest,
+            ) -> anyhow::Result<bool> {
+                self.started.lock().unwrap().push((
+                    build_id,
+                    canonical_out_dir,
+                    hint_key,
+                    predicted_canonical_directives,
+                    req,
+                ));
+                Ok(true)
+            }
+
+            async fn hash_files(&self, paths: &[PathBuf]) -> anyhow::Result<Vec<Option<String>>> {
+                Ok(vec![None; paths.len()])
+            }
+
+            async fn get_host_glibc(&self) -> anyhow::Result<Option<(u32, u32)>> {
+                Ok(None)
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let manifest_dir = tmp.path().join("crate");
+        let priv_dir = tmp.path().join("priv");
+        let out_day0 = tmp.path().join("out_day0");
+        let out_stored = tmp.path().join("out_stored");
+        let out_poisoned = tmp.path().join("out_poisoned");
+        let out_disabled = tmp.path().join("out_disabled");
+        for d in [
+            &manifest_dir,
+            &priv_dir,
+            &out_day0,
+            &out_stored,
+            &out_poisoned,
+            &out_disabled,
+        ] {
+            fs::create_dir_all(d).unwrap();
+        }
+
+        // Real probe binary writes a marker file to OUT_DIR and exits 42 if run synchronously.
+        let probe_rs = tmp.path().join("spec_probe.rs");
+        let probe_exe = tmp.path().join("spec_probe");
+        fs::write(
+            &probe_rs,
+            r#"
+use std::{fs, path::PathBuf};
+fn main() {
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    fs::write(out.join("ran_sync"), b"1").unwrap();
+    std::process::exit(42);
+}
+"#,
+        )
+        .unwrap();
+        let rustc_out = std::process::Command::new("rustc")
+            .arg(&probe_rs)
+            .arg("-o")
+            .arg(&probe_exe)
+            .output()
+            .unwrap();
+        assert!(
+            rustc_out.status.success(),
+            "failed to compile spec_probe: {}",
+            String::from_utf8_lossy(&rustc_out.stderr)
+        );
+
+        let self_exe = tmp.path().join("shardc");
+        let data_dir = tmp.path().join("data");
+        let client_bin_dir = data_dir.join("client").join("bin");
+
+        let make_obs_cfg = |out_dir: &Path| crate::client::build_script_observer::ObserverConfig {
+            manifest_dir: manifest_dir.clone(),
+            out_dir: out_dir.to_path_buf(),
+            private_tmp_parent: priv_dir.clone(),
+            real_binary_path: probe_exe.clone(),
+            rustc_sysroot: None,
+            cargo_host_target_lib_dirs: Vec::new(),
+            relocatable_dep_roots: Vec::new(),
+            shardc_readonly_paths: Vec::new(),
+            shardc_rw_dirs: Vec::new(),
+            shardc_staging_dir: None,
+            daemon_socket_path: None,
+            daemon_socket_parent_dir: None,
+            outer_path_entries: Vec::new(),
+            allow_tier2: false,
+            private_jobserver_tokens: Some(4),
+        };
+
+        let make_env = |out_dir: &Path, spec_flag: &str| {
+            let mut env = HashMap::new();
+            env.insert("SHARDC_BUILD_ID".to_string(), "bld-spec-test".to_string());
+            env.insert(
+                "SHARDC_SPECULATIVE_BUILD_SCRIPTS".to_string(),
+                spec_flag.to_string(),
+            );
+            env.insert(
+                "TARGET".to_string(),
+                "x86_64-unknown-linux-gnu".to_string(),
+            );
+            env.insert("HOST".to_string(), "x86_64-unknown-linux-gnu".to_string());
+            env.insert(
+                "OUT_DIR".to_string(),
+                out_dir.to_string_lossy().into_owned(),
+            );
+            env.insert(
+                "CARGO_MANIFEST_DIR".to_string(),
+                manifest_dir.to_string_lossy().into_owned(),
+            );
+            let raw: Vec<(OsString, OsString)> = env
+                .iter()
+                .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+                .collect();
+            (env, raw)
+        };
+
+        // 1. Day-0 tikv-jemalloc-sys seed triggers speculative early return (exit 0, probe never runs sync).
+        let mut jemalloc_meta = sample_stub_meta("tikv-jemalloc-sys", &"55".repeat(32));
+        jemalloc_meta.crate_version = "0.6.0+5.3.0-patched".to_string();
+        let backend = SpecMockBackend::default();
+        let (env_day0, raw_day0) = make_env(&out_day0, "1");
+        let code_day0 = run_build_script_trampoline_with_backend(
+            &backend,
+            &jemalloc_meta,
+            &probe_exe,
+            &probe_exe,
+            &[],
+            &manifest_dir,
+            &out_day0,
+            &manifest_dir,
+            &env_day0,
+            &raw_day0,
+            &self_exe,
+            &data_dir,
+            &[],
+            make_obs_cfg(&out_day0),
+            None,
+            &client_bin_dir,
+        )
+        .await
+        .unwrap();
+        assert_eq!(code_day0, 0);
+        assert!(!out_day0.join("ran_sync").exists());
+        {
+            let started = backend.started.lock().unwrap();
+            assert_eq!(started.len(), 1);
+            assert_eq!(started[0].0, "bld-spec-test");
+            assert_eq!(started[0].1, canonicalize_clean(&out_day0).unwrap());
+            assert_eq!(started[0].2, compute_hint_key(&jemalloc_meta, &env_day0));
+            assert!(
+                materialize_cargo_directives(&started[0].3, &out_day0, &manifest_dir, &env_day0)
+                    .is_some()
+            );
+            assert_eq!(started[0].4.private_jobserver_tokens, 4);
+        }
+
+        // 2. Stored non-poisoned hint triggers speculative early return with materialized directives.
+        backend.started.lock().unwrap().clear();
+        let stored_meta = sample_stub_meta("custom-slow-sys", &"66".repeat(32));
+        let (env_stored, raw_stored) = make_env(&out_stored, "1");
+        let stored_key = compute_hint_key(&stored_meta, &env_stored);
+        let canonical_directives = vec![
+            "cargo:rustc-cfg=spec_hint_active".to_string(),
+            "cargo:rustc-link-search=native=/__shardc__/out/lib".to_string(),
+        ];
+        backend.hints.lock().unwrap().insert(
+            stored_key.clone(),
+            BuildScriptHintRecord {
+                canonical_directives: canonical_directives.clone(),
+                observed_duration_ms: SPECULATIVE_HINT_MIN_DURATION_MS,
+                has_rs_files_in_out_dir: false,
+                poisoned: false,
+            },
+        );
+        let code_stored = run_build_script_trampoline_with_backend(
+            &backend,
+            &stored_meta,
+            &probe_exe,
+            &probe_exe,
+            &[],
+            &manifest_dir,
+            &out_stored,
+            &manifest_dir,
+            &env_stored,
+            &raw_stored,
+            &self_exe,
+            &data_dir,
+            &[],
+            make_obs_cfg(&out_stored),
+            None,
+            &client_bin_dir,
+        )
+        .await
+        .unwrap();
+        assert_eq!(code_stored, 0);
+        assert!(!out_stored.join("ran_sync").exists());
+        {
+            let started = backend.started.lock().unwrap();
+            assert_eq!(started.len(), 1);
+            assert_eq!(started[0].2, stored_key);
+            assert_eq!(started[0].3, canonical_directives);
+            assert_eq!(
+                materialize_cargo_directives(&started[0].3, &out_stored, &manifest_dir, &env_stored)
+                    .unwrap(),
+                vec![
+                    "cargo:rustc-cfg=spec_hint_active".to_string(),
+                    format!("cargo:rustc-link-search=native={}/lib", out_stored.display()),
+                ]
+            );
+        }
+
+        // 3. Poisoned stored hint blocks Day-0 seed fallback and falls through to synchronous run_observed.
+        backend.started.lock().unwrap().clear();
+        let (env_poisoned, raw_poisoned) = make_env(&out_poisoned, "1");
+        let poisoned_key = compute_hint_key(&jemalloc_meta, &env_poisoned);
+        backend.hints.lock().unwrap().insert(
+            poisoned_key,
+            BuildScriptHintRecord {
+                canonical_directives: vec!["cargo:rustc-cfg=stale".to_string()],
+                observed_duration_ms: SPECULATIVE_HINT_MIN_DURATION_MS,
+                has_rs_files_in_out_dir: false,
+                poisoned: true,
+            },
+        );
+        let code_poisoned = run_build_script_trampoline_with_backend(
+            &backend,
+            &jemalloc_meta,
+            &probe_exe,
+            &probe_exe,
+            &[],
+            &manifest_dir,
+            &out_poisoned,
+            &manifest_dir,
+            &env_poisoned,
+            &raw_poisoned,
+            &self_exe,
+            &data_dir,
+            &[],
+            make_obs_cfg(&out_poisoned),
+            None,
+            &client_bin_dir,
+        )
+        .await
+        .unwrap();
+        assert_eq!(code_poisoned, 42);
+        assert!(out_poisoned.join("ran_sync").exists());
+        assert!(backend.started.lock().unwrap().is_empty());
+
+        // 4. SHARDC_SPECULATIVE_BUILD_SCRIPTS=0 skips speculation even when Day-0 seed matches.
+        backend.started.lock().unwrap().clear();
+        let (env_disabled, raw_disabled) = make_env(&out_disabled, "0");
+        let code_disabled = run_build_script_trampoline_with_backend(
+            &backend,
+            &jemalloc_meta,
+            &probe_exe,
+            &probe_exe,
+            &[],
+            &manifest_dir,
+            &out_disabled,
+            &manifest_dir,
+            &env_disabled,
+            &raw_disabled,
+            &self_exe,
+            &data_dir,
+            &[],
+            make_obs_cfg(&out_disabled),
+            None,
+            &client_bin_dir,
+        )
+        .await
+        .unwrap();
+        assert_eq!(code_disabled, 42);
+        assert!(out_disabled.join("ran_sync").exists());
+        assert!(backend.started.lock().unwrap().is_empty());
     }
 }
