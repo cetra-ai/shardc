@@ -28,24 +28,27 @@ use crate::direct_fetch::{
 };
 use crate::guest_proto::{GuestCapabilities, GuestRustDriver};
 use crate::jobserver::{EpochJobserver, JobserverLease};
+use crate::proto::cas_multipart_service_client::CasMultipartServiceClient;
 use crate::proto::cas_service_client::CasServiceClient;
 use crate::proto::dtlto_service_client::DtltoServiceClient;
 use crate::proto::worker_service_client::WorkerServiceClient;
 use crate::proto::{
-    BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BitcodeCguDone, BitcodeCguEmit,
-    BitcodeCguResult, BitcodeCguTask, BitcodeShardSpec, BlobChunk, CANONICAL_PREFIX,
-    CHUNK_SIZE_BYTES, CJobCompleted, CObjectResult, ConfirmDtltoOutputUploadRequest,
-    ConfirmPresignedUploadsRequest, ConfirmRlibSplitUploadRequest, DeliverShardObjects,
-    DownloadBlobRequest, DtltoLeaderParkRequest, DtltoLeaderResumeRequest, DtltoS3DownloadPlan,
-    DtltoS3UploadPlan, DtltoTransientChunk, ExecuteCRequest, ExecuteRequest,
-    GetPresignedDownloadUrlsRequest, GlibcVersion, HTTP2_CONN_WINDOW_BYTES,
-    HTTP2_STREAM_WINDOW_BYTES, InlineBlob, InputFile, InputKind, JobCompleted, JobExecutionError,
-    JobLinkFallback, JobPipelinedMetadata, JobSlotsReleased, JobSlotsRequest, LinkMode,
-    LookupRlibSplitCacheRequest, MAX_CONCURRENT_CAS_TRANSFERS, MAX_GRPC_MESSAGE_BYTES,
-    MAX_INLINE_C_PREPROCESSED_RAW_BYTES, MAX_INLINE_C_PREPROCESSED_WIRE_BYTES,
-    MAX_INLINE_INPUT_BLOBS, MAX_INLINE_INPUT_FILE_BYTES, MAX_INLINE_INPUT_TOTAL_BYTES,
-    MAX_INLINE_OUTPUT_BLOBS, MAX_INLINE_OUTPUT_FILE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES,
-    OutputFile, PresignedUploadItem, RequestDtltoOutputUploadUrlRequest,
+    AbortPresignedMultipartUploadRequest, BatchDownloadBlobEvent, BatchDownloadBlobsRequest,
+    BitcodeCguDone, BitcodeCguEmit, BitcodeCguResult, BitcodeCguTask, BitcodeShardSpec, BlobChunk,
+    CANONICAL_PREFIX, CHUNK_SIZE_BYTES, CJobCompleted, CObjectResult,
+    CompletePresignedMultipartUploadRequest, CompletedMultipartPart,
+    ConfirmDtltoOutputUploadRequest, ConfirmPresignedUploadsRequest,
+    ConfirmRlibSplitUploadRequest, DeliverShardObjects, DownloadBlobRequest,
+    DtltoLeaderParkRequest, DtltoLeaderResumeRequest, DtltoS3DownloadPlan, DtltoS3UploadPlan,
+    DtltoTransientChunk, ExecuteCRequest, ExecuteRequest, GetPresignedDownloadUrlsRequest,
+    GlibcVersion, HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES, InlineBlob, InputFile,
+    InputKind, JobCompleted, JobExecutionError, JobLinkFallback, JobPipelinedMetadata,
+    JobSlotsReleased, JobSlotsRequest, LinkMode, LookupRlibSplitCacheRequest,
+    MAX_CONCURRENT_CAS_TRANSFERS, MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_C_PREPROCESSED_RAW_BYTES,
+    MAX_INLINE_C_PREPROCESSED_WIRE_BYTES, MAX_INLINE_INPUT_BLOBS, MAX_INLINE_INPUT_FILE_BYTES,
+    MAX_INLINE_INPUT_TOTAL_BYTES, MAX_INLINE_OUTPUT_BLOBS, MAX_INLINE_OUTPUT_FILE_BYTES,
+    MAX_INLINE_OUTPUT_TOTAL_BYTES, OutputFile, PresignedUploadItem,
+    RequestDtltoOutputUploadUrlRequest, RequestPresignedMultipartUploadRequest,
     RequestPresignedUploadUrlsRequest, RequestRlibSplitUploadPlanRequest,
     RlibSplitSliceDisposition, RlibSplitSliceDownload, ShardCompileError, ShardCompleted,
     ShardRole, ShardSpec, ThinLtoBackendDone, ThinLtoBackendTask, ThinLtoBatchCancel,
@@ -232,6 +235,9 @@ const DTLTO_S3_PUT_MAX_ATTEMPTS: usize = 3;
 const PRESIGNED_PUT_CHUNK_BYTES: usize = 512 * 1024;
 const PRESIGNED_PUT_READAHEAD_CHUNKS: usize = 4;
 const LARGE_PRESIGNED_UPLOAD_LOG_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024;
+const PRESIGNED_MULTIPART_THRESHOLD_ZST_BYTES: u64 = 128 * 1024 * 1024;
+const PRESIGNED_MULTIPART_PART_SIZE_BYTES: u64 = 64 * 1024 * 1024;
+const PRESIGNED_MULTIPART_CONCURRENCY: usize = 8;
 
 type DownloadWatchRx = tokio::sync::watch::Receiver<Option<Result<(), String>>>;
 type InFlightDownloadMap = Arc<Mutex<HashMap<CasBlobKey, DownloadWatchRx>>>;
@@ -281,6 +287,7 @@ impl CompletedDtltoPackCache {
 
 pub(crate) struct WorkerCasPool {
     clients: Vec<CasServiceClient<CoordinatorChannel>>,
+    multipart_clients: Vec<CasMultipartServiceClient<CoordinatorChannel>>,
     next_idx: AtomicUsize,
     download_sem: Arc<Semaphore>,
     in_flight_downloads: InFlightDownloadMap,
@@ -291,6 +298,7 @@ pub(crate) struct WorkerCasPool {
     live_upload_supported: AtomicBool,
     presigned_download_supported: AtomicBool,
     presigned_upload_supported: AtomicBool,
+    presigned_multipart_supported: AtomicBool,
     dtlto_output_presign_supported: AtomicBool,
     binary_delta_presign_supported: AtomicBool,
     http_client: reqwest::Client,
@@ -318,6 +326,7 @@ impl WorkerCasPool {
             .expect("failed to build worker S3 HTTP client");
         Self {
             clients,
+            multipart_clients: Vec::new(),
             next_idx: AtomicUsize::new(0),
             download_sem: Arc::new(Semaphore::new(MAX_WORKER_CONCURRENT_CAS_DOWNLOADS)),
             in_flight_downloads: Arc::new(Mutex::new(HashMap::new())),
@@ -328,11 +337,20 @@ impl WorkerCasPool {
             live_upload_supported: AtomicBool::new(true),
             presigned_download_supported: AtomicBool::new(true),
             presigned_upload_supported: AtomicBool::new(true),
+            presigned_multipart_supported: AtomicBool::new(true),
             dtlto_output_presign_supported: AtomicBool::new(true),
             binary_delta_presign_supported: AtomicBool::new(true),
             http_client,
             shutdown_tx,
         }
+    }
+
+    pub(crate) fn with_multipart_clients(
+        mut self,
+        clients: Vec<CasMultipartServiceClient<CoordinatorChannel>>,
+    ) -> Self {
+        self.multipart_clients = clients;
+        self
     }
 
     fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
@@ -346,6 +364,14 @@ impl WorkerCasPool {
     fn next_client(&self) -> CasServiceClient<CoordinatorChannel> {
         let idx = self.next_idx.fetch_add(1, Ordering::Relaxed) % self.clients.len();
         self.clients[idx].clone()
+    }
+
+    fn next_multipart_client(&self) -> Option<CasMultipartServiceClient<CoordinatorChannel>> {
+        if self.multipart_clients.is_empty() {
+            return None;
+        }
+        let idx = self.next_idx.fetch_add(1, Ordering::Relaxed) % self.multipart_clients.len();
+        Some(self.multipart_clients[idx].clone())
     }
 }
 
@@ -1158,6 +1184,239 @@ struct ProactiveRlibUploadContext {
     split_publisher: Option<Arc<dyn crate::worker::rlib_unpack::RlibSplitPublisher>>,
 }
 
+enum MultipartAttemptOutcome {
+    AlreadyConfirmed,
+    FallbackToSinglePut,
+}
+
+enum PresignedPutOutcome {
+    NeedsConfirm,
+    AlreadyConfirmed,
+    FallbackToGrpc,
+}
+
+async fn try_upload_zstd_file_multipart(
+    cas_pool: &WorkerCasPool,
+    http_client: &reqwest::Client,
+    digest: &str,
+    raw_size_bytes: u64,
+    zst_path: &Path,
+    zst_size: u64,
+    part_size_bytes: u64,
+) -> MultipartAttemptOutcome {
+    if part_size_bytes == 0 || zst_size == 0 {
+        return MultipartAttemptOutcome::FallbackToSinglePut;
+    }
+    let expected_part_count = zst_size.div_ceil(part_size_bytes);
+    if !(1..=10_000).contains(&expected_part_count) {
+        return MultipartAttemptOutcome::FallbackToSinglePut;
+    }
+    if !cas_pool
+        .presigned_multipart_supported
+        .load(Ordering::Relaxed)
+    {
+        return MultipartAttemptOutcome::FallbackToSinglePut;
+    }
+    let Some(mut client) = cas_pool.next_multipart_client() else {
+        return MultipartAttemptOutcome::FallbackToSinglePut;
+    };
+
+    let resp = match client
+        .request_presigned_multipart_upload(RequestPresignedMultipartUploadRequest {
+            digest: digest.to_string(),
+            raw_size_bytes,
+            compressed_size_bytes: zst_size,
+            part_size_bytes,
+        })
+        .await
+    {
+        Ok(r) => r.into_inner(),
+        Err(status) if status.code() == tonic::Code::Unimplemented => {
+            cas_pool
+                .presigned_multipart_supported
+                .store(false, Ordering::Relaxed);
+            return MultipartAttemptOutcome::FallbackToSinglePut;
+        }
+        Err(status) => {
+            tracing::debug!(
+                %digest,
+                %status,
+                "RequestPresignedMultipartUpload failed; falling back to single PUT"
+            );
+            return MultipartAttemptOutcome::FallbackToSinglePut;
+        }
+    };
+
+    if resp.already_present {
+        return MultipartAttemptOutcome::AlreadyConfirmed;
+    }
+
+    let expected_count_usize = expected_part_count as usize;
+    let expected_count_u32 = expected_part_count as u32;
+    let upload_id = resp.upload_id;
+    let abort_multipart = |abort_upload_id: String| async move {
+        if !abort_upload_id.is_empty()
+            && let Some(mut abort_client) = cas_pool.next_multipart_client()
+        {
+            let _ = abort_client
+                .abort_presigned_multipart_upload(AbortPresignedMultipartUploadRequest {
+                    digest: digest.to_string(),
+                    upload_id: abort_upload_id,
+                })
+                .await;
+        }
+    };
+
+    if upload_id.is_empty() || resp.part_urls.len() != expected_count_usize {
+        tracing::debug!(
+            %digest,
+            got_parts = resp.part_urls.len(),
+            expected_parts = expected_count_usize,
+            "invalid RequestPresignedMultipartUpload response; aborting and falling back"
+        );
+        abort_multipart(upload_id).await;
+        return MultipartAttemptOutcome::FallbackToSinglePut;
+    }
+
+    let mut seen_parts = HashSet::with_capacity(expected_count_usize);
+    let mut validated_parts: Vec<(u32, reqwest::Url)> = Vec::with_capacity(expected_count_usize);
+    for p in resp.part_urls {
+        if !(1..=expected_count_u32).contains(&p.part_number) || !seen_parts.insert(p.part_number) {
+            tracing::debug!(
+                %digest,
+                part_number = p.part_number,
+                "invalid or duplicate multipart part_number; aborting and falling back"
+            );
+            abort_multipart(upload_id).await;
+            return MultipartAttemptOutcome::FallbackToSinglePut;
+        }
+        match validate_presigned_url(&p.url) {
+            Ok(url) => validated_parts.push((p.part_number, url)),
+            Err(err) => {
+                tracing::debug!(
+                    %digest,
+                    part_number = p.part_number,
+                    error = %err,
+                    "invalid presigned multipart part URL; aborting and falling back"
+                );
+                abort_multipart(upload_id).await;
+                return MultipartAttemptOutcome::FallbackToSinglePut;
+            }
+        }
+    }
+
+    let sem = Arc::new(Semaphore::new(PRESIGNED_MULTIPART_CONCURRENCY));
+    let mut part_join_set: JoinSet<anyhow::Result<CompletedMultipartPart>> = JoinSet::new();
+    for (part_number, url) in validated_parts {
+        let offset = u64::from(part_number - 1) * part_size_bytes;
+        let part_len = (zst_size - offset).min(part_size_bytes);
+        let permit = match Arc::clone(&sem).acquire_owned().await {
+            Ok(p) => p,
+            Err(_) => {
+                part_join_set.abort_all();
+                while part_join_set.join_next().await.is_some() {}
+                abort_multipart(upload_id).await;
+                return MultipartAttemptOutcome::FallbackToSinglePut;
+            }
+        };
+        let http = http_client.clone();
+        let path = zst_path.to_path_buf();
+        part_join_set.spawn(async move {
+            let _permit = permit;
+            let body = open_presigned_file_range_body(&path, offset, part_len)?;
+            let resp = http
+                .put(url)
+                .header(reqwest::header::CONTENT_LENGTH, part_len)
+                .body(body)
+                .send()
+                .await
+                .map_err(|e| anyhow::anyhow!("part {part_number} HTTP PUT failed: {}", e.without_url()))?;
+            if !resp.status().is_success() {
+                anyhow::bail!("part {part_number} HTTP PUT returned {}", resp.status());
+            }
+            let etag = resp
+                .headers()
+                .get(reqwest::header::ETAG)
+                .ok_or_else(|| anyhow::anyhow!("part {part_number} response missing ETag header"))?
+                .to_str()
+                .map_err(|_| anyhow::anyhow!("part {part_number} ETag header is not valid ASCII"))?
+                .trim();
+            anyhow::ensure!(
+                !etag.is_empty() && etag.is_ascii(),
+                "part {part_number} returned empty or non-ASCII ETag"
+            );
+            Ok(CompletedMultipartPart {
+                part_number,
+                etag: etag.to_string(),
+            })
+        });
+    }
+
+    let mut completed_parts: Vec<CompletedMultipartPart> = Vec::with_capacity(expected_count_usize);
+    while let Some(joined) = part_join_set.join_next().await {
+        match joined {
+            Ok(Ok(part)) => completed_parts.push(part),
+            Ok(Err(err)) => {
+                tracing::debug!(
+                    %digest,
+                    error = %err,
+                    "presigned S3 multipart part upload failed; aborting and falling back to single PUT"
+                );
+                part_join_set.abort_all();
+                while part_join_set.join_next().await.is_some() {}
+                abort_multipart(upload_id).await;
+                return MultipartAttemptOutcome::FallbackToSinglePut;
+            }
+            Err(err) => {
+                tracing::debug!(
+                    %digest,
+                    error = %err,
+                    "presigned S3 multipart part task panicked; aborting and falling back to single PUT"
+                );
+                part_join_set.abort_all();
+                while part_join_set.join_next().await.is_some() {}
+                abort_multipart(upload_id).await;
+                return MultipartAttemptOutcome::FallbackToSinglePut;
+            }
+        }
+    }
+
+    completed_parts.sort_by_key(|p| p.part_number);
+    let mut complete_client = cas_pool.next_multipart_client().unwrap_or(client);
+    match complete_client
+        .complete_presigned_multipart_upload(CompletePresignedMultipartUploadRequest {
+            digest: digest.to_string(),
+            upload_id: upload_id.clone(),
+            raw_size_bytes,
+            compressed_size_bytes: zst_size,
+            parts: completed_parts,
+        })
+        .await
+    {
+        Ok(resp) => {
+            if resp.into_inner().confirmed {
+                MultipartAttemptOutcome::AlreadyConfirmed
+            } else {
+                tracing::debug!(
+                    %digest,
+                    "CompletePresignedMultipartUpload returned confirmed=false; aborting and falling back"
+                );
+                abort_multipart(upload_id).await;
+                MultipartAttemptOutcome::FallbackToSinglePut
+            }
+        }
+        Err(status) => {
+            tracing::debug!(
+                %digest,
+                %status,
+                "CompletePresignedMultipartUpload failed; aborting and falling back"
+            );
+            abort_multipart(upload_id).await;
+            MultipartAttemptOutcome::FallbackToSinglePut
+        }
+    }
+}
+
 struct GrpcOutputUploader {
     cas_pool: Arc<WorkerCasPool>,
     cas: Arc<CasStore>,
@@ -1288,20 +1547,29 @@ impl GrpcOutputUploader {
         }
 
         let mut uploaded_entries: Vec<OutputUploadEntry> = Vec::with_capacity(to_upload.len());
+        let mut already_confirmed_entries: Vec<OutputUploadEntry> = Vec::new();
         let mut uploaded_zstd_sizes: HashMap<String, u64> = HashMap::new();
         if !to_upload.is_empty() {
-            let mut join_set: JoinSet<anyhow::Result<(OutputUploadEntry, bool, Option<u64>)>> =
+            let mut join_set: JoinSet<anyhow::Result<(OutputUploadEntry, PresignedPutOutcome, Option<u64>)>> =
                 JoinSet::new();
             for (entry, url) in to_upload {
                 while join_set.len() >= MAX_CONCURRENT_CAS_TRANSFERS {
                     match join_set.join_next().await.expect("join_set non-empty") {
-                        Ok(Ok((entry, true, maybe_zst))) => {
+                        Ok(Ok((entry, PresignedPutOutcome::NeedsConfirm, maybe_zst))) => {
                             if let Some(sz) = maybe_zst {
                                 uploaded_zstd_sizes.insert(entry.digest.clone(), sz);
                             }
                             uploaded_entries.push(entry);
                         }
-                        Ok(Ok((entry, false, _))) => remaining_for_grpc.push(entry),
+                        Ok(Ok((entry, PresignedPutOutcome::AlreadyConfirmed, maybe_zst))) => {
+                            if let Some(sz) = maybe_zst {
+                                uploaded_zstd_sizes.insert(entry.digest.clone(), sz);
+                            }
+                            already_confirmed_entries.push(entry);
+                        }
+                        Ok(Ok((entry, PresignedPutOutcome::FallbackToGrpc, _))) => {
+                            remaining_for_grpc.push(entry);
+                        }
                         Ok(Err(err)) => return Err(err),
                         Err(err) => {
                             return Err(anyhow::Error::from(err)
@@ -1310,6 +1578,7 @@ impl GrpcOutputUploader {
                     }
                 }
 
+                let cas_pool = Arc::clone(&self.cas_pool);
                 let http_client = self.cas_pool.http_client.clone();
                 let cas_tmp_dir = self.cas.temp_dir();
                 join_set.spawn(async move {
@@ -1346,7 +1615,7 @@ impl GrpcOutputUploader {
                                             rel_path,
                                             payload: OutputUploadPayload::Bytes(data),
                                         },
-                                        false,
+                                        PresignedPutOutcome::FallbackToGrpc,
                                         None,
                                     ));
                                 }
@@ -1380,6 +1649,11 @@ impl GrpcOutputUploader {
                                     false
                                 }
                             };
+                            let outcome = if put_ok {
+                                PresignedPutOutcome::NeedsConfirm
+                            } else {
+                                PresignedPutOutcome::FallbackToGrpc
+                            };
                             Ok((
                                 OutputUploadEntry {
                                     digest,
@@ -1388,7 +1662,7 @@ impl GrpcOutputUploader {
                                     rel_path,
                                     payload: OutputUploadPayload::Bytes(data),
                                 },
-                                put_ok,
+                                outcome,
                                 put_ok.then_some(zst_len),
                             ))
                         }
@@ -1415,7 +1689,7 @@ impl GrpcOutputUploader {
                                             rel_path,
                                             payload: OutputUploadPayload::File { path, size_bytes },
                                         },
-                                        false,
+                                        PresignedPutOutcome::FallbackToGrpc,
                                         None,
                                     ));
                                 }
@@ -1427,44 +1701,68 @@ impl GrpcOutputUploader {
                             };
                             let compress_ms = compress_started.elapsed().as_millis() as u64;
                             let put_started = Instant::now();
-                            let put_ok = match open_presigned_file_body(temp_path.as_ref()) {
-                                Ok(body) => match http_client
-                                    .put(url)
-                                    .header(reqwest::header::CONTENT_LENGTH, zst_size)
-                                    .body(body)
-                                    .send()
-                                    .await
-                                {
-                                    Ok(resp) => {
-                                        if resp.status().is_success() {
-                                            true
-                                        } else {
+                            let mut used_multipart = false;
+                            let mut outcome = None;
+                            if zst_size >= PRESIGNED_MULTIPART_THRESHOLD_ZST_BYTES
+                                && matches!(
+                                    try_upload_zstd_file_multipart(
+                                        &cas_pool,
+                                        &http_client,
+                                        &digest,
+                                        size_bytes,
+                                        temp_path.as_ref(),
+                                        zst_size,
+                                        PRESIGNED_MULTIPART_PART_SIZE_BYTES,
+                                    )
+                                    .await,
+                                    MultipartAttemptOutcome::AlreadyConfirmed
+                                )
+                            {
+                                used_multipart = true;
+                                outcome = Some(PresignedPutOutcome::AlreadyConfirmed);
+                            }
+                            let outcome = match outcome {
+                                Some(o) => o,
+                                None => match open_presigned_file_body(temp_path.as_ref()) {
+                                    Ok(body) => match http_client
+                                        .put(url)
+                                        .header(reqwest::header::CONTENT_LENGTH, zst_size)
+                                        .body(body)
+                                        .send()
+                                        .await
+                                    {
+                                        Ok(resp) => {
+                                            if resp.status().is_success() {
+                                                PresignedPutOutcome::NeedsConfirm
+                                            } else {
+                                                tracing::debug!(
+                                                    %digest,
+                                                    status = %resp.status(),
+                                                    "pre-signed S3 PUT returned non-success status; falling back to gRPC"
+                                                );
+                                                PresignedPutOutcome::FallbackToGrpc
+                                            }
+                                        }
+                                        Err(err) => {
                                             tracing::debug!(
                                                 %digest,
-                                                status = %resp.status(),
-                                                "pre-signed S3 PUT returned non-success status; falling back to gRPC"
+                                                error = %err.without_url(),
+                                                "S3 pre-signed PUT failed; falling back to gRPC"
                                             );
-                                            false
+                                            PresignedPutOutcome::FallbackToGrpc
                                         }
-                                    }
+                                    },
                                     Err(err) => {
                                         tracing::debug!(
                                             %digest,
-                                            error = %err.without_url(),
-                                            "S3 pre-signed PUT failed; falling back to gRPC"
+                                            error = %err,
+                                            "failed opening compressed temp file for S3 PUT"
                                         );
-                                        false
+                                        PresignedPutOutcome::FallbackToGrpc
                                     }
                                 },
-                                Err(err) => {
-                                    tracing::debug!(
-                                        %digest,
-                                        error = %err,
-                                        "failed opening compressed temp file for S3 PUT"
-                                    );
-                                    false
-                                }
                             };
+                            let put_ok = !matches!(outcome, PresignedPutOutcome::FallbackToGrpc);
                             let put_ms = put_started.elapsed().as_millis() as u64;
                             if size_bytes >= LARGE_PRESIGNED_UPLOAD_LOG_THRESHOLD_BYTES {
                                 tracing::info!(
@@ -1474,6 +1772,7 @@ impl GrpcOutputUploader {
                                     compress_ms,
                                     put_ms,
                                     put_ok,
+                                    multipart = used_multipart,
                                     "worker large presigned S3 PUT timing"
                                 );
                             }
@@ -1486,7 +1785,7 @@ impl GrpcOutputUploader {
                                     rel_path,
                                     payload: OutputUploadPayload::File { path, size_bytes },
                                 },
-                                put_ok,
+                                outcome,
                                 put_ok.then_some(zst_size),
                             ))
                         }
@@ -1496,13 +1795,21 @@ impl GrpcOutputUploader {
 
             while let Some(joined) = join_set.join_next().await {
                 match joined {
-                    Ok(Ok((entry, true, maybe_zst))) => {
+                    Ok(Ok((entry, PresignedPutOutcome::NeedsConfirm, maybe_zst))) => {
                         if let Some(sz) = maybe_zst {
                             uploaded_zstd_sizes.insert(entry.digest.clone(), sz);
                         }
                         uploaded_entries.push(entry);
                     }
-                    Ok(Ok((entry, false, _))) => remaining_for_grpc.push(entry),
+                    Ok(Ok((entry, PresignedPutOutcome::AlreadyConfirmed, maybe_zst))) => {
+                        if let Some(sz) = maybe_zst {
+                            uploaded_zstd_sizes.insert(entry.digest.clone(), sz);
+                        }
+                        already_confirmed_entries.push(entry);
+                    }
+                    Ok(Ok((entry, PresignedPutOutcome::FallbackToGrpc, _))) => {
+                        remaining_for_grpc.push(entry);
+                    }
                     Ok(Err(err)) => return Err(err),
                     Err(err) => {
                         return Err(anyhow::Error::from(err)
@@ -1572,6 +1879,7 @@ impl GrpcOutputUploader {
                 }
             }
         }
+        local_cas_entries.extend(already_confirmed_entries);
 
         if !local_cas_entries.is_empty()
             && let Some(local_cas) = self.local_cas_for_direct_fetch.as_ref()
@@ -3468,6 +3776,53 @@ fn open_presigned_file_body(path: &Path) -> std::io::Result<reqwest::Body> {
             match file.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
+                    buf.truncate(n);
+                    if tx.blocking_send(Ok(buf)).is_err() {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    let _ = tx.blocking_send(Err(e));
+                    break;
+                }
+            }
+        }
+    });
+    Ok(reqwest::Body::wrap_stream(ReceiverStream::new(rx)))
+}
+
+fn open_presigned_file_range_body(
+    path: &Path,
+    offset: u64,
+    len: u64,
+) -> std::io::Result<reqwest::Body> {
+    use std::io::{Read as _, Seek as _};
+    let mut file = std::fs::File::open(path)?;
+    file.seek(std::io::SeekFrom::Start(offset))?;
+    let (tx, rx) = mpsc::channel::<std::io::Result<Vec<u8>>>(PRESIGNED_PUT_READAHEAD_CHUNKS);
+    tokio::task::spawn_blocking(move || {
+        let mut limited = file.take(len);
+        let mut total_read = 0u64;
+        loop {
+            let remaining = (len - total_read) as usize;
+            if remaining == 0 {
+                break;
+            }
+            let chunk_cap = PRESIGNED_PUT_CHUNK_BYTES.min(remaining);
+            let mut buf = vec![0u8; chunk_cap];
+            match limited.read(&mut buf) {
+                Ok(0) => {
+                    let _ = tx.blocking_send(Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        format!(
+                            "presigned multipart part truncated: read {total_read} < expected {len}"
+                        ),
+                    )));
+                    break;
+                }
+                Ok(n) => {
+                    total_read += n as u64;
                     buf.truncate(n);
                     if tx.blocking_send(Ok(buf)).is_err() {
                         break;
@@ -7618,6 +7973,11 @@ async fn run_worker_inner(
                 .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
                 .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES)
         };
+        let wrap_multipart_client = |ch: Channel| {
+            CasMultipartServiceClient::new(InterceptedService::new(ch, auth_interceptor.clone()))
+                .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+                .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        };
         let dtlto_client = DtltoServiceClient::new(InterceptedService::new(
             first_cas_channel.clone(),
             auth_interceptor.clone(),
@@ -7631,6 +7991,8 @@ async fn run_worker_inner(
         .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
         .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
         let mut cas_clients = Vec::with_capacity(WORKER_CAS_POOL_SIZE);
+        let mut multipart_clients = Vec::with_capacity(WORKER_CAS_POOL_SIZE);
+        multipart_clients.push(wrap_multipart_client(first_cas_channel.clone()));
         cas_clients.push(wrap_cas_client(first_cas_channel));
 
         if WORKER_CAS_POOL_SIZE > 1 {
@@ -7656,7 +8018,10 @@ async fn run_worker_inner(
             };
             for joined in extra_results {
                 match joined {
-                    Ok(Ok(ch)) => cas_clients.push(wrap_cas_client(ch)),
+                    Ok(Ok(ch)) => {
+                        multipart_clients.push(wrap_multipart_client(ch.clone()));
+                        cas_clients.push(wrap_cas_client(ch));
+                    }
                     Ok(Err(err)) => {
                         tracing::debug!(
                             error = %err,
@@ -7673,7 +8038,8 @@ async fn run_worker_inner(
                 }
             }
         }
-        let cas_pool = Arc::new(WorkerCasPool::new(cas_clients));
+        let cas_pool =
+            Arc::new(WorkerCasPool::new(cas_clients).with_multipart_clients(multipart_clients));
 
         let (reg_gen, toolchain_infos) = {
             let guard = toolchains.read().expect("toolchains rwlock poisoned");
@@ -28235,5 +28601,382 @@ cat "$in" > "$out"
         worker_a.bg_uploads.shutdown().await;
         worker_b.bg_uploads.shutdown().await;
         coord.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn worker_multipart_upload_completes_and_falls_back_on_unimplemented() {
+        use std::sync::atomic::AtomicUsize;
+        use crate::proto::cas_multipart_service_server::{
+            CasMultipartService, CasMultipartServiceServer,
+        };
+        use crate::proto::cas_service_server::{CasService, CasServiceServer};
+        use crate::proto::{
+            AbortPresignedMultipartUploadRequest, AbortPresignedMultipartUploadResponse,
+            BlobChunk, CompletePresignedMultipartUploadRequest,
+            CompletePresignedMultipartUploadResponse, ConfirmPresignedUploadsRequest,
+            ConfirmPresignedUploadsResponse, FindMissingBlobsRequest, FindMissingBlobsResponse,
+            GetPresignedDownloadUrlsRequest, GetPresignedDownloadUrlsResponse,
+            PresignedMultipartPartUrl, RequestPresignedMultipartUploadRequest,
+            RequestPresignedMultipartUploadResponse, RequestPresignedUploadUrlsRequest,
+            RequestPresignedUploadUrlsResponse, UploadBlobLiveAck, UploadBlobResponse,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tonic::transport::server::TcpIncoming;
+
+        // Mock HTTP S3 server supporting PUT ?partNumber=N&uploadId=ID
+        let uploaded_parts: Arc<Mutex<HashMap<(String, u32), Vec<u8>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let fail_part_number: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
+
+        let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_addr = http_listener.local_addr().unwrap();
+        let uploaded_parts_srv = Arc::clone(&uploaded_parts);
+        let fail_part_srv = Arc::clone(&fail_part_number);
+        let http_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = http_listener.accept().await else {
+                    break;
+                };
+                let parts_map = Arc::clone(&uploaded_parts_srv);
+                let fail_part = Arc::clone(&fail_part_srv);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end = loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let header_text = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let mut lines = header_text.split("\r\n");
+                    let req_line = lines.next().unwrap_or("");
+                    let mut req_parts = req_line.split_whitespace();
+                    let method = req_parts.next().unwrap_or("");
+                    let path = req_parts.next().unwrap_or("");
+                    let (_base_path, query) = path.split_once('?').unwrap_or((path, ""));
+                    let mut content_length = 0usize;
+                    for line in lines {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_length = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    while buf.len() < header_end + content_length {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body = buf[header_end..header_end + content_length].to_vec();
+
+                    let mut pn: Option<u32> = None;
+                    let mut uid: Option<String> = None;
+                    for kv in query.split('&') {
+                        if let Some((k, v)) = kv.split_once('=') {
+                            if k == "partNumber" {
+                                pn = v.parse().ok();
+                            } else if k == "uploadId" {
+                                uid = Some(v.to_string());
+                            }
+                        }
+                    }
+
+                    if method == "PUT"
+                        && let (Some(part_num), Some(upload_id)) = (pn, uid)
+                    {
+                        if *fail_part.lock().unwrap() == Some(part_num) {
+                            let _ = sock
+                                .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                        } else {
+                            parts_map
+                                .lock()
+                                .unwrap()
+                                .insert((upload_id, part_num), body);
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nETag: \"etag-{part_num}\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        }
+                    } else {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                });
+            }
+        });
+
+        #[derive(Clone)]
+        struct NoopCas;
+
+        #[tonic::async_trait]
+        impl CasService for NoopCas {
+            async fn find_missing_blobs(
+                &self,
+                _r: tonic::Request<FindMissingBlobsRequest>,
+            ) -> Result<tonic::Response<FindMissingBlobsResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            async fn upload_blob(
+                &self,
+                _r: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<UploadBlobResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            type UploadBlobLiveStream =
+                tokio_stream::wrappers::ReceiverStream<Result<UploadBlobLiveAck, tonic::Status>>;
+            async fn upload_blob_live(
+                &self,
+                _r: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            async fn batch_upload_blobs(
+                &self,
+                _r: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<crate::proto::BatchUploadBlobsResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            type DownloadBlobStream =
+                tokio_stream::wrappers::ReceiverStream<Result<BlobChunk, tonic::Status>>;
+            async fn download_blob(
+                &self,
+                _r: tonic::Request<DownloadBlobRequest>,
+            ) -> Result<tonic::Response<Self::DownloadBlobStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            type BatchDownloadBlobsStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::BatchDownloadBlobEvent, tonic::Status>,
+            >;
+            async fn batch_download_blobs(
+                &self,
+                _r: tonic::Request<crate::proto::BatchDownloadBlobsRequest>,
+            ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            async fn renew_session_lease(
+                &self,
+                _r: tonic::Request<crate::proto::RenewSessionLeaseRequest>,
+            ) -> Result<tonic::Response<crate::proto::RenewSessionLeaseResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            async fn release_session_lease(
+                &self,
+                _r: tonic::Request<crate::proto::ReleaseSessionLeaseRequest>,
+            ) -> Result<tonic::Response<crate::proto::ReleaseSessionLeaseResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            async fn get_presigned_download_urls(
+                &self,
+                _r: tonic::Request<GetPresignedDownloadUrlsRequest>,
+            ) -> Result<tonic::Response<GetPresignedDownloadUrlsResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            async fn request_presigned_upload_urls(
+                &self,
+                _r: tonic::Request<RequestPresignedUploadUrlsRequest>,
+            ) -> Result<tonic::Response<RequestPresignedUploadUrlsResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            async fn confirm_presigned_uploads(
+                &self,
+                _r: tonic::Request<ConfirmPresignedUploadsRequest>,
+            ) -> Result<tonic::Response<ConfirmPresignedUploadsResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+        }
+
+        #[derive(Clone)]
+        struct MockMultipartSvc {
+            http_addr: std::net::SocketAddr,
+            unimplemented: Arc<AtomicBool>,
+            next_id: Arc<AtomicUsize>,
+            completed_parts: Arc<Mutex<Vec<Vec<(u32, String)>>>>,
+            aborted_ids: Arc<Mutex<Vec<String>>>,
+        }
+
+        #[tonic::async_trait]
+        impl CasMultipartService for MockMultipartSvc {
+            async fn request_presigned_multipart_upload(
+                &self,
+                request: tonic::Request<RequestPresignedMultipartUploadRequest>,
+            ) -> Result<tonic::Response<RequestPresignedMultipartUploadResponse>, tonic::Status>
+            {
+                if self.unimplemented.load(Ordering::Relaxed) {
+                    return Err(tonic::Status::unimplemented("multipart disabled"));
+                }
+                let req = request.into_inner();
+                let part_count = req.compressed_size_bytes.div_ceil(req.part_size_bytes) as u32;
+                let upload_id = format!("wmp-{}", self.next_id.fetch_add(1, Ordering::SeqCst) + 1);
+                let part_urls = (1..=part_count)
+                    .map(|pn| PresignedMultipartPartUrl {
+                        part_number: pn,
+                        url: format!(
+                            "http://{}/mp/{}?partNumber={pn}&uploadId={upload_id}",
+                            self.http_addr, req.digest
+                        ),
+                    })
+                    .collect();
+                Ok(tonic::Response::new(
+                    RequestPresignedMultipartUploadResponse {
+                        already_present: false,
+                        upload_id,
+                        part_urls,
+                    },
+                ))
+            }
+
+            async fn complete_presigned_multipart_upload(
+                &self,
+                request: tonic::Request<CompletePresignedMultipartUploadRequest>,
+            ) -> Result<tonic::Response<CompletePresignedMultipartUploadResponse>, tonic::Status>
+            {
+                let req = request.into_inner();
+                self.completed_parts.lock().unwrap().push(
+                    req.parts
+                        .into_iter()
+                        .map(|p| (p.part_number, p.etag))
+                        .collect(),
+                );
+                Ok(tonic::Response::new(
+                    CompletePresignedMultipartUploadResponse { confirmed: true },
+                ))
+            }
+
+            async fn abort_presigned_multipart_upload(
+                &self,
+                request: tonic::Request<AbortPresignedMultipartUploadRequest>,
+            ) -> Result<tonic::Response<AbortPresignedMultipartUploadResponse>, tonic::Status>
+            {
+                self.aborted_ids
+                    .lock()
+                    .unwrap()
+                    .push(request.into_inner().upload_id);
+                Ok(tonic::Response::new(
+                    AbortPresignedMultipartUploadResponse {},
+                ))
+            }
+        }
+
+        let unimplemented = Arc::new(AtomicBool::new(false));
+        let completed_parts = Arc::new(Mutex::new(Vec::new()));
+        let aborted_ids = Arc::new(Mutex::new(Vec::new()));
+        let mock_mp = MockMultipartSvc {
+            http_addr,
+            unimplemented: Arc::clone(&unimplemented),
+            next_id: Arc::new(AtomicUsize::new(0)),
+            completed_parts: Arc::clone(&completed_parts),
+            aborted_ids: Arc::clone(&aborted_ids),
+        };
+
+        let grpc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let grpc_addr = grpc_listener.local_addr().unwrap();
+        let incoming = TcpIncoming::from(grpc_listener).with_nodelay(Some(true));
+        let grpc_task = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(CasServiceServer::new(NoopCas))
+                .add_service(CasMultipartServiceServer::new(mock_mp))
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let ch = Endpoint::from_shared(format!("http://{grpc_addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let cas_client =
+            CasServiceClient::new(crate::transport::wrap_unauthenticated_channel(ch.clone()));
+        let mp_client =
+            CasMultipartServiceClient::new(crate::transport::wrap_unauthenticated_channel(ch));
+        let cas_pool = WorkerCasPool::from_single(cas_client).with_multipart_clients(vec![mp_client]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let zst_path = dir.path().join("giant.zst");
+        let zst_bytes = make_prng_bytes(40 * 1024, 0x1d2_0001);
+        std::fs::write(&zst_path, &zst_bytes).unwrap();
+        let digest = blake3::hash(&zst_bytes).to_hex().to_string();
+        let part_size = 16 * 1024; // 3 parts: 16 KiB, 16 KiB, 8 KiB
+
+        // (a) Happy path -> AlreadyConfirmed, all 3 parts uploaded & reassembled
+        let out_happy = try_upload_zstd_file_multipart(
+            &cas_pool,
+            &cas_pool.http_client,
+            &digest,
+            100 * 1024,
+            &zst_path,
+            zst_bytes.len() as u64,
+            part_size,
+        )
+        .await;
+        assert!(matches!(out_happy, MultipartAttemptOutcome::AlreadyConfirmed));
+        assert!(cas_pool.presigned_multipart_supported.load(Ordering::Relaxed));
+        {
+            let comp = completed_parts.lock().unwrap();
+            assert_eq!(comp.len(), 1);
+            assert_eq!(
+                comp[0],
+                vec![
+                    (1, "\"etag-1\"".to_string()),
+                    (2, "\"etag-2\"".to_string()),
+                    (3, "\"etag-3\"".to_string()),
+                ]
+            );
+        }
+        {
+            let parts = uploaded_parts.lock().unwrap();
+            let mut reassembled = Vec::new();
+            for pn in 1..=3 {
+                reassembled.extend_from_slice(parts.get(&("wmp-1".to_string(), pn)).unwrap());
+            }
+            assert_eq!(reassembled, zst_bytes);
+        }
+
+        // (b) Part 503 failure -> calls AbortPresignedMultipartUpload and falls back
+        *fail_part_number.lock().unwrap() = Some(2);
+        let out_fail = try_upload_zstd_file_multipart(
+            &cas_pool,
+            &cas_pool.http_client,
+            &digest,
+            100 * 1024,
+            &zst_path,
+            zst_bytes.len() as u64,
+            part_size,
+        )
+        .await;
+        assert!(matches!(out_fail, MultipartAttemptOutcome::FallbackToSinglePut));
+        assert_eq!(aborted_ids.lock().unwrap().as_slice(), &["wmp-2"]);
+        *fail_part_number.lock().unwrap() = None;
+
+        // (c) Status::unimplemented -> sets presigned_multipart_supported = false and falls back
+        unimplemented.store(true, Ordering::Relaxed);
+        let out_unimpl = try_upload_zstd_file_multipart(
+            &cas_pool,
+            &cas_pool.http_client,
+            &digest,
+            100 * 1024,
+            &zst_path,
+            zst_bytes.len() as u64,
+            part_size,
+        )
+        .await;
+        assert!(matches!(out_unimpl, MultipartAttemptOutcome::FallbackToSinglePut));
+        assert!(!cas_pool.presigned_multipart_supported.load(Ordering::Relaxed));
+
+        grpc_task.abort();
+        http_task.abort();
     }
 }

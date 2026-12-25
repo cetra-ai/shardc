@@ -325,8 +325,30 @@ pub fn sign_s3_headers(
     payload_sha256_hex: &str,
     now_unix_secs: u64,
 ) -> anyhow::Result<(String, Vec<(String, String)>)> {
+    sign_s3_headers_with_query(cfg, method, object_key, &[], payload_sha256_hex, now_unix_secs)
+}
+
+pub fn sign_s3_headers_with_query(
+    cfg: &S3CasConfig,
+    method: &str,
+    object_key: &str,
+    query_params: &[(&str, &str)],
+    payload_sha256_hex: &str,
+    now_unix_secs: u64,
+) -> anyhow::Result<(String, Vec<(String, String)>)> {
     let (amz_date, date_stamp) = format_sigv4_timestamps(now_unix_secs);
     let (target_url, host_header, canonical_uri) = resolve_s3_target(cfg, object_key)?;
+
+    let mut encoded_params: Vec<(String, String)> = query_params
+        .iter()
+        .map(|(k, v)| (uri_encode(k, true), uri_encode(v, true)))
+        .collect();
+    encoded_params.sort();
+    let canonical_querystring = encoded_params
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("&");
 
     let mut canonical_headers = format!(
         "host:{host_header}\nx-amz-content-sha256:{payload_sha256_hex}\nx-amz-date:{amz_date}\n"
@@ -339,7 +361,7 @@ pub fn sign_s3_headers(
     };
 
     let canonical_request = format!(
-        "{method}\n{canonical_uri}\n\n{canonical_headers}\n{signed_headers}\n{payload_sha256_hex}"
+        "{method}\n{canonical_uri}\n{canonical_querystring}\n{canonical_headers}\n{signed_headers}\n{payload_sha256_hex}"
     );
     let canonical_request_hash = hex_encode_32(&Sha256::digest(canonical_request.as_bytes()).into());
     let scope = format!("{date_stamp}/{}/s3/aws4_request", cfg.region);
@@ -368,7 +390,12 @@ pub fn sign_s3_headers(
     }
     headers.push(("authorization".to_string(), authorization));
 
-    Ok((target_url, headers))
+    let final_url = if canonical_querystring.is_empty() {
+        target_url
+    } else {
+        format!("{target_url}?{canonical_querystring}")
+    };
+    Ok((final_url, headers))
 }
 
 pub fn presign_s3_url(
@@ -385,6 +412,26 @@ pub fn presign_s3_url_with_content_length(
     cfg: &S3CasConfig,
     method: &str,
     object_key: &str,
+    ttl_secs: u64,
+    now_unix_secs: u64,
+    content_length: Option<u64>,
+) -> anyhow::Result<PresignedUrl> {
+    presign_s3_url_with_query(
+        cfg,
+        method,
+        object_key,
+        &[],
+        ttl_secs,
+        now_unix_secs,
+        content_length,
+    )
+}
+
+pub fn presign_s3_url_with_query(
+    cfg: &S3CasConfig,
+    method: &str,
+    object_key: &str,
+    extra_query_params: &[(&str, &str)],
     ttl_secs: u64,
     now_unix_secs: u64,
     content_length: Option<u64>,
@@ -410,17 +457,28 @@ pub fn presign_s3_url_with_content_length(
         None => ("host", format!("host:{host_header}\n")),
     };
 
-    let mut params: Vec<(&str, String)> = vec![
-        ("X-Amz-Algorithm", "AWS4-HMAC-SHA256".to_string()),
-        ("X-Amz-Credential", uri_encode(&credential, true)),
-        ("X-Amz-Date", amz_date.clone()),
-        ("X-Amz-Expires", ttl_secs.to_string()),
-        ("X-Amz-SignedHeaders", uri_encode(signed_headers, true)),
-    ];
+    let mut params: Vec<(String, String)> = extra_query_params
+        .iter()
+        .map(|(k, v)| (uri_encode(k, true), uri_encode(v, true)))
+        .collect();
+    params.push((
+        "X-Amz-Algorithm".to_string(),
+        "AWS4-HMAC-SHA256".to_string(),
+    ));
+    params.push(("X-Amz-Credential".to_string(), uri_encode(&credential, true)));
+    params.push(("X-Amz-Date".to_string(), amz_date.clone()));
+    params.push(("X-Amz-Expires".to_string(), ttl_secs.to_string()));
+    params.push((
+        "X-Amz-SignedHeaders".to_string(),
+        uri_encode(signed_headers, true),
+    ));
     if let Some(ref tok) = cfg.session_token {
-        params.push(("X-Amz-Security-Token", uri_encode(tok.as_str(), true)));
+        params.push((
+            "X-Amz-Security-Token".to_string(),
+            uri_encode(tok.as_str(), true),
+        ));
     }
-    params.sort_by(|a, b| a.0.cmp(b.0));
+    params.sort();
 
     let canonical_querystring = params
         .iter()
@@ -443,6 +501,44 @@ pub fn presign_s3_url_with_content_length(
         url,
         expires_at_unix_secs: now_unix_secs.saturating_add(ttl_secs),
     })
+}
+
+fn escape_xml_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn parse_upload_id_from_xml(body: &str) -> anyhow::Result<String> {
+    anyhow::ensure!(
+        !body.contains("<Error>"),
+        "S3 CreateMultipartUpload XML returned <Error>: {body}"
+    );
+    let start_tag = "<UploadId>";
+    let end_tag = "</UploadId>";
+    let start = body
+        .find(start_tag)
+        .ok_or_else(|| anyhow::anyhow!("S3 CreateMultipartUpload response missing <UploadId>"))?
+        + start_tag.len();
+    let rest = &body[start..];
+    let end = rest
+        .find(end_tag)
+        .ok_or_else(|| anyhow::anyhow!("S3 CreateMultipartUpload response missing </UploadId>"))?;
+    let upload_id = rest[..end].trim();
+    anyhow::ensure!(
+        !upload_id.is_empty(),
+        "S3 CreateMultipartUpload returned empty <UploadId>"
+    );
+    Ok(upload_id.to_string())
 }
 
 fn u64_to_sql_i64(val: u64, field: &str) -> anyhow::Result<i64> {
@@ -843,6 +939,171 @@ impl S3CasStore {
             current_unix_secs(),
             Some(content_length),
         )
+    }
+
+    pub async fn create_multipart_upload(&self, digest: &str) -> anyhow::Result<String> {
+        let key = s3_object_key(&self.config.prefix, digest)?;
+        let (url, headers) = sign_s3_headers_with_query(
+            &self.config,
+            "POST",
+            &key,
+            &[("uploads", "")],
+            EMPTY_SHA256,
+            current_unix_secs(),
+        )?;
+        let mut req = self
+            .client
+            .post(&url)
+            .timeout(Duration::from_secs(15))
+            .header(reqwest::header::CONTENT_LENGTH, 0);
+        for (k, v) in headers {
+            req = req.header(k, v);
+        }
+        let resp = req
+            .body(Vec::new())
+            .send()
+            .await
+            .context("S3 CreateMultipartUpload request failed")?;
+        let status = resp.status();
+        let body = resp
+            .text()
+            .await
+            .context("failed reading S3 CreateMultipartUpload response")?;
+        anyhow::ensure!(
+            status.is_success(),
+            "S3 CreateMultipartUpload {url} failed with status {status}: {body}"
+        );
+        parse_upload_id_from_xml(&body)
+    }
+
+    pub fn presign_upload_part(
+        &self,
+        digest: &str,
+        upload_id: &str,
+        part_number: u32,
+        content_length: Option<u64>,
+    ) -> anyhow::Result<PresignedUrl> {
+        anyhow::ensure!(!upload_id.is_empty(), "S3 upload_id must not be empty");
+        anyhow::ensure!(
+            (1..=10_000).contains(&part_number),
+            "S3 multipart part_number ({part_number}) must be in 1..=10000"
+        );
+        let key = s3_object_key(&self.config.prefix, digest)?;
+        let part_num_str = part_number.to_string();
+        presign_s3_url_with_query(
+            &self.config,
+            "PUT",
+            &key,
+            &[("partNumber", &part_num_str), ("uploadId", upload_id)],
+            self.config.presign_ttl_secs,
+            current_unix_secs(),
+            content_length,
+        )
+    }
+
+    pub async fn complete_multipart_upload(
+        &self,
+        digest: &str,
+        upload_id: &str,
+        parts: &[(u32, String)],
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(!upload_id.is_empty(), "S3 upload_id must not be empty");
+        anyhow::ensure!(
+            !parts.is_empty(),
+            "S3 CompleteMultipartUpload requires at least one part"
+        );
+        let mut seen = HashSet::with_capacity(parts.len());
+        let mut sorted: Vec<(u32, &str)> = Vec::with_capacity(parts.len());
+        for (part_number, etag) in parts {
+            anyhow::ensure!(
+                (1..=10_000).contains(part_number),
+                "S3 multipart part_number ({part_number}) must be in 1..=10000"
+            );
+            anyhow::ensure!(
+                seen.insert(*part_number),
+                "duplicate S3 multipart part_number {part_number}"
+            );
+            let trimmed_etag = etag.trim();
+            anyhow::ensure!(
+                !trimmed_etag.is_empty() && trimmed_etag.is_ascii(),
+                "invalid S3 multipart ETag for part {part_number}"
+            );
+            sorted.push((*part_number, trimmed_etag));
+        }
+        sorted.sort_by_key(|(part_number, _)| *part_number);
+
+        let mut xml = String::from("<CompleteMultipartUpload>");
+        for (part_number, etag) in sorted {
+            let escaped = escape_xml_text(etag);
+            let _ = write!(
+                xml,
+                "<Part><PartNumber>{part_number}</PartNumber><ETag>{escaped}</ETag></Part>"
+            );
+        }
+        xml.push_str("</CompleteMultipartUpload>");
+
+        let payload_sha256_hex = hex_encode_32(&Sha256::digest(xml.as_bytes()).into());
+        let key = s3_object_key(&self.config.prefix, digest)?;
+        let (url, headers) = sign_s3_headers_with_query(
+            &self.config,
+            "POST",
+            &key,
+            &[("uploadId", upload_id)],
+            &payload_sha256_hex,
+            current_unix_secs(),
+        )?;
+        let xml_len = xml.len();
+        let mut req = self
+            .client
+            .post(&url)
+            .timeout(Duration::from_secs(60))
+            .header(reqwest::header::CONTENT_TYPE, "application/xml")
+            .header(reqwest::header::CONTENT_LENGTH, xml_len);
+        for (k, v) in headers {
+            req = req.header(k, v);
+        }
+        let resp = req
+            .body(xml.into_bytes())
+            .send()
+            .await
+            .context("S3 CompleteMultipartUpload request failed")?;
+        let status = resp.status();
+        let body = resp
+            .text()
+            .await
+            .context("failed reading S3 CompleteMultipartUpload response")?;
+        anyhow::ensure!(
+            status.is_success() && !body.contains("<Error>"),
+            "S3 CompleteMultipartUpload {url} failed with status {status}: {body}"
+        );
+        Ok(())
+    }
+
+    pub async fn abort_multipart_upload(&self, digest: &str, upload_id: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(!upload_id.is_empty(), "S3 upload_id must not be empty");
+        let key = s3_object_key(&self.config.prefix, digest)?;
+        let (url, headers) = sign_s3_headers_with_query(
+            &self.config,
+            "DELETE",
+            &key,
+            &[("uploadId", upload_id)],
+            EMPTY_SHA256,
+            current_unix_secs(),
+        )?;
+        let mut req = self.client.delete(&url).timeout(Duration::from_secs(15));
+        for (k, v) in headers {
+            req = req.header(k, v);
+        }
+        let resp = req
+            .send()
+            .await
+            .context("S3 AbortMultipartUpload request failed")?;
+        anyhow::ensure!(
+            resp.status().is_success() || resp.status() == reqwest::StatusCode::NOT_FOUND,
+            "S3 AbortMultipartUpload {url} failed with status {}",
+            resp.status()
+        );
+        Ok(())
     }
 
     pub async fn head_object(&self, digest: &str) -> anyhow::Result<Option<u64>> {
@@ -1271,15 +1532,60 @@ mod tests {
         Arc<Mutex<Vec<(String, String)>>>,
         tokio::task::JoinHandle<()>,
     ) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        fn parse_query_param(query: &str, name: &str) -> Option<String> {
+            for pair in query.split('&') {
+                if pair.is_empty() {
+                    continue;
+                }
+                let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+                if k == name {
+                    return Some(v.to_string());
+                }
+            }
+            None
+        }
+
+        fn parse_complete_xml_parts(xml: &str) -> Option<Vec<(u32, String)>> {
+            let mut out = Vec::new();
+            let mut rest = xml;
+            while let Some(part_start) = rest.find("<Part>") {
+                let after_part = &rest[part_start + "<Part>".len()..];
+                let part_end = after_part.find("</Part>")?;
+                let part_xml = &after_part[..part_end];
+                let pn_start = part_xml.find("<PartNumber>")? + "<PartNumber>".len();
+                let pn_end = part_xml[pn_start..].find("</PartNumber>")? + pn_start;
+                let part_num: u32 = part_xml[pn_start..pn_end].trim().parse().ok()?;
+                let etag_start = part_xml.find("<ETag>")? + "<ETag>".len();
+                let etag_end = part_xml[etag_start..].find("</ETag>")? + etag_start;
+                let raw_etag = part_xml[etag_start..etag_end].trim();
+                let etag = raw_etag
+                    .replace("&quot;", "\"")
+                    .replace("&apos;", "'")
+                    .replace("&lt;", "<")
+                    .replace("&gt;", ">")
+                    .replace("&amp;", "&");
+                out.push((part_num, etag));
+                rest = &after_part[part_end + "</Part>".len()..];
+            }
+            Some(out)
+        }
+
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
         let objects: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
         let observed_put_headers: Arc<Mutex<Vec<(String, String)>>> =
             Arc::new(Mutex::new(Vec::new()));
+        let multipart_uploads: Arc<Mutex<HashMap<String, (String, HashMap<u32, (String, Vec<u8>)>)>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let next_upload_id = Arc::new(AtomicU64::new(1));
 
         let objects_srv = Arc::clone(&objects);
         let put_headers_srv = Arc::clone(&observed_put_headers);
+        let uploads_srv = Arc::clone(&multipart_uploads);
+        let next_id_srv = Arc::clone(&next_upload_id);
         let srv_handle = tokio::spawn(async move {
             loop {
                 let Ok((mut sock, _)) = listener.accept().await else {
@@ -1287,6 +1593,8 @@ mod tests {
                 };
                 let objects = Arc::clone(&objects_srv);
                 let put_headers = Arc::clone(&put_headers_srv);
+                let uploads = Arc::clone(&uploads_srv);
+                let next_id = Arc::clone(&next_id_srv);
                 tokio::spawn(async move {
                     let mut buf = Vec::new();
                     let mut tmp = [0u8; 4096];
@@ -1307,6 +1615,7 @@ mod tests {
                     let mut parts = req_line.split_whitespace();
                     let method = parts.next().unwrap_or("");
                     let path = parts.next().unwrap_or("");
+                    let (base_path, query) = path.split_once('?').unwrap_or((path, ""));
 
                     let mut headers = Vec::new();
                     let mut content_length = 0usize;
@@ -1331,15 +1640,126 @@ mod tests {
                     let body = buf[header_end..header_end + content_length].to_vec();
 
                     match method {
+                        "POST" => {
+                            if parse_query_param(query, "uploads").is_some() {
+                                let upload_id =
+                                    format!("mock-upload-{}", next_id.fetch_add(1, Ordering::SeqCst));
+                                uploads
+                                    .lock()
+                                    .unwrap()
+                                    .insert(upload_id.clone(), (base_path.to_string(), HashMap::new()));
+                                let xml = format!(
+                                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><InitiateMultipartUploadResult><UploadId>{upload_id}</UploadId></InitiateMultipartUploadResult>"
+                                );
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    xml.len(),
+                                    xml
+                                );
+                                let _ = sock.write_all(resp.as_bytes()).await;
+                            } else if let Some(upload_id) = parse_query_param(query, "uploadId") {
+                                let xml_text = String::from_utf8_lossy(&body);
+                                let parsed = parse_complete_xml_parts(&xml_text);
+                                let complete_ok = {
+                                    let mut uploads_guard = uploads.lock().unwrap();
+                                    match (uploads_guard.get(&upload_id), parsed) {
+                                        (Some((up_path, stored_parts)), Some(req_parts))
+                                            if up_path == base_path
+                                                && !req_parts.is_empty()
+                                                && req_parts.len() == stored_parts.len() =>
+                                        {
+                                            let mut assembled = Vec::new();
+                                            let mut prev_num = 0u32;
+                                            let mut valid = true;
+                                            for (pn, etag) in &req_parts {
+                                                if *pn <= prev_num {
+                                                    valid = false;
+                                                    break;
+                                                }
+                                                prev_num = *pn;
+                                                if let Some((stored_etag, part_bytes)) =
+                                                    stored_parts.get(pn)
+                                                    && stored_etag == etag
+                                                {
+                                                    assembled.extend_from_slice(part_bytes);
+                                                } else {
+                                                    valid = false;
+                                                    break;
+                                                }
+                                            }
+                                            if valid {
+                                                objects
+                                                    .lock()
+                                                    .unwrap()
+                                                    .insert(base_path.to_string(), assembled);
+                                                uploads_guard.remove(&upload_id);
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        }
+                                        _ => false,
+                                    }
+                                };
+                                if complete_ok {
+                                    let xml = "<CompleteMultipartUploadResult/>";
+                                    let resp = format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                        xml.len(),
+                                        xml
+                                    );
+                                    let _ = sock.write_all(resp.as_bytes()).await;
+                                } else {
+                                    let _ = sock
+                                        .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                        .await;
+                                }
+                            } else {
+                                let _ = sock
+                                    .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                    .await;
+                            }
+                        }
                         "PUT" => {
                             *put_headers.lock().unwrap() = headers;
-                            objects.lock().unwrap().insert(path.to_string(), body);
-                            let _ = sock
-                                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                                .await;
+                            if let (Some(part_num_str), Some(upload_id)) = (
+                                parse_query_param(query, "partNumber"),
+                                parse_query_param(query, "uploadId"),
+                            ) {
+                                let part_num: u32 = part_num_str.parse().unwrap_or(0);
+                                let etag = {
+                                    let mut uploads_guard = uploads.lock().unwrap();
+                                    if part_num > 0
+                                        && let Some((up_path, stored_parts)) =
+                                            uploads_guard.get_mut(&upload_id)
+                                        && up_path == base_path
+                                    {
+                                        let etag = format!("\"part-{part_num}\"");
+                                        stored_parts.insert(part_num, (etag.clone(), body));
+                                        Some(etag)
+                                    } else {
+                                        None
+                                    }
+                                };
+                                if let Some(etag) = etag {
+                                    let resp = format!(
+                                        "HTTP/1.1 200 OK\r\nETag: {etag}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                    );
+                                    let _ = sock.write_all(resp.as_bytes()).await;
+                                } else {
+                                    let _ = sock
+                                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                        .await;
+                                }
+                            } else {
+                                objects.lock().unwrap().insert(base_path.to_string(), body);
+                                let _ = sock
+                                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                    .await;
+                            }
                         }
                         "HEAD" => {
-                            let len = objects.lock().unwrap().get(path).map(|v| v.len());
+                            let len = objects.lock().unwrap().get(base_path).map(|v| v.len());
                             if let Some(len) = len {
                                 let resp = format!(
                                     "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
@@ -1352,7 +1772,7 @@ mod tests {
                             }
                         }
                         "GET" => {
-                            let data = objects.lock().unwrap().get(path).cloned();
+                            let data = objects.lock().unwrap().get(base_path).cloned();
                             if let Some(data) = data {
                                 let resp_hdr = format!(
                                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -1367,10 +1787,23 @@ mod tests {
                             }
                         }
                         "DELETE" => {
-                            objects.lock().unwrap().remove(path);
-                            let _ = sock
-                                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
-                                .await;
+                            if let Some(upload_id) = parse_query_param(query, "uploadId") {
+                                let removed = uploads.lock().unwrap().remove(&upload_id).is_some();
+                                if removed {
+                                    let _ = sock
+                                        .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                                        .await;
+                                } else {
+                                    let _ = sock
+                                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                        .await;
+                                }
+                            } else {
+                                objects.lock().unwrap().remove(base_path);
+                                let _ = sock
+                                    .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                                    .await;
+                            }
                         }
                         _ => {
                             let _ = sock
@@ -1761,5 +2194,154 @@ mod tests {
         }
 
         store.checkpoint_passive().unwrap();
+    }
+
+    #[test]
+    fn presign_s3_url_with_query_sorts_canonical_query_params() {
+        let cfg = test_s3_config(Some("http://127.0.0.1:9000".to_string()), None);
+        let digest = blake3::hash(b"multipart-query-sort").to_hex().to_string();
+        let key = s3_object_key(&cfg.prefix, &digest).unwrap();
+
+        let signed = presign_s3_url_with_query(
+            &cfg,
+            "PUT",
+            &key,
+            &[("uploadId", "up/1+2=3"), ("partNumber", "7")],
+            300,
+            1_797_120_000,
+            Some(1024),
+        )
+        .unwrap();
+
+        let (_, query) = signed.url.split_once('?').unwrap();
+        let (query_without_sig, sig_part) = query.rsplit_once("&X-Amz-Signature=").unwrap();
+        let keys: Vec<&str> = query_without_sig
+            .split('&')
+            .map(|kv| kv.split_once('=').unwrap().0)
+            .collect();
+        // ASCII sort order: uppercase 'X' (0x58) precedes lowercase 'p' (0x70) and 'u' (0x75).
+        assert_eq!(
+            keys,
+            vec![
+                "X-Amz-Algorithm",
+                "X-Amz-Credential",
+                "X-Amz-Date",
+                "X-Amz-Expires",
+                "X-Amz-SignedHeaders",
+                "partNumber",
+                "uploadId",
+            ]
+        );
+        assert!(query_without_sig.contains("partNumber=7"));
+        assert!(query_without_sig.contains("uploadId=up%2F1%2B2%3D3"));
+
+        let canon = format!(
+            "PUT\n/test-bucket/{key}\n{query_without_sig}\ncontent-length:1024\nhost:127.0.0.1:9000\n\ncontent-length;host\nUNSIGNED-PAYLOAD"
+        );
+        let canon_hash = hex_encode_32(&Sha256::digest(canon.as_bytes()).into());
+        let sts = format!(
+            "AWS4-HMAC-SHA256\n20261213T000000Z\n20261213/us-east-1/s3/aws4_request\n{canon_hash}"
+        );
+        let signing_key =
+            derive_sigv4_signing_key(cfg.secret_access_key.as_str(), "20261213", "us-east-1");
+        let expected_sig = hex_encode_32(&hmac_sha256(&signing_key, sts.as_bytes()));
+        assert_eq!(sig_part, expected_sig);
+    }
+
+    #[tokio::test]
+    async fn s3_cas_multipart_upload_flow_and_abort_against_mock_http() {
+        let (addr, objects, _observed_put_headers, srv_handle) = spawn_mock_s3_http_server().await;
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("s3_cas_multipart.db");
+        let cfg = test_s3_config(Some(format!("http://{addr}")), None);
+        let store = S3CasStore::open(&db_path, cfg.clone()).unwrap();
+
+        let part1 = vec![b'A'; 4096];
+        let part2 = vec![b'B'; 4096];
+        let part3 = vec![b'C'; 1024];
+        let mut combined = Vec::new();
+        combined.extend_from_slice(&part1);
+        combined.extend_from_slice(&part2);
+        combined.extend_from_slice(&part3);
+        let digest = blake3::hash(&combined).to_hex().to_string();
+
+        let upload_id = store.create_multipart_upload(&digest).await.unwrap();
+        assert!(!upload_id.is_empty());
+
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mut completed = Vec::new();
+        // Upload out of order (3, 1, 2) to verify complete_multipart_upload sorts parts.
+        for (part_num, data) in [(3u32, &part3), (1u32, &part1), (2u32, &part2)] {
+            let presigned = store
+                .presign_upload_part(&digest, &upload_id, part_num, Some(data.len() as u64))
+                .unwrap();
+            let resp = http
+                .put(&presigned.url)
+                .header(reqwest::header::CONTENT_LENGTH, data.len())
+                .body(data.clone())
+                .send()
+                .await
+                .unwrap();
+            assert!(resp.status().is_success());
+            let etag = resp
+                .headers()
+                .get(reqwest::header::ETAG)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string();
+            completed.push((part_num, etag));
+        }
+
+        store
+            .complete_multipart_upload(&digest, &upload_id, &completed)
+            .await
+            .unwrap();
+
+        let expected_key = s3_object_key(&cfg.prefix, &digest).unwrap();
+        let expected_path = format!("/{}/{}", cfg.bucket, expected_key);
+        let stored = objects.lock().unwrap().get(&expected_path).unwrap().clone();
+        assert_eq!(stored, combined);
+
+        // Abort flow: create upload, upload 1 part, abort, verify object absent and complete fails.
+        let abort_digest = blake3::hash(b"abort-multipart-blob").to_hex().to_string();
+        let abort_id = store.create_multipart_upload(&abort_digest).await.unwrap();
+        let p1_url = store
+            .presign_upload_part(&abort_digest, &abort_id, 1, Some(16))
+            .unwrap();
+        let p1_resp = http
+            .put(&p1_url.url)
+            .header(reqwest::header::CONTENT_LENGTH, 16)
+            .body(vec![0x5Au8; 16])
+            .send()
+            .await
+            .unwrap();
+        assert!(p1_resp.status().is_success());
+        let p1_etag = p1_resp
+            .headers()
+            .get(reqwest::header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        store
+            .abort_multipart_upload(&abort_digest, &abort_id)
+            .await
+            .unwrap();
+        // Idempotent second abort also succeeds (404 accepted).
+        store
+            .abort_multipart_upload(&abort_digest, &abort_id)
+            .await
+            .unwrap();
+        assert_eq!(store.head_object(&abort_digest).await.unwrap(), None);
+        assert!(
+            store
+                .complete_multipart_upload(&abort_digest, &abort_id, &[(1, p1_etag)])
+                .await
+                .is_err()
+        );
+
+        srv_handle.abort();
     }
 }
