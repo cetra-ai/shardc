@@ -1546,12 +1546,73 @@ fn current_linux_tid() -> Option<i32> {
 }
 
 #[cfg(target_os = "linux")]
-fn best_effort_boost_pid_to_nice_0(id: i32) {
-    if id > 0 {
-        // SAFETY: setpriority with PRIO_PROCESS and a positive TID/PID takes no pointer arguments;
-        // failure (e.g. EPERM/ESRCH if unprivileged or exited) is non-fatal.
+fn can_restore_nice_zero() -> bool {
+    static CAN_RESTORE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CAN_RESTORE.get_or_init(|| {
+        // SAFETY: geteuid takes no arguments and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return true;
+        }
+        let mut lim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // Linux RLIMIT_NICE ceiling is `20 - nice`, so `rlim_cur >= 20` permits lowering
+        // nice back to 0 without CAP_SYS_NICE.
+        // SAFETY: getrlimit with RLIMIT_NICE writes into a valid mutable rlimit struct.
+        unsafe { libc::getrlimit(libc::RLIMIT_NICE, &mut lim) == 0 && lim.rlim_cur >= 20 }
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn lower_prewarm_thread_priority() {
+    if can_restore_nice_zero() {
+        // SAFETY: setpriority with PRIO_PROCESS and pid 0 is a safe Linux syscall
+        // affecting only the calling thread under NPTL.
         unsafe {
-            let _ = libc::setpriority(libc::PRIO_PROCESS, id as libc::id_t, 0);
+            let _ = libc::setpriority(libc::PRIO_PROCESS, 0, PROACTIVE_PREWARM_NICE);
+        }
+    } else {
+        // Unprivileged Linux processes with RLIMIT_NICE < 20 cannot reverse a nice penalty,
+        // so use SCHED_BATCH instead: it yields wakeup preemption to interactive tasks and
+        // can be restored to SCHED_OTHER unprivileged on foreground boost.
+        let param = libc::sched_param { sched_priority: 0 };
+        // SAFETY: sched_setscheduler with pid 0 and a valid sched_param pointer sets only
+        // the calling thread's scheduling policy.
+        unsafe {
+            let _ = libc::sched_setscheduler(0, libc::SCHED_BATCH, &param);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn best_effort_boost_pid_to_foreground(id: i32) {
+    if id <= 0 {
+        return;
+    }
+    let param = libc::sched_param { sched_priority: 0 };
+    // SAFETY: sched_setscheduler with a positive TID/PID and valid sched_param pointer
+    // restores SCHED_BATCH -> SCHED_OTHER unprivileged; failure (e.g. ESRCH) is non-fatal.
+    unsafe {
+        let _ = libc::sched_setscheduler(id, libc::SCHED_OTHER, &param);
+    }
+    if can_restore_nice_zero() {
+        // SAFETY: setpriority with PRIO_PROCESS and a positive TID/PID takes no pointer
+        // arguments; failure (e.g. ESRCH if exited) is non-fatal, while EACCES/EPERM is
+        // logged once to surface misconfiguration.
+        let rc = unsafe { libc::setpriority(libc::PRIO_PROCESS, id as libc::id_t, 0) };
+        if rc == -1 {
+            let err = std::io::Error::last_os_error().raw_os_error();
+            if matches!(err, Some(libc::EACCES | libc::EPERM)) {
+                static BOOST_EACCES_WARNED: AtomicBool = AtomicBool::new(false);
+                if !BOOST_EACCES_WARNED.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        id,
+                        errno = err,
+                        "failed to restore foreground nice 0 via setpriority (EACCES/EPERM)"
+                    );
+                }
+            }
         }
     }
 }
@@ -1635,17 +1696,15 @@ impl InFlightUnpackSlot {
         if id <= 0 {
             return ActivePriorityIdGuard::none();
         }
-        let should_boost = {
-            let mut st = self.priority.lock().unwrap_or_else(|e| e.into_inner());
-            if !st.is_background {
-                return ActivePriorityIdGuard::none();
-            }
-            st.active_ids.push(id);
-            st.boosted
-        };
-        if should_boost {
-            best_effort_boost_pid_to_nice_0(id);
+        let mut st = self.priority.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.is_background {
+            return ActivePriorityIdGuard::none();
         }
+        st.active_ids.push(id);
+        if st.boosted {
+            best_effort_boost_pid_to_foreground(id);
+        }
+        drop(st);
         ActivePriorityIdGuard {
             slot: Some(self),
             id,
@@ -1683,16 +1742,13 @@ impl InFlightUnpackSlot {
     fn request_foreground_boost(&self) {
         #[cfg(target_os = "linux")]
         {
-            let ids = {
-                let mut st = self.priority.lock().unwrap_or_else(|e| e.into_inner());
-                if !st.is_background {
-                    return;
-                }
-                st.boosted = true;
-                st.active_ids.clone()
-            };
-            for id in ids {
-                best_effort_boost_pid_to_nice_0(id);
+            let mut st = self.priority.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.is_background {
+                return;
+            }
+            st.boosted = true;
+            for &id in &st.active_ids {
+                best_effort_boost_pid_to_foreground(id);
             }
         }
     }
@@ -1849,14 +1905,16 @@ fn wait_split_child(
     deadline: Instant,
     in_flight_slot: Option<&InFlightUnpackSlot>,
 ) -> SplitChildWaitOutcome {
-    let _pid_guard = in_flight_slot.map(|s| s.register_child_pid(child.id()));
+    let pid_guard = in_flight_slot.map(|s| s.register_child_pid(child.id()));
     loop {
         if cancel.load(Ordering::Acquire) {
+            drop(pid_guard);
             let _ = child.kill();
             let _ = child.wait();
             return SplitChildWaitOutcome::Cancelled;
         }
         if local_abort.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            drop(pid_guard);
             let _ = child.kill();
             let _ = child.wait();
             return SplitChildWaitOutcome::Aborted;
@@ -1865,6 +1923,7 @@ fn wait_split_child(
             Ok(Some(status)) => return SplitChildWaitOutcome::Exited(status),
             Ok(None) => {
                 if Instant::now() >= deadline {
+                    drop(pid_guard);
                     let _ = child.kill();
                     let _ = child.wait();
                     return SplitChildWaitOutcome::TimedOut;
@@ -1872,6 +1931,7 @@ fn wait_split_child(
                 std::thread::sleep(Duration::from_millis(10));
             }
             Err(e) => {
+                drop(pid_guard);
                 let _ = child.kill();
                 let _ = child.wait();
                 return SplitChildWaitOutcome::Error(e);
@@ -4753,20 +4813,6 @@ impl ProactiveRlibPrewarmer {
             let cancel = Arc::clone(&self.cancel);
             let name = format!("shardc-rlib-prewarm-{worker_idx}");
             match std::thread::Builder::new().name(name).spawn(move || {
-                #[cfg(target_os = "linux")]
-                {
-                    // On Linux NPTL, setpriority(PRIO_PROCESS, 0, PROACTIVE_PREWARM_NICE) lowers only
-                    // this background prewarm thread's nice value (and any shardc-bc-split /
-                    // llvm-split / opt children it spawns), yielding to foreground nice-0 jobs
-                    // while allowing request_foreground_boost() to raise in-flight threads and
-                    // children to nice 0 when a foreground StageInputs link leader coalesces onto
-                    // the singleflight slot.
-                    // SAFETY: setpriority with PRIO_PROCESS and pid 0 is a safe Linux syscall
-                    // with no pointer arguments; failure is non-fatal (best-effort deprioritization).
-                    unsafe {
-                        let _ = libc::setpriority(libc::PRIO_PROCESS, 0, PROACTIVE_PREWARM_NICE);
-                    }
-                }
                 loop {
                     let job = {
                         let mut q = state.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -4783,15 +4829,10 @@ impl ProactiveRlibPrewarmer {
                         job
                     };
                     #[cfg(target_os = "linux")]
-                    {
-                        // Reset nice to PROACTIVE_PREWARM_NICE at the start of every job so a
-                        // foreground boost on an earlier singleflight slot never leaks nice 0
-                        // onto subsequent background jobs.
-                        // SAFETY: setpriority with PRIO_PROCESS and pid 0 is a safe Linux syscall.
-                        unsafe {
-                            let _ = libc::setpriority(libc::PRIO_PROCESS, 0, PROACTIVE_PREWARM_NICE);
-                        }
-                    }
+                    // Reset priority/scheduling policy at the start of every job so a
+                    // foreground boost on an earlier singleflight slot never leaks onto
+                    // subsequent background jobs.
+                    lower_prewarm_thread_priority();
                     let started = Instant::now();
                     let res = cache.get_or_unpack_and_pin_inner_with_priority(
                         &job.rlib_path,
@@ -10910,16 +10951,17 @@ cat "$in" > "$out"
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn proactive_prewarm_worker_runs_at_proactive_prewarm_nice_without_lowering_caller_thread() {
+    fn proactive_prewarm_worker_lowers_priority_without_affecting_caller_thread() {
         use std::sync::atomic::AtomicI32;
 
         #[derive(Debug)]
-        struct NiceRecordingPublisher {
+        struct PriorityRecordingPublisher {
             worker_nice: Arc<AtomicI32>,
+            worker_sched: Arc<AtomicI32>,
             done: Arc<(Mutex<bool>, std::sync::Condvar)>,
         }
 
-        impl RlibSplitPublisher for NiceRecordingPublisher {
+        impl RlibSplitPublisher for PriorityRecordingPublisher {
             fn publish_split(
                 &self,
                 _key: RlibUnpackCacheKey,
@@ -10928,7 +10970,9 @@ cat "$in" > "$out"
                 _pin: RlibUnpackPinGuard,
             ) {
                 let nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+                let sched = unsafe { libc::sched_getscheduler(0) };
                 self.worker_nice.store(nice, Ordering::Release);
+                self.worker_sched.store(sched, Ordering::Release);
                 let (lock, cvar) = &*self.done;
                 let mut finished = lock.lock().unwrap();
                 *finished = true;
@@ -10937,6 +10981,7 @@ cat "$in" > "$out"
         }
 
         let caller_nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+        let caller_sched = unsafe { libc::sched_getscheduler(0) };
 
         let tmp = tempfile::tempdir().unwrap();
         let cas_dir = tmp.path().join("cas");
@@ -11000,9 +11045,11 @@ cat "$in" > "$out"
         };
 
         let worker_nice = Arc::new(AtomicI32::new(i32::MIN));
+        let worker_sched = Arc::new(AtomicI32::new(i32::MIN));
         let done = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
-        let publisher = Arc::new(NiceRecordingPublisher {
+        let publisher = Arc::new(PriorityRecordingPublisher {
             worker_nice: Arc::clone(&worker_nice),
+            worker_sched: Arc::clone(&worker_sched),
             done: Arc::clone(&done),
         });
 
@@ -11023,13 +11070,21 @@ cat "$in" > "$out"
         assert!(*finished.0, "prewarm publisher must complete within 10s");
 
         let recorded_worker_nice = worker_nice.load(Ordering::Acquire);
-        if caller_nice <= PROACTIVE_PREWARM_NICE {
-            assert_eq!(recorded_worker_nice, PROACTIVE_PREWARM_NICE);
+        let recorded_worker_sched = worker_sched.load(Ordering::Acquire);
+        if can_restore_nice_zero() {
+            if caller_nice <= PROACTIVE_PREWARM_NICE {
+                assert_eq!(recorded_worker_nice, PROACTIVE_PREWARM_NICE);
+            } else {
+                assert!(recorded_worker_nice >= PROACTIVE_PREWARM_NICE);
+            }
         } else {
-            assert!(recorded_worker_nice >= PROACTIVE_PREWARM_NICE);
+            assert_eq!(recorded_worker_sched, libc::SCHED_BATCH);
+            assert_eq!(recorded_worker_nice, caller_nice);
         }
         let caller_nice_after = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+        let caller_sched_after = unsafe { libc::sched_getscheduler(0) };
         assert_eq!(caller_nice_after, caller_nice);
+        assert_eq!(caller_sched_after, caller_sched);
 
         prewarmer.shutdown();
     }
@@ -11117,6 +11172,32 @@ cat "$in" > "$out"
             let st = fg_slot.priority.lock().unwrap();
             assert!(!st.boosted);
             assert!(st.active_ids.is_empty());
+        }
+
+        // 3. Verify an actual kernel priority/policy boost on a real background thread.
+        let (slot_tx, slot_rx) = std::sync::mpsc::channel();
+        let (boosted_tx, boosted_rx) = std::sync::mpsc::channel();
+        let bg_handle = std::thread::spawn(move || {
+            lower_prewarm_thread_priority();
+            let nice_before = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+            let sched_before = unsafe { libc::sched_getscheduler(0) };
+            let slot = Arc::new(InFlightUnpackSlot::new(true));
+            slot_tx.send(Arc::clone(&slot)).unwrap();
+            boosted_rx.recv().unwrap();
+            let nice_after = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+            let sched_after = unsafe { libc::sched_getscheduler(0) };
+            (nice_before, sched_before, nice_after, sched_after)
+        });
+        let live_slot = slot_rx.recv().unwrap();
+        live_slot.request_foreground_boost();
+        boosted_tx.send(()).unwrap();
+        let (nice_before, sched_before, nice_after, sched_after) = bg_handle.join().unwrap();
+        if can_restore_nice_zero() {
+            assert_eq!(nice_before, PROACTIVE_PREWARM_NICE);
+            assert_eq!(nice_after, 0);
+        } else {
+            assert_eq!(sched_before, libc::SCHED_BATCH);
+            assert_eq!(sched_after, libc::SCHED_OTHER);
         }
     }
 }
