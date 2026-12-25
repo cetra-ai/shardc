@@ -3575,6 +3575,32 @@ fn parse_stage1_speculative_eligibility(
             i += if two { 2 } else { 1 };
             continue;
         }
+        let is_rejected_split_debuginfo = |opt: &str| -> bool {
+            let Some((raw_key, rhs)) = opt.split_once('=') else {
+                return false;
+            };
+            matches!(raw_key, "split-debuginfo" | "split_debuginfo")
+                && matches!(rhs, "packed" | "unpacked")
+        };
+        if arg == "-C" || arg == "--codegen" {
+            if let Some(opt) = expanded_args.get(i + 1)
+                && is_rejected_split_debuginfo(opt)
+            {
+                return None;
+            }
+            i += if i + 1 < expanded_args.len() { 2 } else { 1 };
+            continue;
+        }
+        if let Some(opt) = arg
+            .strip_prefix("--codegen=")
+            .or_else(|| arg.strip_prefix("-C").filter(|s| !s.is_empty()))
+        {
+            if is_rejected_split_debuginfo(opt) {
+                return None;
+            }
+            i += 1;
+            continue;
+        }
         if is_known_two_arg_flag(arg) {
             i += if i + 1 < expanded_args.len() { 2 } else { 1 };
         } else {
@@ -3593,11 +3619,60 @@ fn parse_stage1_speculative_eligibility(
     })
 }
 
+fn rewrite_stage1_emit_metadata_only(args: &[String]) -> Option<Vec<String>> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut found_emit = false;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            out.extend(args[i..].iter().cloned());
+            break;
+        }
+        if arg == "--emit" {
+            if i + 1 >= args.len() {
+                return None;
+            }
+            if !found_emit {
+                out.push("--emit=dep-info,metadata".to_string());
+                found_emit = true;
+            }
+            i += 2;
+            continue;
+        }
+        if arg.starts_with("--emit=") {
+            if !found_emit {
+                out.push("--emit=dep-info,metadata".to_string());
+                found_emit = true;
+            }
+            i += 1;
+            continue;
+        }
+        if is_known_two_arg_flag(arg) {
+            out.push(arg.clone());
+            if let Some(val) = args.get(i + 1) {
+                out.push(val.clone());
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        out.push(arg.clone());
+        i += 1;
+    }
+    if !found_emit {
+        return None;
+    }
+    Some(out)
+}
+
 fn dep_info_references_out_dir(
     dep_info_bytes: &[u8],
     out_dir_norm: &Path,
     canonical_out_dir: &Path,
 ) -> bool {
+    let canonical_shardc_out = Path::new("/__shardc__/out");
     let check_token = |raw_tok: &str| -> bool {
         let tok = raw_tok.strip_suffix(':').unwrap_or(raw_tok);
         if tok.is_empty() {
@@ -3607,8 +3682,10 @@ fn dep_info_references_out_dir(
         let p_norm = lexical_normalize(p);
         p.starts_with(out_dir_norm)
             || p.starts_with(canonical_out_dir)
+            || p.starts_with(canonical_shardc_out)
             || p_norm.starts_with(out_dir_norm)
             || p_norm.starts_with(canonical_out_dir)
+            || p_norm.starts_with(canonical_shardc_out)
     };
 
     let text = String::from_utf8_lossy(dep_info_bytes);
@@ -3735,6 +3812,14 @@ fn rewrite_stage1_native_search_args(
     out
 }
 
+#[derive(Debug, Default)]
+struct Stage1RemoteMetaCapture {
+    ran_remotely: bool,
+    local_fallback_remap_args: Vec<String>,
+    forced_split_debuginfo: Option<&'static str>,
+    stripped_user_remap_prefixes: Vec<String>,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_speculative_stage1_rmeta(
     config: &Config,
@@ -3759,57 +3844,71 @@ async fn run_speculative_stage1_rmeta(
         .ok()?;
     let temp_out_dir = stage1_tmp.path().join("out");
     let fake_native_dir = stage1_tmp.path().join("fake_native");
+    let empty_out_dir = stage1_tmp.path().join("empty_out");
     std::fs::create_dir_all(&temp_out_dir).ok()?;
     std::fs::create_dir_all(&fake_native_dir).ok()?;
+    std::fs::create_dir_all(&empty_out_dir).ok()?;
+    let canonical_empty_out_dir =
+        crate::platform::canonicalize_clean(&empty_out_dir).unwrap_or_else(|_| empty_out_dir.clone());
 
     for filename in &elig.static_lib_filenames {
         std::fs::write(fake_native_dir.join(filename), b"!<arch>\n").ok()?;
     }
 
-    let overlay: Option<LocalInvocationOverlay> = match hydrate_for_local_invocation_isolated(
-        config,
-        LocalInvocationKind::Rustc,
-        expanded_args,
-        cwd,
-        dag_store,
-        Some(dc),
-    )
-    .await
-    {
-        Ok(LocalInvocationHydration::Hydrated { overlay, .. }) => overlay,
-        Ok(LocalInvocationHydration::MissingStubs { .. }) | Err(_) => return None,
+    let mut stage1_env: HashMap<String, String> = if inherit_os_env {
+        let mut env: HashMap<String, String> = std::env::vars().collect();
+        env.extend(client_env.clone());
+        env
+    } else {
+        client_env.clone()
     };
-    let hydrated_args: &[String] = overlay
-        .as_ref()
-        .map(|o| o.rewritten_args.as_slice())
-        .unwrap_or(expanded_args);
+    stage1_env.insert(
+        "OUT_DIR".to_string(),
+        empty_out_dir.to_string_lossy().into_owned(),
+    );
+    stage1_env.remove("SHARDC_BUILD_ID");
+    if stage1_env.get("CARGO_TARGET_DIR").is_none_or(|v| v.is_empty())
+        && let Some(target_root) =
+            crate::client::classify::derive_target_root_from_out_dir(&elig.real_out_dir)
+    {
+        stage1_env.insert(
+            "CARGO_TARGET_DIR".to_string(),
+            target_root.to_string_lossy().into_owned(),
+        );
+    }
 
-    let staged_args = rewrite_args_for_staging_out_dir(hydrated_args, cwd, &temp_out_dir)?;
+    let staged_args = rewrite_args_for_staging_out_dir(expanded_args, cwd, &temp_out_dir)?;
+    let meta_only_args = rewrite_stage1_emit_metadata_only(&staged_args)?;
     let stage1_args = rewrite_stage1_native_search_args(
-        &staged_args,
+        &meta_only_args,
         cwd,
         out_dir_norm,
         canonical_out_dir,
         &fake_native_dir,
     );
 
-    let program = resolve_local_program(rustc_path, cwd, client_env, inherit_os_env);
-    let mut cmd = tokio::process::Command::new(&program);
-    let Ok(_driver_args_guard) =
-        crate::client::wrap_common::apply_local_driver_args(&mut cmd, &program, &stage1_args)
-    else {
-        return None;
-    };
-    cmd.current_dir(cwd)
-        .kill_on_drop(true)
-        .stdin(Stdio::null());
-    if !inherit_os_env {
-        cmd.env_clear().envs(client_env);
-    }
-    cmd.env_remove("SHARDC_AUTH_TOKEN");
-
-    match cmd.output().await {
-        Ok(o) if o.status.success() => {}
+    let mut remote_capture = Stage1RemoteMetaCapture::default();
+    match Box::pin(run_wrap_traced_inner(
+        config,
+        rustc_path,
+        &stage1_args,
+        cwd,
+        &stage1_env,
+        false,
+        false,
+        Some(dc),
+        &mut None,
+        Some(&mut remote_capture),
+    ))
+    .await
+    {
+        Ok(out) if out.exit_code == 0 => {
+            if !remote_capture.ran_remotely {
+                // Stage 1 fell back locally (offline / transient error / local_only):
+                // abandon speculative Stage 1 so Stage 2 runs cleanly with zero SVH mismatch risk.
+                return None;
+            }
+        }
         Ok(_) | Err(_) => {
             let _ = dc.poison_build_script_hint(hint_key.to_string()).await;
             return None;
@@ -3847,7 +3946,9 @@ async fn run_speculative_stage1_rmeta(
             let _ = dc.poison_build_script_hint(hint_key.to_string()).await;
             return None;
         };
-        if dep_info_references_out_dir(&d_bytes, out_dir_norm, canonical_out_dir) {
+        if dep_info_references_out_dir(&d_bytes, out_dir_norm, canonical_out_dir)
+            || dep_info_references_out_dir(&d_bytes, &empty_out_dir, &canonical_empty_out_dir)
+        {
             let _ = dc.poison_build_script_hint(hint_key.to_string()).await;
             return None;
         }
@@ -3857,7 +3958,11 @@ async fn run_speculative_stage1_rmeta(
     let real_rmeta_path = elig.real_out_dir.join(&rmeta_name);
     let real_rmeta_path_str = real_rmeta_path.to_str()?.to_string();
 
-    let rmeta_digest = DagStore::hash_file(&tmp_rmeta).ok()?;
+    let stub_opt = crate::stub::read_stub_file(&tmp_rmeta).ok().flatten();
+    let rmeta_digest = match stub_opt {
+        Some(ref stub) => stub.digest.clone(),
+        None => DagStore::hash_file(&tmp_rmeta).ok()?,
+    };
     if std::fs::rename(&tmp_rmeta, &real_rmeta_path).is_err() {
         let mut tmp = tempfile::NamedTempFile::new_in(&elig.real_out_dir).ok()?;
         let mut src = std::fs::File::open(&tmp_rmeta).ok()?;
@@ -3866,11 +3971,13 @@ async fn run_speculative_stage1_rmeta(
         tmp.into_temp_path().persist(&real_rmeta_path).ok()?;
     }
 
-    if let Some(entries) = pre_hash_direct_externs_with_overlay(dag_ctx, overlay.as_ref()) {
-        let _ = dag_store.record(&rmeta_digest, &entries);
+    if stub_opt.is_none() && dag_store.load(&rmeta_digest).ok().flatten().is_none() {
+        if let Some(entries) = pre_hash_direct_externs_with_overlay(dag_ctx, None) {
+            let _ = dag_store.record(&rmeta_digest, &entries);
+        }
+        let filtered_native = filter_native_libs_for_dag_record(&dag_ctx.cli_native_libs, false);
+        let _ = dag_store.record_native_libs(&rmeta_digest, &filtered_native);
     }
-    let filtered_native = filter_native_libs_for_dag_record(&dag_ctx.cli_native_libs, false);
-    let _ = dag_store.record_native_libs(&rmeta_digest, &filtered_native);
 
     if elig.json_artifacts_requested && stream_stdio {
         let mut line = serde_json::json!({
@@ -3889,9 +3996,9 @@ async fn run_speculative_stage1_rmeta(
         rel_path: PathBuf::from(rmeta_name),
         digest: rmeta_digest,
         rewritten_artifact_path: real_rmeta_path_str,
-        local_fallback_remap_args: Vec::new(),
-        forced_split_debuginfo: None,
-        stripped_user_remap_prefixes: Vec::new(),
+        local_fallback_remap_args: remote_capture.local_fallback_remap_args,
+        forced_split_debuginfo: remote_capture.forced_split_debuginfo,
+        stripped_user_remap_prefixes: remote_capture.stripped_user_remap_prefixes,
     })
 }
 
@@ -3906,6 +4013,34 @@ async fn run_wrap_traced(
     stream_stdio: bool,
     daemon: Option<&DaemonClient>,
     trace: &mut Option<TraceSession>,
+) -> anyhow::Result<WrapOutput> {
+    run_wrap_traced_inner(
+        config,
+        rustc_path,
+        args,
+        cwd,
+        client_env,
+        inherit_os_env,
+        stream_stdio,
+        daemon,
+        trace,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_wrap_traced_inner(
+    config: &Config,
+    rustc_path: &Path,
+    args: &[String],
+    cwd: &Path,
+    client_env: &HashMap<String, String>,
+    inherit_os_env: bool,
+    stream_stdio: bool,
+    daemon: Option<&DaemonClient>,
+    trace: &mut Option<TraceSession>,
+    mut stage1_remote_capture: Option<&mut Stage1RemoteMetaCapture>,
 ) -> anyhow::Result<WrapOutput> {
     let dag_store = DagStore::new(config.client_dag_dir());
     let is_clippy = crate::toolchain::driver_basename_matches(rustc_path, "clippy-driver");
@@ -4044,6 +4179,7 @@ async fn run_wrap_traced(
         None => npp_args,
     };
     let args: &[String] = &split_debuginfo_args;
+    let mut pre_emitted_pm: Option<EmittedPipelinedMetadata> = None;
     if let (Some(dc), Some(out_dir_norm)) = (daemon, out_dir_env_norm.as_ref())
         && client_env
             .get("SHARDC_BUILD_ID")
@@ -4172,39 +4308,7 @@ async fn run_wrap_traced(
                 }
             }
 
-            if let Some(pm) = emitted_pm {
-                if let Some(t) = trace.as_mut() {
-                    t.set_outcome(
-                        "local_only",
-                        Some("speculative_build_script_stage2".to_string()),
-                    );
-                }
-                let exec_started = trace.is_some().then(Instant::now);
-                let res = run_local_with_dag(
-                    config,
-                    rustc_path,
-                    args,
-                    cwd,
-                    client_env,
-                    inherit_os_env,
-                    stream_stdio,
-                    &dag_store,
-                    Some(&dag_ctx),
-                    daemon,
-                    Some(&pm),
-                    stream_stdio && elig_opt.as_ref().is_some_and(|e| e.json_artifacts_requested),
-                    None,
-                    None,
-                    Some("speculative_build_script_stage2"),
-                    None,
-                    None,
-                )
-                .await;
-                if let (Some(t), Some(started)) = (trace.as_mut(), exec_started) {
-                    t.add_local_exec_ms(started.elapsed().as_millis() as u64);
-                }
-                return res;
-            }
+            pre_emitted_pm = emitted_pm;
         }
     }
     let stripped_linker_plugin_lto = original_had_linker_plugin_lto
@@ -4365,8 +4469,8 @@ async fn run_wrap_traced(
                     &dag_store,
                     manifest_dir,
                     out_dir_env,
-                    None,
-                    false,
+                    pre_emitted_pm.as_ref(),
+                    stream_stdio && pre_emitted_pm.is_some(),
                     None,
                     Some(&reason),
                     None,
@@ -4414,8 +4518,8 @@ async fn run_wrap_traced(
                     &dag_store,
                     manifest_dir,
                     out_dir_env,
-                    None,
-                    false,
+                    pre_emitted_pm.as_ref(),
+                    stream_stdio && pre_emitted_pm.is_some(),
                     None,
                     Some(&reason),
                     None,
@@ -4440,8 +4544,8 @@ async fn run_wrap_traced(
                 &dag_store,
                 manifest_dir,
                 out_dir_env,
-                None,
-                false,
+                pre_emitted_pm.as_ref(),
+                stream_stdio && pre_emitted_pm.is_some(),
                 None,
                 Some("shardable_local_link"),
                 None,
@@ -4543,8 +4647,8 @@ async fn run_wrap_traced(
                 &dag_store,
                 manifest_dir,
                 out_dir_env,
-                None,
-                false,
+                pre_emitted_pm.as_ref(),
+                stream_stdio && pre_emitted_pm.is_some(),
                 None,
                 Some(reason),
                 clippy_host_recipe.as_ref(),
@@ -4604,8 +4708,8 @@ async fn run_wrap_traced(
                 &dag_store,
                 manifest_dir,
                 out_dir_env,
-                None,
-                false,
+                pre_emitted_pm.as_ref(),
+                stream_stdio && pre_emitted_pm.is_some(),
                 None,
                 Some(reason),
                 None,
@@ -4654,8 +4758,8 @@ async fn run_wrap_traced(
                 &dag_store,
                 manifest_dir,
                 out_dir_env,
-                None,
-                false,
+                pre_emitted_pm.as_ref(),
+                stream_stdio && pre_emitted_pm.is_some(),
                 None,
                 Some(&reason),
                 None,
@@ -4686,8 +4790,8 @@ async fn run_wrap_traced(
             &dag_store,
             manifest_dir,
             out_dir_env,
-            None,
-            false,
+            pre_emitted_pm.as_ref(),
+            stream_stdio && pre_emitted_pm.is_some(),
             None,
             Some(reason),
             None,
@@ -4728,8 +4832,8 @@ async fn run_wrap_traced(
                 &dag_store,
                 manifest_dir,
                 out_dir_env,
-                None,
-                false,
+                pre_emitted_pm.as_ref(),
+                stream_stdio && pre_emitted_pm.is_some(),
                 None,
                 Some(reason),
                 None,
@@ -4793,8 +4897,8 @@ async fn run_wrap_traced(
             &dag_store,
             manifest_dir,
             out_dir_env,
-            None,
-            false,
+            pre_emitted_pm.as_ref(),
+            stream_stdio && pre_emitted_pm.is_some(),
             None,
             Some("unsupported_split_debuginfo"),
             host_build_recipe.as_ref(),
@@ -4834,8 +4938,8 @@ async fn run_wrap_traced(
             &dag_store,
             manifest_dir,
             out_dir_env,
-            None,
-            false,
+            pre_emitted_pm.as_ref(),
+            stream_stdio && pre_emitted_pm.is_some(),
             None,
             Some("no_clippy_worker"),
             host_build_recipe.as_ref(),
@@ -4888,8 +4992,8 @@ async fn run_wrap_traced(
             &dag_store,
             manifest_dir,
             out_dir_env,
-            None,
-            false,
+            pre_emitted_pm.as_ref(),
+            stream_stdio && pre_emitted_pm.is_some(),
             None,
             Some(reason),
             host_build_recipe.as_ref(),
@@ -4936,8 +5040,8 @@ async fn run_wrap_traced(
             &dag_store,
             manifest_dir,
             out_dir_env,
-            None,
-            false,
+            pre_emitted_pm.as_ref(),
+            stream_stdio && pre_emitted_pm.is_some(),
             None,
             Some("dag_closure_incomplete"),
             host_build_recipe.as_ref(),
@@ -4964,8 +5068,8 @@ async fn run_wrap_traced(
             &dag_store,
             manifest_dir,
             out_dir_env,
-            None,
-            false,
+            pre_emitted_pm.as_ref(),
+            stream_stdio && pre_emitted_pm.is_some(),
             None,
             Some("non_portable_local_so_dep"),
             host_build_recipe.as_ref(),
@@ -5005,8 +5109,8 @@ async fn run_wrap_traced(
             &dag_store,
             manifest_dir,
             out_dir_env,
-            None,
-            false,
+            pre_emitted_pm.as_ref(),
+            stream_stdio && pre_emitted_pm.is_some(),
             None,
             Some("proc_macro_external_dylib"),
             host_build_recipe.as_ref(),
@@ -5166,8 +5270,8 @@ async fn run_wrap_traced(
                 &dag_store,
                 manifest_dir,
                 out_dir_env,
-                None,
-                false,
+                pre_emitted_pm.as_ref(),
+                stream_stdio && pre_emitted_pm.is_some(),
                 None,
                 Some("missing_client_glibc"),
                 host_build_recipe.as_ref(),
@@ -5212,8 +5316,8 @@ async fn run_wrap_traced(
             &dag_store,
             manifest_dir,
             out_dir_env,
-            None,
-            false,
+            pre_emitted_pm.as_ref(),
+            stream_stdio && pre_emitted_pm.is_some(),
             None,
             Some(fallback_reason),
             host_build_recipe.as_ref(),
@@ -5262,8 +5366,8 @@ async fn run_wrap_traced(
             &dag_store,
             manifest_dir,
             out_dir_env,
-            None,
-            false,
+            pre_emitted_pm.as_ref(),
+            stream_stdio && pre_emitted_pm.is_some(),
             None,
             Some(&reason),
             host_build_recipe.as_ref(),
@@ -5350,8 +5454,8 @@ async fn run_wrap_traced(
                         &dag_store,
                         manifest_dir,
                         out_dir_env,
-                        None,
-                        false,
+                        pre_emitted_pm.as_ref(),
+                        stream_stdio && pre_emitted_pm.is_some(),
                         None,
                         Some(reason),
                         host_build_recipe.as_ref(),
@@ -5489,8 +5593,8 @@ async fn run_wrap_traced(
                             &dag_store,
                             dag_ctx_opt,
                             daemon,
-                            None,
-                            false,
+                            pre_emitted_pm.as_ref(),
+                            stream_stdio && pre_emitted_pm.is_some(),
                             None,
                             trace.as_ref().map(|_| &mut captured_telemetry_stderr),
                             Some(local_reason),
@@ -5552,8 +5656,8 @@ async fn run_wrap_traced(
                             &dag_store,
                             manifest_dir,
                             out_dir_env,
-                            None,
-                            false,
+                            pre_emitted_pm.as_ref(),
+                            stream_stdio && pre_emitted_pm.is_some(),
                             None,
                             Some(reason),
                             host_build_recipe.as_ref(),
@@ -5607,8 +5711,8 @@ async fn run_wrap_traced(
                 &dag_store,
                 manifest_dir,
                 out_dir_env,
-                None,
-                false,
+                pre_emitted_pm.as_ref(),
+                stream_stdio && pre_emitted_pm.is_some(),
                 None,
                 Some("no_compatible_link_worker"),
                 host_build_recipe.as_ref(),
@@ -5644,8 +5748,8 @@ async fn run_wrap_traced(
             &dag_store,
             manifest_dir,
             out_dir_env,
-            None,
-            false,
+            pre_emitted_pm.as_ref(),
+            stream_stdio && pre_emitted_pm.is_some(),
             None,
             Some("missing_direct_extern_canonical"),
             host_build_recipe.as_ref(),
@@ -5772,8 +5876,8 @@ async fn run_wrap_traced(
                     &dag_store,
                     manifest_dir,
                     out_dir_env,
-                    None,
-                    false,
+                    pre_emitted_pm.as_ref(),
+                    stream_stdio && pre_emitted_pm.is_some(),
                     None,
                     Some("clippy_conf_error"),
                     host_build_recipe.as_ref(),
@@ -5863,8 +5967,8 @@ async fn run_wrap_traced(
             &dag_store,
             manifest_dir,
             out_dir_env,
-            None,
-            false,
+            pre_emitted_pm.as_ref(),
+            stream_stdio && pre_emitted_pm.is_some(),
             None,
             Some("stripped_linker_plugin_lto_requires_dtlto_leader"),
             host_build_recipe.as_ref(),
@@ -5993,7 +6097,7 @@ async fn run_wrap_traced(
             },
         }
 
-        let mut final_pipelined_emitted: Option<EmittedPipelinedMetadata> = None;
+        let mut final_pipelined_emitted: Option<EmittedPipelinedMetadata> = pre_emitted_pm.clone();
         let mut disable_shardable_fallback = false;
         let mut fallback_reason: Option<String> = None;
         let mut current_env_ws_rel = initial_ws_rel;
@@ -6350,7 +6454,7 @@ async fn run_wrap_traced(
             let mut effective_libs = proactive_libs.clone();
             let mut current_sysroot_digests =
                 base_sysroot_meta.as_ref().map(SysrootManifestDigests::from_cached_meta);
-            let mut pipelined_emitted: Option<EmittedPipelinedMetadata> = None;
+            let mut pipelined_emitted: Option<EmittedPipelinedMetadata> = pre_emitted_pm.clone();
             let mut transparent_dtlto_retry_done = false;
 
             let attempt_outcome = 'reactive: loop {
@@ -6383,7 +6487,8 @@ async fn run_wrap_traced(
                     tokio::sync::mpsc::channel::<ExecuteRemoteStreamEvent>(8);
                 let mut stream_closed = false;
 
-                let allow_speculative_hedge = !is_remote_link
+                let allow_speculative_hedge = stage1_remote_capture.is_none()
+                    && !is_remote_link
                     && !is_shadow_tainted
                     && pipelined_emitted.is_none()
                     && !resolved_deps.has_stub_inputs()
@@ -7621,6 +7726,20 @@ async fn run_wrap_traced(
                             )
                             .await;
                         }
+                    }
+                    if output.exit_code == 0
+                        && let Some(cap) = stage1_remote_capture.as_deref_mut()
+                    {
+                        cap.ran_remotely = true;
+                        cap.local_fallback_remap_args =
+                            host_equivalent_remap_args(&current_remap_args, &mapping, cwd);
+                        cap.forced_split_debuginfo = forced_split_debuginfo;
+                        cap.stripped_user_remap_prefixes = compute_non_matching_user_remap_prefixes(
+                            args,
+                            cwd,
+                            manifest_dir,
+                            out_dir_env,
+                        );
                     }
                     return Ok(output);
                 }
@@ -30651,5 +30770,172 @@ exec "{real_rustc}" "$@"
         let mut proc_macro = base_classified;
         proc_macro.is_proc_macro_crate = true;
         assert!(!can_skip_unused_out_dir(&proc_macro, &clean_env));
+    }
+
+    #[test]
+    fn rewrite_stage1_emit_metadata_only_handles_attached_separate_and_multiple_forms() {
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+
+        // Attached --emit=dep-info,metadata,link
+        assert_eq!(
+            rewrite_stage1_emit_metadata_only(&s(&[
+                "--crate-name",
+                "foo",
+                "--emit=dep-info,metadata,link",
+                "src/lib.rs",
+            ])),
+            Some(s(&[
+                "--crate-name",
+                "foo",
+                "--emit=dep-info,metadata",
+                "src/lib.rs",
+            ]))
+        );
+
+        // Separate --emit dep-info,metadata,link
+        assert_eq!(
+            rewrite_stage1_emit_metadata_only(&s(&[
+                "--crate-name",
+                "foo",
+                "--emit",
+                "dep-info,metadata,link",
+                "src/lib.rs",
+            ])),
+            Some(s(&[
+                "--crate-name",
+                "foo",
+                "--emit=dep-info,metadata",
+                "src/lib.rs",
+            ]))
+        );
+
+        // Multiple --emit flags collapse to one, keeping 2-arg flags intact and stopping at --
+        assert_eq!(
+            rewrite_stage1_emit_metadata_only(&s(&[
+                "--out-dir",
+                "/tmp/out",
+                "--emit",
+                "dep-info",
+                "-C",
+                "opt-level=2",
+                "--emit=metadata,link",
+                "--emit",
+                "link",
+                "--",
+                "--emit=link",
+            ])),
+            Some(s(&[
+                "--out-dir",
+                "/tmp/out",
+                "--emit=dep-info,metadata",
+                "-C",
+                "opt-level=2",
+                "--",
+                "--emit=link",
+            ]))
+        );
+
+        // Missing --emit (including when --emit only appears after --) returns None
+        assert_eq!(
+            rewrite_stage1_emit_metadata_only(&s(&[
+                "--crate-type=lib",
+                "src/lib.rs",
+                "--",
+                "--emit=dep-info,metadata,link",
+            ])),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_stage1_speculative_eligibility_rejects_split_debuginfo_packed_and_unpacked() {
+        let cwd = Path::new("/ws/crate");
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+
+        for flag_pair in [
+            &["-C", "split-debuginfo=packed"][..],
+            &["-C", "split-debuginfo=unpacked"],
+            &["-C", "split_debuginfo=packed"],
+            &["-C", "split_debuginfo=unpacked"],
+            &["-Csplit-debuginfo=packed"],
+            &["-Csplit-debuginfo=unpacked"],
+            &["--codegen", "split-debuginfo=packed"],
+            &["--codegen", "split-debuginfo=unpacked"],
+            &["--codegen=split-debuginfo=packed"],
+            &["--codegen=split-debuginfo=unpacked"],
+            &["--codegen=split_debuginfo=unpacked"],
+        ] {
+            let mut args = s(&[
+                "--crate-type=lib",
+                "--emit=dep-info,metadata,link",
+                "--out-dir=target/deps",
+            ]);
+            args.extend(s(flag_pair));
+            assert_eq!(
+                parse_stage1_speculative_eligibility(&args, cwd),
+                None,
+                "split-debuginfo flag {flag_pair:?} must be rejected"
+            );
+        }
+
+        // -C split-debuginfo=off is still eligible.
+        assert!(
+            parse_stage1_speculative_eligibility(
+                &s(&[
+                    "--crate-type=lib",
+                    "--emit=dep-info,metadata,link",
+                    "--out-dir=target/deps",
+                    "-C",
+                    "split-debuginfo=off",
+                ]),
+                cwd,
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn dep_info_references_out_dir_detects_canonical_shardc_out() {
+        let out_norm = Path::new("/ws/target/debug/build/jemalloc-abc/out");
+        let out_canon = Path::new("/real/ws/target/debug/build/jemalloc-abc/out");
+
+        let shardc_out =
+            b"/ws/target/debug/deps/libjemalloc_sys.rmeta: src/lib.rs /__shardc__/out/gen.rs\n";
+        assert!(dep_info_references_out_dir(shardc_out, out_norm, out_canon));
+
+        let shardc_out_phony = b"/__shardc__/out/gen.rs:\n";
+        assert!(dep_info_references_out_dir(
+            shardc_out_phony,
+            out_norm,
+            out_canon
+        ));
+    }
+
+    #[test]
+    fn stage1_rmeta_stub_digest_extraction_preserves_real_digest() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let stub_path = dir.path().join("libjemalloc_sys.rmeta");
+        let expected_digest =
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string();
+        let meta = crate::stub::StubMetadata {
+            digest: expected_digest.clone(),
+            size_bytes: 123456,
+            is_executable: false,
+            artifact_kind: crate::stub::StubArtifactKind::Rmeta,
+            linked_glibc: None,
+        };
+        crate::stub::write_stub_atomic(&stub_path, &meta).expect("write_stub_atomic");
+        assert_eq!(
+            std::fs::metadata(&stub_path).expect("metadata").len(),
+            crate::stub::STUB_FILE_LEN as u64
+        );
+
+        let stub_hash = DagStore::hash_file(&stub_path).expect("hash_file");
+        assert_ne!(stub_hash, expected_digest);
+
+        let read_back = crate::stub::read_stub_file(&stub_path)
+            .expect("read_stub_file")
+            .expect("should decode stub");
+        assert_eq!(read_back.digest, expected_digest);
     }
 }
