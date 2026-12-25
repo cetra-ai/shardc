@@ -2046,6 +2046,7 @@ pub(crate) async fn run_rustdoc_test_wrapper(
             CollectOptions {
                 use_tree_bundles: use_bundles_this_attempt,
                 out_dir_hygiene: config.client.out_dir_hygiene,
+                skip_unused_out_dir: false,
             },
         )
         .await

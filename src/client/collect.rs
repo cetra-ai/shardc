@@ -20,6 +20,7 @@ use crate::proto::{InputFile, InputKind};
 pub struct CollectOptions {
     pub use_tree_bundles: bool,
     pub out_dir_hygiene: bool,
+    pub skip_unused_out_dir: bool,
 }
 
 impl Default for CollectOptions {
@@ -27,6 +28,7 @@ impl Default for CollectOptions {
         Self {
             use_tree_bundles: false,
             out_dir_hygiene: true,
+            skip_unused_out_dir: false,
         }
     }
 }
@@ -1201,6 +1203,27 @@ fn build_out_dir_tree_exclusions(
     }
 }
 
+fn cli_args_reference_out_dir(odir: &Path, classified: &ClassifiedRemote) -> bool {
+    let canonical_out_prefix = format!("{}/out", crate::proto::CANONICAL_PREFIX);
+    let odir_norm = lexical_normalize(odir);
+    let odir_norm_str = odir_norm.to_string_lossy();
+    let odir_canon_str = crate::platform::canonicalize_clean(&odir_norm)
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned());
+
+    iter_cli_path_tokens(&classified.normalized_args)
+        .into_iter()
+        .any(|tok| {
+        tok.contains(&canonical_out_prefix)
+            || (!odir_norm_str.is_empty()
+                && odir_norm_str != "/"
+                && tok.contains(odir_norm_str.as_ref()))
+            || odir_canon_str
+                .as_deref()
+                .is_some_and(|c| !c.is_empty() && c != "/" && tok.contains(c))
+    })
+}
+
 fn extract_native_dir_cli_referenced_files(
     dir: &SearchDir,
     classified: &ClassifiedRemote,
@@ -1398,6 +1421,7 @@ pub fn collect_cargo_inputs_with_mode(
         CollectOptions {
             use_tree_bundles,
             out_dir_hygiene: true,
+            skip_unused_out_dir: false,
         },
     )
 }
@@ -1576,51 +1600,57 @@ pub fn try_collect_cargo_inputs_with_options(
                     classified,
                     options.out_dir_hygiene,
                 );
-                if bundle_dirs {
-                    let out_max_bytes = max_source_bytes.saturating_sub(src_file_bytes);
-                    let packed = crate::tree_bundle::pack_directory(
-                        odir,
-                        &out_exclusions,
-                        None,
-                        out_max_bytes,
-                    )
-                    .map_err(|_| InputCollectionError::IoError)?
-                    .ok_or(InputCollectionError::OutDirBudgetExceeded)?;
-                    if packed.entry_count > 0 {
-                        let byte_len = packed.bytes.len() as u64;
-                        blob_bytes
-                            .entry(packed.digest.clone())
-                            .or_insert(packed.bytes);
-                        tree_bundle_specs
-                            .entry(packed.digest.clone())
-                            .or_insert(TreeBundleSpec {
-                                root: odir.to_path_buf(),
-                                exclusions: out_exclusions,
-                                max_bytes: out_max_bytes,
-                                byte_len,
+                let skip_out_dir = options.out_dir_hygiene
+                    && options.skip_unused_out_dir
+                    && out_exclusions.keep_rel_paths.is_empty()
+                    && !cli_args_reference_out_dir(odir, classified);
+                if !skip_out_dir {
+                    if bundle_dirs {
+                        let out_max_bytes = max_source_bytes.saturating_sub(src_file_bytes);
+                        let packed = crate::tree_bundle::pack_directory(
+                            odir,
+                            &out_exclusions,
+                            None,
+                            out_max_bytes,
+                        )
+                        .map_err(|_| InputCollectionError::IoError)?
+                        .ok_or(InputCollectionError::OutDirBudgetExceeded)?;
+                        if packed.entry_count > 0 {
+                            let byte_len = packed.bytes.len() as u64;
+                            blob_bytes
+                                .entry(packed.digest.clone())
+                                .or_insert(packed.bytes);
+                            tree_bundle_specs
+                                .entry(packed.digest.clone())
+                                .or_insert(TreeBundleSpec {
+                                    root: odir.to_path_buf(),
+                                    exclusions: out_exclusions,
+                                    max_bytes: out_max_bytes,
+                                    byte_len,
+                                });
+                            input_manifest.push(InputFile {
+                                canonical_path: "out".to_string(),
+                                kind: InputKind::TreeBundle as i32,
+                                is_executable: false,
+                                digest: packed.digest,
+                                symlink_target: String::new(),
                             });
-                        input_manifest.push(InputFile {
-                            canonical_path: "out".to_string(),
-                            kind: InputKind::TreeBundle as i32,
-                            is_executable: false,
-                            digest: packed.digest,
-                            symlink_target: String::new(),
-                        });
+                        }
+                    } else {
+                        walk_source_tree(
+                            odir,
+                            "out",
+                            |e| crate::tree_bundle::tree_dir_allowed(odir, e, &out_exclusions),
+                            Some(&out_exclusions),
+                            None,
+                            &mut source_bytes,
+                            max_source_bytes,
+                            &mut input_manifest,
+                            &mut blob_bytes,
+                            &mut blob_paths,
+                        )
+                        .map_err(|e| e.into_input_error(InputCollectionError::OutDirBudgetExceeded))?;
                     }
-                } else {
-                    walk_source_tree(
-                        odir,
-                        "out",
-                        |e| crate::tree_bundle::tree_dir_allowed(odir, e, &out_exclusions),
-                        Some(&out_exclusions),
-                        None,
-                        &mut source_bytes,
-                        max_source_bytes,
-                        &mut input_manifest,
-                        &mut blob_bytes,
-                        &mut blob_paths,
-                    )
-                    .map_err(|e| e.into_input_error(InputCollectionError::OutDirBudgetExceeded))?;
                 }
             }
             Ok(_) => {}
@@ -1763,6 +1793,7 @@ pub async fn collect_cargo_inputs_with_daemon_mode(
         CollectOptions {
             use_tree_bundles,
             out_dir_hygiene: true,
+            skip_unused_out_dir: false,
         },
     )
     .await
@@ -1928,43 +1959,49 @@ pub async fn try_collect_cargo_inputs_with_daemon_options(
                     classified,
                     options.out_dir_hygiene,
                 );
-                if bundle_dirs {
-                    let out_max_bytes = max_source_bytes.saturating_sub(src_file_bytes);
-                    let packed = daemon
-                        .pack_tree_bundle(odir, &out_exclusions, None, out_max_bytes)
-                        .await
-                        .map_err(|_| InputCollectionError::IoError)?
-                        .ok_or(InputCollectionError::OutDirBudgetExceeded)?;
-                    if packed.entry_count > 0 {
-                        tree_bundle_specs
-                            .entry(packed.digest.clone())
-                            .or_insert(TreeBundleSpec {
-                                root: odir.to_path_buf(),
-                                exclusions: out_exclusions,
-                                max_bytes: out_max_bytes,
-                                byte_len: packed.byte_len,
+                let skip_out_dir = options.out_dir_hygiene
+                    && options.skip_unused_out_dir
+                    && out_exclusions.keep_rel_paths.is_empty()
+                    && !cli_args_reference_out_dir(odir, classified);
+                if !skip_out_dir {
+                    if bundle_dirs {
+                        let out_max_bytes = max_source_bytes.saturating_sub(src_file_bytes);
+                        let packed = daemon
+                            .pack_tree_bundle(odir, &out_exclusions, None, out_max_bytes)
+                            .await
+                            .map_err(|_| InputCollectionError::IoError)?
+                            .ok_or(InputCollectionError::OutDirBudgetExceeded)?;
+                        if packed.entry_count > 0 {
+                            tree_bundle_specs
+                                .entry(packed.digest.clone())
+                                .or_insert(TreeBundleSpec {
+                                    root: odir.to_path_buf(),
+                                    exclusions: out_exclusions,
+                                    max_bytes: out_max_bytes,
+                                    byte_len: packed.byte_len,
+                                });
+                            input_manifest.push(InputFile {
+                                canonical_path: "out".to_string(),
+                                kind: InputKind::TreeBundle as i32,
+                                is_executable: false,
+                                digest: packed.digest,
+                                symlink_target: String::new(),
                             });
-                        input_manifest.push(InputFile {
-                            canonical_path: "out".to_string(),
-                            kind: InputKind::TreeBundle as i32,
-                            is_executable: false,
-                            digest: packed.digest,
-                            symlink_target: String::new(),
-                        });
+                        }
+                    } else {
+                        walk_source_tree_pending(
+                            odir,
+                            "out",
+                            |e| crate::tree_bundle::tree_dir_allowed(odir, e, &out_exclusions),
+                            Some(&out_exclusions),
+                            None,
+                            &mut source_bytes,
+                            max_source_bytes,
+                            &mut input_manifest,
+                            &mut pending_files,
+                        )
+                        .map_err(|e| e.into_input_error(InputCollectionError::OutDirBudgetExceeded))?;
                     }
-                } else {
-                    walk_source_tree_pending(
-                        odir,
-                        "out",
-                        |e| crate::tree_bundle::tree_dir_allowed(odir, e, &out_exclusions),
-                        Some(&out_exclusions),
-                        None,
-                        &mut source_bytes,
-                        max_source_bytes,
-                        &mut input_manifest,
-                        &mut pending_files,
-                    )
-                    .map_err(|e| e.into_input_error(InputCollectionError::OutDirBudgetExceeded))?;
                 }
             }
             Ok(_) => {}
@@ -3882,6 +3919,7 @@ exclude = ["crates"]
             CollectOptions {
                 use_tree_bundles: false,
                 out_dir_hygiene: true,
+                skip_unused_out_dir: false,
             },
         )
         .expect("direct non-bundle collection should fit under tight budget");
@@ -3908,6 +3946,7 @@ exclude = ["crates"]
             CollectOptions {
                 use_tree_bundles: true,
                 out_dir_hygiene: true,
+                skip_unused_out_dir: false,
             },
         )
         .expect("direct tree-bundle collection should fit under tight budget");
@@ -3965,6 +4004,7 @@ exclude = ["crates"]
             CollectOptions {
                 use_tree_bundles: false,
                 out_dir_hygiene: true,
+                skip_unused_out_dir: false,
             },
         )
         .await
@@ -3981,6 +4021,7 @@ exclude = ["crates"]
             CollectOptions {
                 use_tree_bundles: true,
                 out_dir_hygiene: true,
+                skip_unused_out_dir: false,
             },
         )
         .await
@@ -4047,6 +4088,7 @@ exclude = ["crates"]
                     CollectOptions {
                         use_tree_bundles,
                         out_dir_hygiene: false,
+                        skip_unused_out_dir: false,
                     },
                 )
                 .is_none()
@@ -4063,6 +4105,7 @@ exclude = ["crates"]
             CollectOptions {
                 use_tree_bundles: false,
                 out_dir_hygiene: false,
+                skip_unused_out_dir: false,
             },
         )
         .expect("large budget non-bundle should succeed");
@@ -4101,6 +4144,7 @@ exclude = ["crates"]
             CollectOptions {
                 use_tree_bundles: true,
                 out_dir_hygiene: false,
+                skip_unused_out_dir: false,
             },
         )
         .expect("large budget bundle should succeed");
@@ -4185,6 +4229,7 @@ exclude = ["crates"]
             CollectOptions {
                 use_tree_bundles: false,
                 out_dir_hygiene: true,
+                skip_unused_out_dir: false,
             },
         )
         .expect("non-bundle collection should succeed");
@@ -4211,6 +4256,7 @@ exclude = ["crates"]
             CollectOptions {
                 use_tree_bundles: true,
                 out_dir_hygiene: true,
+                skip_unused_out_dir: false,
             },
         )
         .expect("bundle collection should succeed");
@@ -4278,6 +4324,7 @@ exclude = ["crates"]
             CollectOptions {
                 use_tree_bundles: false,
                 out_dir_hygiene: true,
+                skip_unused_out_dir: false,
             },
         )
         .expect("collection should succeed");
@@ -4336,6 +4383,7 @@ exclude = ["crates"]
             CollectOptions {
                 use_tree_bundles: false,
                 out_dir_hygiene: true,
+                skip_unused_out_dir: false,
             },
         )
         .expect("non-bundle collection should succeed");
@@ -4350,6 +4398,7 @@ exclude = ["crates"]
             CollectOptions {
                 use_tree_bundles: true,
                 out_dir_hygiene: true,
+                skip_unused_out_dir: false,
             },
         )
         .expect("bundle collection should succeed");
@@ -4387,6 +4436,7 @@ exclude = ["crates"]
                 CollectOptions {
                     use_tree_bundles,
                     out_dir_hygiene: true,
+                    skip_unused_out_dir: false,
                 },
             )
             .expect("standalone collection should succeed");
@@ -4826,6 +4876,7 @@ const COLLIDE_MEMBER: &str = include_str!("../../../../src/cmd/inside.txt");
                 CollectOptions {
                     use_tree_bundles,
                     out_dir_hygiene: true,
+                    skip_unused_out_dir: false,
                 },
             )
             .unwrap_err();
@@ -4846,6 +4897,7 @@ const COLLIDE_MEMBER: &str = include_str!("../../../../src/cmd/inside.txt");
             CollectOptions {
                 use_tree_bundles: false,
                 out_dir_hygiene: true,
+                skip_unused_out_dir: false,
             },
         )
         .unwrap_err();
@@ -4863,6 +4915,7 @@ const COLLIDE_MEMBER: &str = include_str!("../../../../src/cmd/inside.txt");
                 CollectOptions {
                     use_tree_bundles,
                     out_dir_hygiene: true,
+                    skip_unused_out_dir: false,
                 },
             )
             .unwrap_err();
@@ -4884,6 +4937,7 @@ const COLLIDE_MEMBER: &str = include_str!("../../../../src/cmd/inside.txt");
                 CollectOptions {
                     use_tree_bundles,
                     out_dir_hygiene: true,
+                    skip_unused_out_dir: false,
                 },
             )
             .unwrap_err();
@@ -5009,6 +5063,7 @@ const COLLIDE_MEMBER: &str = include_str!("../../../../src/cmd/inside.txt");
                     CollectOptions {
                         use_tree_bundles: false,
                         out_dir_hygiene: true,
+                        skip_unused_out_dir: false,
                     },
                 )
                 .await
@@ -5023,6 +5078,7 @@ const COLLIDE_MEMBER: &str = include_str!("../../../../src/cmd/inside.txt");
                     CollectOptions {
                         use_tree_bundles: false,
                         out_dir_hygiene: true,
+                        skip_unused_out_dir: false,
                     },
                 )
                 .unwrap()
@@ -5055,6 +5111,7 @@ const COLLIDE_MEMBER: &str = include_str!("../../../../src/cmd/inside.txt");
             CollectOptions {
                 use_tree_bundles: false,
                 out_dir_hygiene: false,
+                skip_unused_out_dir: false,
             },
         )
         .unwrap();
@@ -5070,5 +5127,178 @@ const COLLIDE_MEMBER: &str = include_str!("../../../../src/cmd/inside.txt");
                 .iter()
                 .any(|f| f.canonical_path == "native/0/skip.txt")
         );
+    }
+
+    #[tokio::test]
+    async fn collect_skips_out_dir_tree_bundle_when_skip_unused_out_dir_and_keeps_native_lib_and_symlink_check()
+    {
+        let tmp = TempDir::new().unwrap();
+        let pkg = tmp.path().join("pkg");
+        let target_dir = tmp.path().join("target");
+        let deps_dir = target_dir.join("debug/deps");
+        let out_dir = target_dir.join("debug/build/jemalloc-abc/out");
+        let native_lib_dir = out_dir.join("build/lib");
+        let sym_out = target_dir.join("symlink_out");
+        fs::create_dir_all(pkg.join("src")).unwrap();
+        fs::create_dir_all(&deps_dir).unwrap();
+        fs::create_dir_all(&native_lib_dir).unwrap();
+        std::os::unix::fs::symlink(&out_dir, &sym_out).unwrap();
+
+        fs::write(pkg.join("src/lib.rs"), "pub fn init() {}\n").unwrap();
+        fs::write(out_dir.join("Makefile"), "OUT = /abs/old/path\n").unwrap();
+        fs::write(out_dir.join("extra.txt"), b"extra").unwrap();
+        fs::write(native_lib_dir.join("libjemalloc.a"), b"jemalloc-archive").unwrap();
+
+        let base_args = vec![
+            "--crate-name".to_string(),
+            "tikv_jemalloc_sys".to_string(),
+            "--crate-type".to_string(),
+            "rlib".to_string(),
+            "--out-dir".to_string(),
+            deps_dir.to_string_lossy().into_owned(),
+            "-L".to_string(),
+            format!("native={}", native_lib_dir.display()),
+            "src/lib.rs".to_string(),
+        ];
+        let Classification::RemoteEligible(classified) = classify_rustc_args(
+            &base_args,
+            &pkg,
+            Some(&pkg),
+            Some(&out_dir),
+            Some(&target_dir),
+            &[],
+        ) else {
+            panic!("expected RemoteEligible");
+        };
+
+        let unused_daemon = DaemonClient::for_socket(tmp.path().join("unused.sock"));
+
+        // 1. With skip_unused_out_dir: true and out_dir_hygiene: true (both bundled and non-bundled,
+        //    sync and daemon): "out" / "out/*" is omitted, while native/0/libjemalloc.a IS collected.
+        for use_tree_bundles in [false, true] {
+            let sync_res = try_collect_cargo_inputs_with_options(
+                &classified,
+                &empty_resolved_deps(),
+                Some(&pkg),
+                Some(&out_dir),
+                1024 * 1024,
+                CollectOptions {
+                    use_tree_bundles,
+                    out_dir_hygiene: true,
+                    skip_unused_out_dir: true,
+                },
+            )
+            .unwrap();
+            assert!(
+                !sync_res
+                    .input_manifest
+                    .iter()
+                    .any(|f| f.canonical_path == "out" || f.canonical_path.starts_with("out/"))
+            );
+            assert!(
+                sync_res
+                    .input_manifest
+                    .iter()
+                    .any(|f| f.canonical_path == "native/0/libjemalloc.a")
+            );
+        }
+
+        // Daemon non-bundled path skips "out" as well (bundled daemon path uses the same gate).
+        let daemon_nonbundled = try_collect_cargo_inputs_with_daemon_options(
+            &classified,
+            &empty_resolved_deps(),
+            Some(&pkg),
+            Some(&out_dir),
+            1024 * 1024,
+            &unused_daemon,
+            CollectOptions {
+                use_tree_bundles: false,
+                out_dir_hygiene: true,
+                skip_unused_out_dir: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            !daemon_nonbundled
+                .input_manifest
+                .iter()
+                .any(|f| f.canonical_path == "out" || f.canonical_path.starts_with("out/"))
+        );
+        assert!(
+            daemon_nonbundled
+                .input_manifest
+                .iter()
+                .any(|f| f.canonical_path == "native/0/libjemalloc.a")
+        );
+
+        // 2. When CLI args reference OUT_DIR via -C link-arg=-T/__shardc__/out/link.x or
+        //    <OUT_DIR>/extra.txt, "out" IS still packed.
+        let mut classified_link_arg = classified.clone();
+        classified_link_arg.normalized_args.splice(
+            0..0,
+            [
+                "-C".to_string(),
+                "link-arg=-T/__shardc__/out/link.x".to_string(),
+            ],
+        );
+
+        let mut args_with_cfg = base_args.clone();
+        args_with_cfg.splice(
+            0..0,
+            [
+                "--cfg".to_string(),
+                format!("extra_file={}", out_dir.join("extra.txt").display()),
+            ],
+        );
+        let Classification::RemoteEligible(classified_cfg) = classify_rustc_args(
+            &args_with_cfg,
+            &pkg,
+            Some(&pkg),
+            Some(&out_dir),
+            Some(&target_dir),
+            &[],
+        ) else {
+            panic!("expected RemoteEligible");
+        };
+
+        for classified_ref in [classified_link_arg, classified_cfg] {
+            let res_ref = try_collect_cargo_inputs_with_options(
+                &classified_ref,
+                &empty_resolved_deps(),
+                Some(&pkg),
+                Some(&out_dir),
+                1024 * 1024,
+                CollectOptions {
+                    use_tree_bundles: true,
+                    out_dir_hygiene: true,
+                    skip_unused_out_dir: true,
+                },
+            )
+            .unwrap();
+            assert!(
+                res_ref
+                    .input_manifest
+                    .iter()
+                    .any(|f| f.canonical_path == "out"),
+                "expected out TreeBundle when CLI references OUT_DIR"
+            );
+        }
+
+        // 3. When OUT_DIR is a symlink, still returns Err(InputCollectionError::OutDirSymlink).
+        let err = try_collect_cargo_inputs_with_options(
+            &classified,
+            &empty_resolved_deps(),
+            Some(&pkg),
+            Some(&sym_out),
+            1024 * 1024,
+            CollectOptions {
+                use_tree_bundles: true,
+                out_dir_hygiene: true,
+                skip_unused_out_dir: true,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, InputCollectionError::OutDirSymlink);
     }
 }

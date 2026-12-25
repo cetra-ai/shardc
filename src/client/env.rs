@@ -669,6 +669,57 @@ fn scan_balanced_macro_span(bytes: &[u8], delim_idx: usize) -> Option<usize> {
     None
 }
 
+#[derive(Default)]
+struct RsByteScanFlags {
+    found_bin_exe_prefix: bool,
+    found_tmpdir: bool,
+    has_non_include_out_dir_env: bool,
+    has_out_dir_bytes: bool,
+    has_non_literal_env_macro: bool,
+    has_include_macro: bool,
+    has_path_attribute: bool,
+}
+
+fn skip_ws_and_comments(bytes: &[u8], mut idx: usize) -> usize {
+    while idx < bytes.len() {
+        if bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        } else if bytes[idx] == b'/'
+            && matches!(bytes.get(idx + 1), Some(b'/' | b'*'))
+            && let Some(next) = try_skip_rust_non_code(bytes, idx)
+        {
+            idx = next;
+        } else {
+            break;
+        }
+    }
+    idx
+}
+
+fn attr_contains_path_assignment(inner: &[u8]) -> bool {
+    let mut j = 0;
+    while j < inner.len() {
+        if let Some(next_j) = try_skip_rust_non_code(inner, j) {
+            j = next_j;
+            continue;
+        }
+        if inner[j] == b'p'
+            && is_ident_boundary(inner, j)
+            && inner[j..].starts_with(b"path")
+            && !inner.get(j + 4).is_some_and(|&b| is_ident_continue(b))
+        {
+            let eq_idx = skip_ws_and_comments(inner, j + 4);
+            if inner.get(eq_idx) == Some(&b'=') {
+                return true;
+            }
+            j += 4;
+            continue;
+        }
+        j += 1;
+    }
+    false
+}
+
 /// Scans Rust source bytes in a single linear pass for `env!("...")` and
 /// `option_env!("...")` keys, handling line comments, nested block comments,
 /// char/byte-char literals, lifetimes, raw identifiers, and raw strings.
@@ -680,16 +731,14 @@ fn scan_rs_bytes_for_env_macros(
     found_bin_exe_prefix: &mut bool,
     found_tmpdir: &mut bool,
 ) {
-    let mut has_non_include_out_dir_env = false;
-    scan_rs_bytes_for_env_macros_inner(
-        bytes,
-        scan_doc_comments,
-        false,
-        out_keys,
-        found_bin_exe_prefix,
-        found_tmpdir,
-        &mut has_non_include_out_dir_env,
-    );
+    let mut flags = RsByteScanFlags {
+        found_bin_exe_prefix: *found_bin_exe_prefix,
+        found_tmpdir: *found_tmpdir,
+        ..Default::default()
+    };
+    scan_rs_bytes_for_env_macros_inner(bytes, scan_doc_comments, false, out_keys, &mut flags);
+    *found_bin_exe_prefix = flags.found_bin_exe_prefix;
+    *found_tmpdir = flags.found_tmpdir;
 }
 
 fn scan_rs_bytes_for_env_macros_inner(
@@ -697,10 +746,11 @@ fn scan_rs_bytes_for_env_macros_inner(
     scan_doc_comments: bool,
     in_include_macro: bool,
     out_keys: &mut HashSet<String>,
-    found_bin_exe_prefix: &mut bool,
-    found_tmpdir: &mut bool,
-    has_non_include_out_dir_env: &mut bool,
+    flags: &mut RsByteScanFlags,
 ) {
+    if !in_include_macro && contains_subslice(bytes, b"OUT_DIR") {
+        flags.has_out_dir_bytes = true;
+    }
     let mut i = 0;
     while i < bytes.len() {
         if scan_doc_comments {
@@ -719,9 +769,7 @@ fn scan_rs_bytes_for_env_macros_inner(
                     false,
                     in_include_macro,
                     out_keys,
-                    found_bin_exe_prefix,
-                    found_tmpdir,
-                    has_non_include_out_dir_env,
+                    flags,
                 );
                 i = line_end;
                 continue;
@@ -741,9 +789,7 @@ fn scan_rs_bytes_for_env_macros_inner(
                             false,
                             in_include_macro,
                             out_keys,
-                            found_bin_exe_prefix,
-                            found_tmpdir,
-                            has_non_include_out_dir_env,
+                            flags,
                         );
                     }
                 }
@@ -757,19 +803,43 @@ fn scan_rs_bytes_for_env_macros_inner(
             continue;
         }
 
+        if bytes[i] == b'#' {
+            let mut j = skip_ws_and_comments(bytes, i + 1);
+            if bytes.get(j) == Some(&b'!') {
+                j = skip_ws_and_comments(bytes, j + 1);
+            }
+            if bytes.get(j) == Some(&b'[') {
+                match scan_balanced_macro_span(bytes, j) {
+                    Some(after_close) => {
+                        if attr_contains_path_assignment(&bytes[j + 1..after_close - 1]) {
+                            flags.has_path_attribute = true;
+                        }
+                    }
+                    None => {
+                        flags.has_path_attribute = true;
+                    }
+                }
+            }
+            i += 1;
+            continue;
+        }
+
         if bytes[i] == b'i'
             && is_ident_boundary(bytes, i)
             && let Some(delim_idx) = match_include_macro_delimiter(bytes, i)
         {
+            if !bytes[i..].starts_with(b"include_bytes")
+                && !bytes[i..].starts_with(b"include_str")
+            {
+                flags.has_include_macro = true;
+            }
             if let Some(after_close) = scan_balanced_macro_span(bytes, delim_idx) {
                 scan_rs_bytes_for_env_macros_inner(
                     &bytes[delim_idx + 1..after_close - 1],
                     scan_doc_comments,
                     true,
                     out_keys,
-                    found_bin_exe_prefix,
-                    found_tmpdir,
-                    has_non_include_out_dir_env,
+                    flags,
                 );
                 i = after_close;
             } else {
@@ -793,13 +863,13 @@ fn scan_rs_bytes_for_env_macros_inner(
                     && key.bytes().all(|b| b.is_ascii_graphic())
                 {
                     if key.starts_with("CARGO_BIN_EXE_") {
-                        *found_bin_exe_prefix = true;
+                        flags.found_bin_exe_prefix = true;
                     }
                     if key == "CARGO_TARGET_TMPDIR" {
-                        *found_tmpdir = true;
+                        flags.found_tmpdir = true;
                     }
                     if key == "OUT_DIR" && !in_include_macro {
-                        *has_non_include_out_dir_env = true;
+                        flags.has_non_include_out_dir_env = true;
                     }
                     out_keys.insert(key);
                 }
@@ -807,23 +877,24 @@ fn scan_rs_bytes_for_env_macros_inner(
                 continue;
             }
 
+            flags.has_non_literal_env_macro = true;
             if let Some(after_close) = scan_balanced_macro_span(bytes, delim_idx) {
                 let slice = &bytes[delim_idx + 1..after_close - 1];
                 if contains_subslice(slice, b"CARGO_BIN_EXE_") {
-                    *found_bin_exe_prefix = true;
+                    flags.found_bin_exe_prefix = true;
                 }
                 if contains_subslice(slice, b"CARGO_TARGET_TMPDIR") {
-                    *found_tmpdir = true;
+                    flags.found_tmpdir = true;
                 }
                 i = after_close;
             } else {
                 let limit = (delim_idx + 1 + MAX_NON_LITERAL_MACRO_SPAN_BYTES).min(bytes.len());
                 let slice = &bytes[delim_idx + 1..limit];
                 if contains_subslice(slice, b"CARGO_BIN_EXE_") {
-                    *found_bin_exe_prefix = true;
+                    flags.found_bin_exe_prefix = true;
                 }
                 if contains_subslice(slice, b"CARGO_TARGET_TMPDIR") {
-                    *found_tmpdir = true;
+                    flags.found_tmpdir = true;
                 }
                 i = delim_idx + 1;
             }
@@ -839,23 +910,22 @@ struct RsEnvScanState {
     need_bin_exe: bool,
     need_tmpdir: bool,
     scan_doc_comments: bool,
-    found_bin_exe: bool,
-    found_tmpdir: bool,
-    has_non_include_out_dir_env: bool,
+    flags: RsByteScanFlags,
     discovered_keys: HashSet<String>,
     files_scanned: usize,
     bytes_scanned: usize,
     max_files: usize,
     max_bytes: usize,
     truncated: bool,
+    scan_incomplete: bool,
     seen: HashSet<PathBuf>,
 }
 
 impl RsEnvScanState {
     fn on_demand_satisfied(&self) -> bool {
         !self.collect_general_keys
-            && (!self.need_bin_exe || self.found_bin_exe)
-            && (!self.need_tmpdir || self.found_tmpdir)
+            && (!self.need_bin_exe || self.flags.found_bin_exe_prefix)
+            && (!self.need_tmpdir || self.flags.found_tmpdir)
     }
 
     fn cap_reached(&self) -> bool {
@@ -878,7 +948,16 @@ impl RsEnvScanState {
             self.truncated = true;
             return;
         }
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            self.scan_incomplete = true;
+            return;
+        };
+        if meta.file_type().is_symlink() {
+            self.scan_incomplete = true;
+            return;
+        }
         let Ok(file) = fs::File::open(path) else {
+            self.scan_incomplete = true;
             return;
         };
         let remaining = self.max_bytes.saturating_sub(self.bytes_scanned);
@@ -892,6 +971,7 @@ impl RsEnvScanState {
             .read_to_end(&mut buf)
             .is_err()
         {
+            self.scan_incomplete = true;
             return;
         }
         let partial = buf.len() > remaining;
@@ -905,9 +985,7 @@ impl RsEnvScanState {
             self.scan_doc_comments,
             false,
             &mut self.discovered_keys,
-            &mut self.found_bin_exe,
-            &mut self.found_tmpdir,
-            &mut self.has_non_include_out_dir_env,
+            &mut self.flags,
         );
         if partial && !self.on_demand_satisfied() {
             self.truncated = true;
@@ -919,17 +997,29 @@ impl RsEnvScanState {
             return;
         }
         let Ok(read_dir) = fs::read_dir(dir) else {
+            self.scan_incomplete = true;
             return;
         };
-        let mut entries: Vec<fs::DirEntry> = read_dir.flatten().collect();
+        let mut entries: Vec<fs::DirEntry> = Vec::new();
+        for item in read_dir {
+            match item {
+                Ok(entry) => entries.push(entry),
+                Err(_) => self.scan_incomplete = true,
+            }
+        }
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
             if self.should_stop_traversal() {
                 break;
             }
             let Ok(ft) = entry.file_type() else {
+                self.scan_incomplete = true;
                 continue;
             };
+            if ft.is_symlink() {
+                self.scan_incomplete = true;
+                continue;
+            }
             let path = entry.path();
             if ft.is_dir() {
                 self.scan_rs_dir(&path);
@@ -946,6 +1036,11 @@ struct RsScanOutcome {
     has_non_include_out_dir_env: bool,
     discovered_keys: HashSet<String>,
     truncated: bool,
+    rs_scan_completed: bool,
+    has_out_dir_bytes: bool,
+    has_non_literal_env_macro: bool,
+    has_include_macro: bool,
+    has_path_attribute: bool,
 }
 
 fn scan_crate_rs_for_env(
@@ -986,6 +1081,11 @@ fn scan_crate_rs_for_env_with_limits(
             has_non_include_out_dir_env: false,
             discovered_keys: HashSet::new(),
             truncated: false,
+            rs_scan_completed: false,
+            has_out_dir_bytes: false,
+            has_non_literal_env_macro: false,
+            has_include_macro: false,
+            has_path_attribute: false,
         };
     };
 
@@ -996,6 +1096,11 @@ fn scan_crate_rs_for_env_with_limits(
             has_non_include_out_dir_env: false,
             discovered_keys: HashSet::new(),
             truncated: false,
+            rs_scan_completed: false,
+            has_out_dir_bytes: false,
+            has_non_literal_env_macro: false,
+            has_include_macro: false,
+            has_path_attribute: false,
         };
     }
 
@@ -1004,15 +1109,14 @@ fn scan_crate_rs_for_env_with_limits(
         need_bin_exe: has_bin_exe_env,
         need_tmpdir: has_tmpdir_env,
         scan_doc_comments,
-        found_bin_exe: false,
-        found_tmpdir: false,
-        has_non_include_out_dir_env: false,
+        flags: RsByteScanFlags::default(),
         discovered_keys: HashSet::new(),
         files_scanned: 0,
         bytes_scanned: 0,
         max_files,
         max_bytes,
         truncated: false,
+        scan_incomplete: false,
         seen: HashSet::new(),
     };
 
@@ -1039,22 +1143,43 @@ fn scan_crate_rs_for_env_with_limits(
         && let Some(mdir) = manifest_dir
     {
         let src_dir = mdir.join("src");
-        if src_dir.is_dir() {
-            state.scan_rs_dir(&src_dir);
+        match fs::symlink_metadata(&src_dir) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                state.scan_incomplete = true;
+            }
+            Ok(meta) if meta.is_dir() => {
+                state.scan_rs_dir(&src_dir);
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {
+                state.scan_incomplete = true;
+            }
         }
     }
 
+    let input_inside_manifest_src = manifest_dir.is_some_and(|mdir| {
+        lexical_normalize(rs_path).starts_with(lexical_normalize(&mdir.join("src")))
+    });
     let truncated = state.truncated && !state.on_demand_satisfied();
+    let rs_scan_completed =
+        collect_general_keys && !truncated && !state.scan_incomplete && input_inside_manifest_src;
     RsScanOutcome {
-        include_bin_exe: has_bin_exe_env && state.found_bin_exe,
-        include_target_tmpdir: has_tmpdir_env && state.found_tmpdir,
-        has_non_include_out_dir_env: collect_general_keys && state.has_non_include_out_dir_env,
+        include_bin_exe: has_bin_exe_env && state.flags.found_bin_exe_prefix,
+        include_target_tmpdir: has_tmpdir_env && state.flags.found_tmpdir,
+        has_non_include_out_dir_env: collect_general_keys
+            && state.flags.has_non_include_out_dir_env,
         discovered_keys: if collect_general_keys {
             state.discovered_keys
         } else {
             HashSet::new()
         },
         truncated,
+        rs_scan_completed,
+        has_out_dir_bytes: collect_general_keys && state.flags.has_out_dir_bytes,
+        has_non_literal_env_macro: collect_general_keys && state.flags.has_non_literal_env_macro,
+        has_include_macro: collect_general_keys && state.flags.has_include_macro,
+        has_path_attribute: collect_general_keys && state.flags.has_path_attribute,
     }
 }
 
@@ -1598,6 +1723,28 @@ pub struct CollectedEnvResult {
     /// True when the crate's `.rs` scan hit `MAX_ENV_SCAN_FILES` or `MAX_ENV_SCAN_BYTES`
     /// before completing traversal (and on-demand scan needs were not already satisfied).
     pub env_scan_truncated: bool,
+    pub rs_scan_completed: bool,
+    pub out_dir_env_referenced_in_rs: bool,
+    pub has_non_literal_env_macro: bool,
+    pub has_include_macro: bool,
+    pub has_path_attribute: bool,
+    pub other_env_var_references_out_dir: bool,
+    pub preserve_out_dir_env_path: bool,
+}
+
+impl CollectedEnvResult {
+    /// Returns true iff the complete `.rs` scan and env collection prove the
+    /// crate's own source code and forwarded env vars cannot read `OUT_DIR`.
+    pub fn proves_crate_source_does_not_read_out_dir(&self) -> bool {
+        self.rs_scan_completed
+            && !self.env_scan_truncated
+            && !self.out_dir_env_referenced_in_rs
+            && !self.has_non_literal_env_macro
+            && !self.has_include_macro
+            && !self.has_path_attribute
+            && !self.other_env_var_references_out_dir
+            && !self.preserve_out_dir_env_path
+    }
 }
 
 pub fn collect_normalized_env(
@@ -1740,6 +1887,9 @@ pub fn collect_normalized_env_with_clippy_options(
         }
     };
 
+    let out_dir_env_referenced_in_rs =
+        rs_scan.has_out_dir_bytes || rs_scan.discovered_keys.contains("OUT_DIR");
+
     let mut auto_discovered_keys: HashSet<String> = HashSet::new();
     let mut config_relative_keys: HashSet<String> = HashSet::new();
     if options.auto_discovery {
@@ -1757,9 +1907,25 @@ pub fn collect_normalized_env_with_clippy_options(
         );
     }
 
+    let canonical_out_prefix = format!("{CANONICAL_PREFIX}/out");
+    let out_dir_canon_str = out_dir
+        .and_then(|d| crate::platform::canonicalize_clean(d).ok())
+        .filter(|p| p != Path::new("/"))
+        .map(|p| p.to_string_lossy().into_owned());
+    let value_references_out_dir = |s: &str| -> bool {
+        s.contains(&canonical_out_prefix)
+            || out_dir_str
+                .as_deref()
+                .is_some_and(|o| !o.is_empty() && s.contains(o))
+            || out_dir_canon_str
+                .as_deref()
+                .is_some_and(|o| !o.is_empty() && s.contains(o))
+    };
+
     let mut collected: BTreeMap<String, String> = BTreeMap::new();
     let mut blocked_secret_keys: BTreeSet<String> = BTreeSet::new();
     let mut blocked_unforwardable_env_keys: BTreeSet<String> = BTreeSet::new();
+    let mut other_env_var_references_out_dir = false;
 
     for (key, val) in client_env {
         if is_hard_denied_env(key) {
@@ -1816,6 +1982,11 @@ pub fn collect_normalized_env_with_clippy_options(
             val.clone()
         };
 
+        if key != "OUT_DIR" && (value_references_out_dir(val) || value_references_out_dir(&final_val))
+        {
+            other_env_var_references_out_dir = true;
+        }
+
         collected.insert(key.clone(), final_val);
     }
 
@@ -1824,14 +1995,23 @@ pub fn collect_normalized_env_with_clippy_options(
         if let Some(args) = client_env.get("CLIPPY_ARGS")
             && crate::action_key::validate_clippy_args(args).is_ok()
         {
+            if value_references_out_dir(args) {
+                other_env_var_references_out_dir = true;
+            }
             collected.insert("CLIPPY_ARGS".to_string(), args.clone());
         }
         if let Some(val) = client_env.get("CLIPPY_DISABLE_DOCS_LINKS")
             && crate::action_key::validate_clippy_disable_docs_links(val).is_ok()
         {
+            if value_references_out_dir(val) {
+                other_env_var_references_out_dir = true;
+            }
             collected.insert("CLIPPY_DISABLE_DOCS_LINKS".to_string(), val.clone());
         }
         if let Some(conf_dir) = clippy.canonical_clippy_conf_dir {
+            if value_references_out_dir(conf_dir) {
+                other_env_var_references_out_dir = true;
+            }
             collected.insert("CLIPPY_CONF_DIR".to_string(), conf_dir.to_string());
         }
     }
@@ -1845,6 +2025,13 @@ pub fn collect_normalized_env_with_clippy_options(
         blocked_unforwardable_env_keys: blocked_unforwardable_env_keys.into_iter().collect(),
         uses_canonical_path_env_macro,
         env_scan_truncated: rs_scan.truncated,
+        rs_scan_completed: rs_scan.rs_scan_completed,
+        out_dir_env_referenced_in_rs,
+        has_non_literal_env_macro: rs_scan.has_non_literal_env_macro,
+        has_include_macro: rs_scan.has_include_macro,
+        has_path_attribute: rs_scan.has_path_attribute,
+        other_env_var_references_out_dir,
+        preserve_out_dir_env_path: options.preserve_out_dir_env_path,
     }
 }
 
@@ -4305,5 +4492,157 @@ const UNRELATED: &str = my_include_str!("../../ignored_macro.md");
         let capped = scan_crate_rs_for_parent_includes_with_limits(&mdir, Some(&main_rs), 1, 1024 * 1024);
         assert_eq!(capped.len(), 4);
         assert!(capped.iter().all(|c| c.rs_file == main_rs));
+    }
+
+    #[test]
+    fn proves_crate_source_does_not_read_out_dir_true_for_clean_sys_crate() {
+        let tmp = TempDir::new().unwrap();
+        let mdir = tmp.path().join("pkg");
+        let out_dir = tmp.path().join("target/debug/build/sys-123/out");
+        fs::create_dir_all(mdir.join("src")).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        let lib_rs = mdir.join("src/lib.rs");
+        fs::write(
+            &lib_rs,
+            "#[doc = \"clean sys crate\"]\npub extern \"C\" fn init() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            mdir.join("src/ffi.rs"),
+            "include_str!(\"README_stub.txt\");\npub fn x() {}\n",
+        )
+        .unwrap();
+
+        let mut client_env = HashMap::new();
+        client_env.insert("OUT_DIR".to_string(), out_dir.to_string_lossy().into_owned());
+        client_env.insert("CARGO_PKG_NAME".to_string(), "clean_sys".to_string());
+
+        let res = collect_normalized_env_with_options(
+            &client_env,
+            Some(&mdir),
+            Some(&out_dir),
+            &[],
+            &EnvDiscoveryOptions {
+                input_rs: Some(&lib_rs),
+                auto_discovery: true,
+                ..Default::default()
+            },
+        );
+        assert!(res.rs_scan_completed);
+        assert!(!res.env_scan_truncated);
+        assert!(!res.out_dir_env_referenced_in_rs);
+        assert!(!res.has_non_literal_env_macro);
+        assert!(!res.has_include_macro);
+        assert!(!res.has_path_attribute);
+        assert!(!res.other_env_var_references_out_dir);
+        assert!(!res.preserve_out_dir_env_path);
+        assert!(res.proves_crate_source_does_not_read_out_dir());
+    }
+
+    #[test]
+    fn proves_crate_source_does_not_read_out_dir_false_on_include_out_dir_or_raw_include() {
+        let tmp = TempDir::new().unwrap();
+        let mdir = tmp.path().join("pkg");
+        let out_dir = tmp.path().join("out");
+        fs::create_dir_all(mdir.join("src")).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        let lib_rs = mdir.join("src/lib.rs");
+
+        let mut client_env = HashMap::new();
+        client_env.insert("OUT_DIR".to_string(), out_dir.to_string_lossy().into_owned());
+
+        let cases = [
+            r#"include!(concat!(env!("OUT_DIR"), "/bindings.rs"));"#,
+            r#"include!("other.inc");"#,
+            r#"const X: &str = env!(concat!("OUT", "_DIR"));"#,
+            r#"use core::env as e; const Y: &str = e!("OUT_DIR");"#,
+            r#"#[cfg_attr(unix, path = "../gen.rs")] mod m;"#,
+        ];
+
+        for src in cases {
+            fs::write(&lib_rs, src).unwrap();
+            let res = collect_normalized_env_with_options(
+                &client_env,
+                Some(&mdir),
+                Some(&out_dir),
+                &[],
+                &EnvDiscoveryOptions {
+                    input_rs: Some(&lib_rs),
+                    auto_discovery: true,
+                    ..Default::default()
+                },
+            );
+            assert!(
+                !res.proves_crate_source_does_not_read_out_dir(),
+                "expected false for source: {src}"
+            );
+        }
+    }
+
+    #[test]
+    fn proves_crate_source_does_not_read_out_dir_false_on_other_env_var_or_preserve_flag() {
+        let tmp = TempDir::new().unwrap();
+        let mdir = tmp.path().join("pkg");
+        let out_dir = tmp.path().join("out");
+        fs::create_dir_all(mdir.join("src")).unwrap();
+        fs::create_dir_all(mdir.join("examples")).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        let lib_rs = mdir.join("src/lib.rs");
+        fs::write(&lib_rs, "pub fn ok() {}\n").unwrap();
+        let example_rs = mdir.join("examples/ex.rs");
+        fs::write(&example_rs, "fn main() {}\n").unwrap();
+
+        let mut client_env = HashMap::new();
+        client_env.insert("OUT_DIR".to_string(), out_dir.to_string_lossy().into_owned());
+        client_env.insert("FOO".to_string(), format!("{}/gen.rs", out_dir.display()));
+
+        // 1. FOO=<out_dir>/gen.rs forwarded via forward_env -> normalized to /__shardc__/out/gen.rs -> false.
+        let forward_foo = vec!["FOO".to_string()];
+        let res_other_env = collect_normalized_env_with_options(
+            &client_env,
+            Some(&mdir),
+            Some(&out_dir),
+            &forward_foo,
+            &EnvDiscoveryOptions {
+                input_rs: Some(&lib_rs),
+                auto_discovery: true,
+                ..Default::default()
+            },
+        );
+        assert!(res_other_env.other_env_var_references_out_dir);
+        assert!(!res_other_env.proves_crate_source_does_not_read_out_dir());
+
+        // 2. preserve_out_dir_env_path == true -> false.
+        let mut clean_env = HashMap::new();
+        clean_env.insert("OUT_DIR".to_string(), out_dir.to_string_lossy().into_owned());
+        let res_preserve = collect_normalized_env_with_options(
+            &clean_env,
+            Some(&mdir),
+            Some(&out_dir),
+            &[],
+            &EnvDiscoveryOptions {
+                input_rs: Some(&lib_rs),
+                auto_discovery: true,
+                preserve_out_dir_env_path: true,
+                ..Default::default()
+            },
+        );
+        assert!(res_preserve.preserve_out_dir_env_path);
+        assert!(!res_preserve.proves_crate_source_does_not_read_out_dir());
+
+        // 3. input_rs outside manifest_dir/src/ -> rs_scan_completed == false -> false.
+        let res_outside = collect_normalized_env_with_options(
+            &clean_env,
+            Some(&mdir),
+            Some(&out_dir),
+            &[],
+            &EnvDiscoveryOptions {
+                input_rs: Some(&example_rs),
+                auto_discovery: true,
+                ..Default::default()
+            },
+        );
+        assert!(!res_outside.rs_scan_completed);
+        assert!(!res_outside.proves_crate_source_does_not_read_out_dir());
     }
 }
