@@ -24821,6 +24821,11 @@ exit 0
                 local_obj_digests: Vec::new(),
                 ephemeral_empty_dirs: Vec::new(),
                 split_dwarf_scope_dir: None,
+                upstream_items: Vec::new(),
+                strong_undef_root_hashes: Vec::new(),
+                is_shared: false,
+                export_dynamic: false,
+                has_symbol_rewriting_flags: false,
             },
             Vec::new(),
         ));

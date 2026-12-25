@@ -49,6 +49,11 @@ const LLVM_STRTAB_BLOB_CODE: u64 = 1;
 const LLVM_IRSYMTAB_HEADER_BYTES: usize = 76;
 const LLVM_IRSYMTAB_COMDAT_ENTRY_BYTES: usize = 12; // Name(u32, u32), SelectionKind(u32)
 const LLVM_IRSYMTAB_SYMBOL_ENTRY_BYTES: usize = 24; // Name(u32, u32), IRName(u32, u32), ComdatIdx(u32), Flags(u32)
+const IRSYMTAB_FB_UNDEFINED: u32 = 1 << 3;
+const IRSYMTAB_FB_WEAK: u32 = 1 << 4;
+const IRSYMTAB_FB_USED: u32 = 1 << 7;
+const IRSYMTAB_FB_GLOBAL: u32 = 1 << 10;
+const IRSYMTAB_FB_FORMAT_SPECIFIC: u32 = 1 << 11;
 const MAX_BC_STRTAB_BYTES: usize = 256 * 1024 * 1024;
 const MAX_BC_SYMTAB_BYTES: usize = 128 * 1024 * 1024;
 const SHT_DYNSYM: u32 = 11;
@@ -567,7 +572,7 @@ fn extract_upstream_elf_sym_hashes(
                         return Ok(None);
                     };
                     let bc_res = scan_bc_summary_and_irsymtab(&mut *file, abs_off, sh_size);
-                    let Some(bc_syms) = bc_res.sym_hashes else {
+                    let Some(bc_syms) = bc_res.sym_hashes() else {
                         return Ok(None);
                     };
                     out.extend(bc_syms);
@@ -690,7 +695,7 @@ pub(crate) fn extract_upstream_file_sym_hashes(
         syms
     } else if head[0..4] == LLVM_BC_MAGIC || head[0..4] == BITCODE_WRAPPER_MAGIC {
         let res = scan_bc_summary_and_irsymtab(&mut file, 0, file_len);
-        let Some(syms) = res.sym_hashes else {
+        let Some(syms) = res.sym_hashes() else {
             return Ok(None);
         };
         syms
@@ -731,7 +736,7 @@ pub(crate) fn extract_upstream_file_sym_hashes(
                         span.payload_offset,
                         span.payload_len,
                     );
-                    let Some(syms) = bc_res.sym_hashes else {
+                    let Some(syms) = bc_res.sym_hashes() else {
                         return Err(crate::worker::rlib_unpack::ArScanError::InvalidFormat(
                             format!("malformed bitcode archive member {}", span.name),
                         ));
@@ -760,6 +765,20 @@ pub(crate) fn extract_upstream_file_sym_hashes(
     out.sort_unstable();
     out.dedup();
     Ok(Some(out))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrelinkUpstreamItemKind {
+    Bc(String),
+    File { path: PathBuf, digest: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrelinkUpstreamItem {
+    pub kind: PrelinkUpstreamItemKind,
+    pub in_start_lib: bool,
+    pub whole_archive: bool,
+    pub as_needed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -797,6 +816,23 @@ pub struct PrelinkCandidate {
     /// Split-DWARF scope directory under `dwo/` when `-C split-debuginfo=unpacked` is armed,
     /// or `None` when Split DWARF is off.
     pub split_dwarf_scope_dir: Option<String>,
+    /// Ordered command-line upstream input stream (all `.bc`, `dtlto/native/*.o`, positional RO
+    /// files, `-l` libraries, and expanded GNU ld script targets in exact linker encounter order,
+    /// omitting `local_run_slot`).
+    pub upstream_items: Vec<PrelinkUpstreamItem>,
+    /// Sorted, deduplicated 128-bit symbol hashes for guaranteed unconditional strong undefined
+    /// roots (`-u`, `--undefined`, `--require-defined`, plus `-e` / `--entry` only when
+    /// `!is_shared`). Never includes conditional/rewriting flags (`--wrap`, `--defsym`).
+    pub strong_undef_root_hashes: Vec<[u8; 16]>,
+    /// True if `-shared` / `--shared` / `-Bshareable` / `--Bshareable` was passed.
+    pub is_shared: bool,
+    /// True if `--export-dynamic` / `-export-dynamic` / `-E` was passed (and not later cancelled
+    /// by `--no-export-dynamic` / `-no-export-dynamic`).
+    pub export_dynamic: bool,
+    /// True if `--wrap` or `--defsym` was passed. Consumed by `V49-2b` to conservatively disable
+    /// upstream-extracted lazy-member guarding (keeping all lazy defs in `u_undef_always`) because
+    /// symbol redirection/aliasing can alter which archive member an upstream undef extracts.
+    pub has_symbol_rewriting_flags: bool,
 }
 
 impl PrelinkCandidate {
@@ -1387,7 +1423,7 @@ impl ThinLtoPrelinkCache {
                             if !res.has_thinlto_summary {
                                 return None;
                             }
-                            let syms = res.sym_hashes?;
+                            let syms = res.sym_hashes()?;
                             local_hashes.extend(syms);
                         }
                         Some(local_hashes)
@@ -1564,10 +1600,51 @@ pub(crate) fn bc_bytes_have_thinlto_summary(raw: &[u8]) -> bool {
         .has_thinlto_summary
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct BcSymRoles {
+    /// Defined non-undefined symbol hashes (both full and base before `@`, from both `Name` and `IRName`).
+    pub def_hashes: Vec<[u8; 16]>,
+    /// Subset of `def_hashes` with `FB_used` set.
+    pub used_def_hashes: Vec<[u8; 16]>,
+    /// Undefined symbol hashes with `FB_undefined` set and `FB_weak` clear.
+    pub strong_undef_hashes: Vec<[u8; 16]>,
+    /// Undefined symbol hashes with `FB_undefined` and `FB_weak` both set.
+    pub weak_undef_hashes: Vec<[u8; 16]>,
+    /// COMDAT group signature hashes from `IRSymtab` `Comdats`.
+    pub comdat_hashes: Vec<[u8; 16]>,
+}
+
+impl BcSymRoles {
+    /// Returns sorted, deduplicated union of all role hashes (v7 compatibility & full `u_def` universe).
+    pub(crate) fn all_sym_hashes(&self) -> Vec<[u8; 16]> {
+        let mut out = Vec::with_capacity(
+            self.def_hashes.len()
+                + self.used_def_hashes.len()
+                + self.strong_undef_hashes.len()
+                + self.weak_undef_hashes.len()
+                + self.comdat_hashes.len(),
+        );
+        out.extend_from_slice(&self.def_hashes);
+        out.extend_from_slice(&self.used_def_hashes);
+        out.extend_from_slice(&self.strong_undef_hashes);
+        out.extend_from_slice(&self.weak_undef_hashes);
+        out.extend_from_slice(&self.comdat_hashes);
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+}
+
 pub(crate) struct BcSummaryAndSymbols {
     pub has_thinlto_summary: bool,
     /// `None` if `SYMTAB_BLOCK` / `STRTAB_BLOCK` was absent, duplicate, `Version` not in `3 | 4`, or malformed.
-    pub sym_hashes: Option<Vec<[u8; 16]>>,
+    pub sym_roles: Option<BcSymRoles>,
+}
+
+impl BcSummaryAndSymbols {
+    pub(crate) fn sym_hashes(&self) -> Option<Vec<[u8; 16]>> {
+        self.sym_roles.as_ref().map(BcSymRoles::all_sym_hashes)
+    }
 }
 
 pub(crate) fn bc_file_has_thinlto_summary(path: &Path) -> bool {
@@ -1587,19 +1664,19 @@ pub(crate) fn scan_bc_file_summary_and_irsymtab(path: &Path) -> BcSummaryAndSymb
     let Ok(file) = File::open(path) else {
         return BcSummaryAndSymbols {
             has_thinlto_summary: false,
-            sym_hashes: None,
+            sym_roles: None,
         };
     };
     let Ok(meta) = file.metadata() else {
         return BcSummaryAndSymbols {
             has_thinlto_summary: false,
-            sym_hashes: None,
+            sym_roles: None,
         };
     };
     if !meta.is_file() {
         return BcSummaryAndSymbols {
             has_thinlto_summary: false,
-            sym_hashes: None,
+            sym_roles: None,
         };
     }
     scan_bc_summary_and_irsymtab(file, 0, meta.len())
@@ -1630,7 +1707,7 @@ fn scan_bc_summary_and_irsymtab_opts<R: Read + Seek>(
 
     let fail = || BcSummaryAndSymbols {
         has_thinlto_summary: false,
-        sym_hashes: None,
+        sym_roles: None,
     };
 
     if total_len < 4 {
@@ -2235,7 +2312,7 @@ fn scan_bc_summary_and_irsymtab_opts<R: Read + Seek>(
         None
     }
 
-    fn parse_irsymtab_and_strtab(symtab: &[u8], strtab: &[u8]) -> Option<Vec<[u8; 16]>> {
+    fn parse_irsymtab_and_strtab(symtab: &[u8], strtab: &[u8]) -> Option<BcSymRoles> {
         if symtab.len() < LLVM_IRSYMTAB_HEADER_BYTES {
             return None;
         }
@@ -2276,13 +2353,16 @@ fn scan_bc_summary_and_irsymtab_opts<R: Read + Seek>(
             strtab.get(start..end)
         };
 
-        let mut out: Vec<[u8; 16]> = Vec::with_capacity(comdats_cnt.saturating_add(symbols_cnt));
+        let mut roles = BcSymRoles {
+            comdat_hashes: Vec::with_capacity(comdats_cnt),
+            ..BcSymRoles::default()
+        };
         for idx in 0..comdats_cnt {
             let base = comdats_off + idx * LLVM_IRSYMTAB_COMDAT_ENTRY_BYTES;
             let name_off = read_u32_le(symtab, base);
             let name_sz = read_u32_le(symtab, base + 4);
             let name = slice_strtab(name_off, name_sz)?;
-            push_sym_bytes_and_base_hash(&mut out, name);
+            push_sym_bytes_and_base_hash(&mut roles.comdat_hashes, name);
         }
         for idx in 0..symbols_cnt {
             let base = symbols_off + idx * LLVM_IRSYMTAB_SYMBOL_ENTRY_BYTES;
@@ -2290,14 +2370,43 @@ fn scan_bc_summary_and_irsymtab_opts<R: Read + Seek>(
             let name_sz = read_u32_le(symtab, base + 4);
             let ir_name_off = read_u32_le(symtab, base + 8);
             let ir_name_sz = read_u32_le(symtab, base + 12);
+            let flags = read_u32_le(symtab, base + 20);
+            let is_undef = (flags & IRSYMTAB_FB_UNDEFINED) != 0;
+            let is_weak = (flags & IRSYMTAB_FB_WEAK) != 0;
+            let is_used = (flags & IRSYMTAB_FB_USED) != 0;
+            let is_global = (flags & IRSYMTAB_FB_GLOBAL) != 0;
+            let is_format_specific = (flags & IRSYMTAB_FB_FORMAT_SPECIFIC) != 0;
+
             let name = slice_strtab(name_off, name_sz)?;
-            push_sym_bytes_and_base_hash(&mut out, name);
             let ir_name = slice_strtab(ir_name_off, ir_name_sz)?;
-            push_sym_bytes_and_base_hash(&mut out, ir_name);
+            if is_undef {
+                let target = if is_weak {
+                    &mut roles.weak_undef_hashes
+                } else {
+                    &mut roles.strong_undef_hashes
+                };
+                push_sym_bytes_and_base_hash(target, name);
+                push_sym_bytes_and_base_hash(target, ir_name);
+            } else {
+                push_sym_bytes_and_base_hash(&mut roles.def_hashes, name);
+                push_sym_bytes_and_base_hash(&mut roles.def_hashes, ir_name);
+                if is_used && is_global && !is_format_specific {
+                    push_sym_bytes_and_base_hash(&mut roles.used_def_hashes, name);
+                    push_sym_bytes_and_base_hash(&mut roles.used_def_hashes, ir_name);
+                }
+            }
         }
-        out.sort_unstable();
-        out.dedup();
-        Some(out)
+        roles.def_hashes.sort_unstable();
+        roles.def_hashes.dedup();
+        roles.used_def_hashes.sort_unstable();
+        roles.used_def_hashes.dedup();
+        roles.strong_undef_hashes.sort_unstable();
+        roles.strong_undef_hashes.dedup();
+        roles.weak_undef_hashes.sort_unstable();
+        roles.weak_undef_hashes.dedup();
+        roles.comdat_hashes.sort_unstable();
+        roles.comdat_hashes.dedup();
+        Some(roles)
     }
 
     let mut reader = BcBitReader::new(src, stream_off + 4, stream_len - 4);
@@ -2419,7 +2528,7 @@ fn scan_bc_summary_and_irsymtab_opts<R: Read + Seek>(
     }
 
     let has_thinlto_summary = saw_module && all_modules_thin;
-    let sym_hashes = if parse_irsymtab {
+    let sym_roles = if parse_irsymtab {
         match (symtab_blob.as_deref(), strtab_blob.as_deref()) {
             (Some(symtab), Some(strtab)) => parse_irsymtab_and_strtab(symtab, strtab),
             _ => None,
@@ -2429,15 +2538,15 @@ fn scan_bc_summary_and_irsymtab_opts<R: Read + Seek>(
     };
     BcSummaryAndSymbols {
         has_thinlto_summary,
-        sym_hashes,
+        sym_roles,
     }
 }
 
 #[cfg(test)]
-fn make_synthetic_bc_with_irsymtab_version(
+fn make_synthetic_bc_with_irsymtab_version_and_flags(
     version: u32,
     has_thinlto_summary: bool,
-    syms: &[&str],
+    syms: &[(&str, u32)],
     comdats: &[&str],
 ) -> Vec<u8> {
     struct Bw {
@@ -2539,14 +2648,14 @@ fn make_synthetic_bc_with_irsymtab_version(
         symtab.extend_from_slice(&0u32.to_le_bytes());
     }
     let symbols_off = symtab.len() as u32;
-    for s in syms {
+    for &(s, flags) in syms {
         let (off, sz) = push_str(&mut strtab, s);
         symtab.extend_from_slice(&off.to_le_bytes());
         symtab.extend_from_slice(&sz.to_le_bytes());
         symtab.extend_from_slice(&0u32.to_le_bytes());
         symtab.extend_from_slice(&0u32.to_le_bytes());
         symtab.extend_from_slice(&u32::MAX.to_le_bytes());
-        symtab.extend_from_slice(&0u32.to_le_bytes());
+        symtab.extend_from_slice(&flags.to_le_bytes());
     }
     symtab[0..4].copy_from_slice(&version.to_le_bytes());
     symtab[20..24].copy_from_slice(&comdats_off.to_le_bytes());
@@ -2571,6 +2680,31 @@ fn make_synthetic_bc_with_irsymtab_version(
     out.push_subblock(2, LLVM_BITCODE_SYMTAB_BLOCK_ID, 3, &build_blob_block(&symtab));
     out.push_subblock(2, LLVM_BITCODE_STRTAB_BLOCK_ID, 3, &build_blob_block(&strtab));
     out.finish_aligned()
+}
+
+#[cfg(test)]
+fn make_synthetic_bc_with_irsymtab_version(
+    version: u32,
+    has_thinlto_summary: bool,
+    syms: &[&str],
+    comdats: &[&str],
+) -> Vec<u8> {
+    let flagged: Vec<(&str, u32)> = syms.iter().map(|&s| (s, 0u32)).collect();
+    make_synthetic_bc_with_irsymtab_version_and_flags(
+        version,
+        has_thinlto_summary,
+        &flagged,
+        comdats,
+    )
+}
+
+#[cfg(test)]
+fn make_synthetic_bc_with_irsymtab_flags(
+    has_thinlto_summary: bool,
+    syms: &[(&str, u32)],
+    comdats: &[&str],
+) -> Vec<u8> {
+    make_synthetic_bc_with_irsymtab_version_and_flags(4, has_thinlto_summary, syms, comdats)
 }
 
 #[cfg(test)]
@@ -3137,6 +3271,7 @@ fn opened_file_is_elf_or_ar(f: &mut File) -> Option<bool> {
 struct UpstreamFileCollector {
     files: Vec<(PathBuf, String)>,
     seen_digests: HashSet<String>,
+    items: Vec<PrelinkUpstreamItem>,
 }
 
 impl UpstreamFileCollector {
@@ -3144,13 +3279,39 @@ impl UpstreamFileCollector {
         Self {
             files: Vec::new(),
             seen_digests: HashSet::new(),
+            items: Vec::new(),
         }
     }
 
-    fn push(&mut self, canon_path: PathBuf, digest: String) {
+    fn push_file(
+        &mut self,
+        canon_path: PathBuf,
+        digest: String,
+        in_start_lib: bool,
+        whole_archive: bool,
+        as_needed: bool,
+    ) {
+        self.items.push(PrelinkUpstreamItem {
+            kind: PrelinkUpstreamItemKind::File {
+                path: canon_path.clone(),
+                digest: digest.clone(),
+            },
+            in_start_lib,
+            whole_archive,
+            as_needed,
+        });
         if self.seen_digests.insert(digest.clone()) {
             self.files.push((canon_path, digest));
         }
+    }
+
+    fn push_bc(&mut self, bc_name: String, in_start_lib: bool) {
+        self.items.push(PrelinkUpstreamItem {
+            kind: PrelinkUpstreamItemKind::Bc(bc_name),
+            in_start_lib,
+            whole_archive: false,
+            as_needed: false,
+        });
     }
 }
 
@@ -3196,6 +3357,9 @@ fn parse_linker_flag_symbols(
     flag: &str,
     val: Option<&str>,
     out: &mut Vec<[u8; 16]>,
+    strong_roots: &mut Vec<[u8; 16]>,
+    entry_roots: &mut Vec<[u8; 16]>,
+    has_symbol_rewriting_flags: &mut bool,
 ) -> Result<(), &'static str> {
     let push_wrap = |sym: &str, out: &mut Vec<[u8; 16]>| {
         push_sym_and_base_hash(out, sym);
@@ -3223,11 +3387,26 @@ fn parse_linker_flag_symbols(
         match key {
             "undefined-glob" => return Err("ineligible_wildcard_flag"),
             "export-dynamic-symbol" => return check_export_dyn(v, out),
-            "u" | "undefined" | "require-defined" | "e" | "entry" | "init" | "fini" => {
+            "u" | "undefined" | "require-defined" => {
+                push_sym_and_base_hash(out, v);
+                push_sym_and_base_hash(strong_roots, v);
+            }
+            "e" | "entry" => {
+                push_sym_and_base_hash(out, v);
+                entry_roots.clear();
+                push_sym_and_base_hash(entry_roots, v);
+            }
+            "init" | "fini" => {
                 push_sym_and_base_hash(out, v);
             }
-            "wrap" => push_wrap(v, out),
-            "defsym" => return parse_defsym_expr(v, out),
+            "wrap" => {
+                *has_symbol_rewriting_flags = true;
+                push_wrap(v, out);
+            }
+            "defsym" => {
+                *has_symbol_rewriting_flags = true;
+                return parse_defsym_expr(v, out);
+            }
             _ => {}
         }
         return Ok(());
@@ -3238,11 +3417,26 @@ fn parse_linker_flag_symbols(
         match key {
             "undefined-glob" => return Err("ineligible_wildcard_flag"),
             "export-dynamic-symbol" => return check_export_dyn(v, out),
-            "undefined" | "require-defined" | "entry" | "init" | "fini" => {
+            "undefined" | "require-defined" => {
+                push_sym_and_base_hash(out, v);
+                push_sym_and_base_hash(strong_roots, v);
+            }
+            "entry" => {
+                push_sym_and_base_hash(out, v);
+                entry_roots.clear();
+                push_sym_and_base_hash(entry_roots, v);
+            }
+            "init" | "fini" => {
                 push_sym_and_base_hash(out, v);
             }
-            "wrap" => push_wrap(v, out),
-            "defsym" => return parse_defsym_expr(v, out),
+            "wrap" => {
+                *has_symbol_rewriting_flags = true;
+                push_wrap(v, out);
+            }
+            "defsym" => {
+                *has_symbol_rewriting_flags = true;
+                return parse_defsym_expr(v, out);
+            }
             _ => {}
         }
         return Ok(());
@@ -3261,6 +3455,7 @@ fn parse_linker_flag_symbols(
         && flag != "-unique"
     {
         push_sym_and_base_hash(out, sym);
+        push_sym_and_base_hash(strong_roots, sym);
     }
     Ok(())
 }
@@ -3269,6 +3464,9 @@ fn parse_linker_flag_symbols(
 fn hash_resolved_library_file(
     path: &Path,
     static_mode: bool,
+    in_start_lib: bool,
+    whole_archive: bool,
+    as_needed: bool,
     search_dirs: &[PathBuf],
     sysroot_host: Option<&Path>,
     allowed_ro_roots: &[PathBuf],
@@ -3293,7 +3491,13 @@ fn hash_resolved_library_file(
             &meta,
             memoize,
         )?;
-        upstream_files.push(canon_path, digest.clone());
+        upstream_files.push_file(
+            canon_path,
+            digest.clone(),
+            in_start_lib,
+            whole_archive,
+            as_needed,
+        );
         return Some(digest);
     }
     // Text file: treat as a GNU ld linker script (e.g. `libc.so`, `libm.so`, `libgcc_s.so`) and
@@ -3317,12 +3521,16 @@ fn hash_resolved_library_file(
         feed_str(&mut combined, "ld_script", &script_digest);
         let script_parent = canon_path.parent();
         let sysroot_canon = sysroot_host.and_then(|sr| fs::canonicalize(sr).ok());
-        for (target, _target_as_needed) in &targets {
+        for (target, target_as_needed) in &targets {
+            let effective_as_needed = as_needed || *target_as_needed;
             let target_digest =
                 if let Some(spec) = target.strip_prefix("-l").filter(|s| !s.is_empty()) {
                     resolve_dash_l_library_inner(
                         spec,
                         static_mode,
+                        in_start_lib,
+                        whole_archive,
+                        effective_as_needed,
                         search_dirs,
                         sysroot_host,
                         allowed_ro_roots,
@@ -3345,6 +3553,9 @@ fn hash_resolved_library_file(
                     hash_resolved_library_file(
                         &resolved,
                         static_mode,
+                        in_start_lib,
+                        whole_archive,
+                        effective_as_needed,
                         search_dirs,
                         sysroot_host,
                         allowed_ro_roots,
@@ -3374,6 +3585,9 @@ fn hash_resolved_library_file(
                     hash_resolved_library_file(
                         &resolved,
                         static_mode,
+                        in_start_lib,
+                        whole_archive,
+                        effective_as_needed,
                         search_dirs,
                         sysroot_host,
                         allowed_ro_roots,
@@ -3402,6 +3616,9 @@ fn hash_resolved_library_file(
                             found = hash_resolved_library_file(
                                 &cand,
                                 static_mode,
+                                in_start_lib,
+                                whole_archive,
+                                effective_as_needed,
                                 search_dirs,
                                 sysroot_host,
                                 allowed_ro_roots,
@@ -3430,6 +3647,9 @@ fn hash_resolved_library_file(
 fn resolve_dash_l_library_inner(
     spec: &str,
     static_mode: bool,
+    in_start_lib: bool,
+    whole_archive: bool,
+    as_needed: bool,
     search_dirs: &[PathBuf],
     sysroot_host: Option<&Path>,
     allowed_ro_roots: &[PathBuf],
@@ -3467,6 +3687,9 @@ fn resolve_dash_l_library_inner(
                 return hash_resolved_library_file(
                     &p,
                     static_mode,
+                    in_start_lib,
+                    whole_archive,
+                    as_needed,
                     search_dirs,
                     sysroot_host,
                     allowed_ro_roots,
@@ -3487,6 +3710,9 @@ fn resolve_dash_l_library_inner(
 fn resolve_dash_l_library(
     spec: &str,
     static_mode: bool,
+    in_start_lib: bool,
+    whole_archive: bool,
+    as_needed: bool,
     search_dirs: &[PathBuf],
     sysroot_host: Option<&Path>,
     allowed_ro_roots: &[PathBuf],
@@ -3499,6 +3725,9 @@ fn resolve_dash_l_library(
     resolve_dash_l_library_inner(
         spec,
         static_mode,
+        in_start_lib,
+        whole_archive,
+        as_needed,
         search_dirs,
         sysroot_host,
         allowed_ro_roots,
@@ -3719,7 +3948,14 @@ pub fn analyze_prelink_candidate(
     let mut unconditional_bc_names: Vec<String> = Vec::new();
     let mut all_bc_names: Vec<String> = Vec::new();
     let mut static_link_mode = false;
-    let mut static_mode_stack: Vec<bool> = Vec::new();
+    let mut as_needed = false;
+    let mut whole_archive = false;
+    let mut is_shared = false;
+    let mut export_dynamic = false;
+    let mut has_symbol_rewriting_flags = false;
+    let mut strong_undef_root_hashes: Vec<[u8; 16]> = Vec::new();
+    let mut entry_root_hashes: Vec<[u8; 16]> = Vec::new();
+    let mut mode_stack: Vec<(bool, bool, bool)> = Vec::new();
     let mut in_start_lib = false;
     let mut saw_any_bc = false;
 
@@ -3754,15 +3990,16 @@ pub fn analyze_prelink_candidate(
         }
 
         // Track `--push-state` / `--pop-state` and `-Bstatic` / `-Bdynamic` (both single and
-        // double dash spellings) for exact `-l` resolution.
+        // double dash spellings) for exact `-l` resolution and archive/as-needed flags.
         if matches!(arg.as_str(), "--push-state" | "-push-state") {
-            static_mode_stack.push(static_link_mode);
+            mode_stack.push((static_link_mode, as_needed, whole_archive));
             feed_str(&mut hasher, "flag", arg);
             i += 1;
             continue;
         }
         if matches!(arg.as_str(), "--pop-state" | "-pop-state") {
-            static_link_mode = static_mode_stack.pop().ok_or("ineligible_unbalanced_pop_state")?;
+            (static_link_mode, as_needed, whole_archive) =
+                mode_stack.pop().ok_or("ineligible_unbalanced_pop_state")?;
             feed_str(&mut hasher, "flag", arg);
             i += 1;
             continue;
@@ -3863,6 +4100,9 @@ pub fn analyze_prelink_candidate(
             let lib_digest = resolve_dash_l_library(
                 spec,
                 static_link_mode,
+                in_start_lib,
+                whole_archive,
+                as_needed,
                 &all_lib_search_dirs,
                 sysroot_host.as_deref(),
                 &allowed_ro_roots,
@@ -3886,6 +4126,9 @@ pub fn analyze_prelink_candidate(
             let lib_digest = resolve_dash_l_library(
                 spec,
                 static_link_mode,
+                in_start_lib,
+                whole_archive,
+                as_needed,
                 &all_lib_search_dirs,
                 sysroot_host.as_deref(),
                 &allowed_ro_roots,
@@ -3913,7 +4156,14 @@ pub fn analyze_prelink_candidate(
             {
                 return Err("ineligible_disqualifying_plugin_opt");
             }
-            parse_linker_flag_symbols(arg, Some(val), &mut flag_sym_hashes)?;
+            parse_linker_flag_symbols(
+                arg,
+                Some(val),
+                &mut flag_sym_hashes,
+                &mut strong_undef_root_hashes,
+                &mut entry_root_hashes,
+                &mut has_symbol_rewriting_flags,
+            )?;
             feed_str(&mut hasher, "flag2", arg);
             feed_str(&mut hasher, "val2", val);
             i += 2;
@@ -3922,7 +4172,24 @@ pub fn analyze_prelink_candidate(
 
         // Single-token linker flags.
         if arg.starts_with('-') {
-            parse_linker_flag_symbols(arg, None, &mut flag_sym_hashes)?;
+            parse_linker_flag_symbols(
+                arg,
+                None,
+                &mut flag_sym_hashes,
+                &mut strong_undef_root_hashes,
+                &mut entry_root_hashes,
+                &mut has_symbol_rewriting_flags,
+            )?;
+            match arg.as_str() {
+                "--as-needed" | "-as-needed" => as_needed = true,
+                "--no-as-needed" | "-no-as-needed" => as_needed = false,
+                "--whole-archive" | "-whole-archive" => whole_archive = true,
+                "--no-whole-archive" | "-no-whole-archive" => whole_archive = false,
+                "-shared" | "--shared" | "-Bshareable" | "--Bshareable" => is_shared = true,
+                "--export-dynamic" | "-export-dynamic" | "-E" => export_dynamic = true,
+                "--no-export-dynamic" | "-no-export-dynamic" => export_dynamic = false,
+                _ => {}
+            }
             // Skip thread count flags so varying thread limits never bust the ThinLTO cache.
             if arg.starts_with("--threads=") || arg.starts_with("-threads=") {
                 i += 1;
@@ -3950,7 +4217,13 @@ pub fn analyze_prelink_candidate(
                 safe_fs::hash_opened_file_streaming(&mut f).map_err(|_| "ineligible_native_hash")?;
             let canon_native = fs::canonicalize(native_dir.join(rel_native))
                 .unwrap_or_else(|_| native_dir.join(rel_native));
-            upstream_files.push(canon_native, digest.clone());
+            upstream_files.push_file(
+                canon_native,
+                digest.clone(),
+                in_start_lib,
+                whole_archive,
+                as_needed,
+            );
             feed_str(&mut hasher, "staged_native", &digest);
             i += 1;
             continue;
@@ -3966,6 +4239,7 @@ pub fn analyze_prelink_candidate(
                 .get(bc_name)
                 .ok_or("ineligible_missing_staged_bc_digest")?;
             feed_str(&mut hasher, "bc", bc_digest);
+            upstream_files.push_bc(bc_name.to_string(), in_start_lib);
             all_bc_names.push(bc_name.to_string());
             if !in_start_lib {
                 unconditional_bc_names.push(bc_name.to_string());
@@ -4008,7 +4282,13 @@ pub fn analyze_prelink_candidate(
                             )
                         })
                         .ok_or("ineligible_ro_digest")?;
-                    upstream_files.push(canon_path, digest.clone());
+                    upstream_files.push_file(
+                        canon_path,
+                        digest.clone(),
+                        in_start_lib,
+                        whole_archive,
+                        as_needed,
+                    );
                     digest
                 } else {
                     drop(f);
@@ -4017,6 +4297,9 @@ pub fn analyze_prelink_candidate(
                     hash_resolved_library_file(
                         &canon_path,
                         static_link_mode,
+                        in_start_lib,
+                        whole_archive,
+                        as_needed,
                         &all_lib_search_dirs,
                         sysroot_host.as_deref(),
                         &allowed_ro_roots,
@@ -4068,6 +4351,11 @@ pub fn analyze_prelink_candidate(
     local_comdat_groups.dedup();
     flag_sym_hashes.sort_unstable();
     flag_sym_hashes.dedup();
+    if !is_shared {
+        strong_undef_root_hashes.extend(entry_root_hashes);
+    }
+    strong_undef_root_hashes.sort_unstable();
+    strong_undef_root_hashes.dedup();
 
     Ok(PrelinkCandidate {
         upstream_key: hasher.finalize().to_hex().to_string(),
@@ -4081,6 +4369,11 @@ pub fn analyze_prelink_candidate(
         local_obj_digests,
         ephemeral_empty_dirs,
         split_dwarf_scope_dir: split_dwarf.map(|sd| sd.scope_dir.clone()),
+        upstream_items: upstream_files.items,
+        strong_undef_root_hashes,
+        is_shared,
+        export_dynamic,
+        has_symbol_rewriting_flags,
     })
 }
 
@@ -4675,6 +4968,11 @@ mod tests {
             local_obj_digests: Vec::new(),
             ephemeral_empty_dirs: Vec::new(),
             split_dwarf_scope_dir: None,
+            upstream_items: Vec::new(),
+            strong_undef_root_hashes: Vec::new(),
+            is_shared: false,
+            export_dynamic: false,
+            has_symbol_rewriting_flags: false,
         };
         assert!(
             !cache
@@ -4730,6 +5028,11 @@ mod tests {
             local_obj_digests: Vec::new(),
             ephemeral_empty_dirs: Vec::new(),
             split_dwarf_scope_dir: None,
+            upstream_items: Vec::new(),
+            strong_undef_root_hashes: Vec::new(),
+            is_shared: false,
+            export_dynamic: false,
+            has_symbol_rewriting_flags: false,
         };
 
         // Duplicate `bc_name` in entries -> fails closed.
@@ -4789,6 +5092,11 @@ mod tests {
             local_obj_digests: Vec::new(),
             ephemeral_empty_dirs: Vec::new(),
             split_dwarf_scope_dir: None,
+            upstream_items: Vec::new(),
+            strong_undef_root_hashes: Vec::new(),
+            is_shared: false,
+            export_dynamic: false,
+            has_symbol_rewriting_flags: false,
         };
         assert!(cache.lookup_and_pin(&diff_cand, &cas).is_err());
 
@@ -6322,6 +6630,11 @@ mod tests {
             local_obj_digests: Vec::new(),
             ephemeral_empty_dirs: Vec::new(),
             split_dwarf_scope_dir: None,
+            upstream_items: Vec::new(),
+            strong_undef_root_hashes: Vec::new(),
+            is_shared: false,
+            export_dynamic: false,
+            has_symbol_rewriting_flags: false,
         };
         assert!(
             cache
@@ -6388,6 +6701,10 @@ pub extern "C" fn my_exported_fn() {
     unsafe { my_undef_fn(); }
 }
 
+#[used]
+#[no_mangle]
+pub static MY_USED: u64 = 42;
+
 core::arch::global_asm!(".globl my_asm_sym\nmy_asm_sym: ret");
 "#,
         )
@@ -6410,13 +6727,24 @@ core::arch::global_asm!(".globl my_asm_sym\nmy_asm_sym: ret");
 
         let res = scan_bc_file_summary_and_irsymtab(&bc_path);
         assert!(res.has_thinlto_summary);
-        let hashes = res.sym_hashes.expect("irsymtab hashes must be extracted");
-        for sym in ["my_undef_fn", "my_exported_fn", "my_asm_sym"] {
+        let hashes = res.sym_hashes().expect("irsymtab hashes must be extracted");
+        for sym in ["my_undef_fn", "my_exported_fn", "MY_USED", "my_asm_sym"] {
             assert!(
                 hashes.binary_search(&sym_name_hash128(sym)).is_ok(),
                 "missing symbol {sym} from real rustc bitcode irsymtab"
             );
         }
+        let roles = res.sym_roles.expect("irsymtab roles must be extracted");
+        assert!(roles.strong_undef_hashes.binary_search(&sym_name_hash128("my_undef_fn")).is_ok());
+        assert!(roles.def_hashes.binary_search(&sym_name_hash128("my_undef_fn")).is_err());
+        assert!(roles.def_hashes.binary_search(&sym_name_hash128("my_exported_fn")).is_ok());
+        assert!(
+            roles
+                .strong_undef_hashes
+                .binary_search(&sym_name_hash128("my_exported_fn"))
+                .is_err()
+        );
+        assert!(roles.used_def_hashes.binary_search(&sym_name_hash128("MY_USED")).is_ok());
 
         // Verify comdat names are also extracted from irsymtab.
         let syn_bc = make_synthetic_bc_with_irsymtab(
@@ -6431,11 +6759,40 @@ core::arch::global_asm!(".globl my_asm_sym\nmy_asm_sym: ret");
         );
         assert!(!syn_res.has_thinlto_summary);
         let syn_hashes = syn_res
-            .sym_hashes
+            .sym_hashes()
             .expect("non-ThinLTO bitcode must still extract SYMTAB_BLOCK");
         assert!(syn_hashes.binary_search(&sym_name_hash128("my_comdat_group")).is_ok());
         assert!(syn_hashes.binary_search(&sym_name_hash128("syn_sym@VER_1")).is_ok());
         assert!(syn_hashes.binary_search(&sym_name_hash128("syn_sym")).is_ok());
+
+        // Synthetic role flags check: weak undefs, used global defs (excluding local / format-specific), comdats.
+        let flagged_bc = make_synthetic_bc_with_irsymtab_flags(
+            true,
+            &[
+                ("strong_u", IRSYMTAB_FB_UNDEFINED),
+                ("weak_u", IRSYMTAB_FB_UNDEFINED | IRSYMTAB_FB_WEAK),
+                ("used_global_d", IRSYMTAB_FB_GLOBAL | IRSYMTAB_FB_USED),
+                ("used_local_d", IRSYMTAB_FB_USED),
+                (
+                    "used_fmt_d",
+                    IRSYMTAB_FB_GLOBAL | IRSYMTAB_FB_USED | IRSYMTAB_FB_FORMAT_SPECIFIC,
+                ),
+            ],
+            &["syn_comdat"],
+        );
+        let flagged_res = scan_bc_summary_and_irsymtab(
+            std::io::Cursor::new(&flagged_bc),
+            0,
+            flagged_bc.len() as u64,
+        );
+        let flagged_roles = flagged_res.sym_roles.expect("flagged irsymtab roles");
+        assert_eq!(flagged_roles.strong_undef_hashes, vec![sym_name_hash128("strong_u")]);
+        assert_eq!(flagged_roles.weak_undef_hashes, vec![sym_name_hash128("weak_u")]);
+        assert_eq!(flagged_roles.used_def_hashes, vec![sym_name_hash128("used_global_d")]);
+        assert_eq!(flagged_roles.comdat_hashes, vec![sym_name_hash128("syn_comdat")]);
+        for d in ["used_global_d", "used_local_d", "used_fmt_d"] {
+            assert!(flagged_roles.def_hashes.binary_search(&sym_name_hash128(d)).is_ok());
+        }
     }
 
     #[test]
@@ -6443,14 +6800,14 @@ core::arch::global_asm!(".globl my_asm_sym\nmy_asm_sym: ret");
         let v3 = make_synthetic_bc_with_irsymtab_version(3, true, &["sym_v3"], &["comdat_v3"]);
         let r3 = scan_bc_summary_and_irsymtab(std::io::Cursor::new(&v3), 0, v3.len() as u64);
         assert!(r3.has_thinlto_summary);
-        let h3 = r3.sym_hashes.expect("irsymtab v3 must be accepted");
+        let h3 = r3.sym_hashes().expect("irsymtab v3 must be accepted");
         assert!(h3.binary_search(&sym_name_hash128("sym_v3")).is_ok());
         assert!(h3.binary_search(&sym_name_hash128("comdat_v3")).is_ok());
 
         let v4 = make_synthetic_bc_with_irsymtab(true, &["sym_v4"], &["comdat_v4"]);
         let r4 = scan_bc_summary_and_irsymtab(std::io::Cursor::new(&v4), 0, v4.len() as u64);
         assert!(r4.has_thinlto_summary);
-        let h4 = r4.sym_hashes.expect("irsymtab v4 must be accepted");
+        let h4 = r4.sym_hashes().expect("irsymtab v4 must be accepted");
         assert!(h4.binary_search(&sym_name_hash128("sym_v4")).is_ok());
         assert!(h4.binary_search(&sym_name_hash128("comdat_v4")).is_ok());
 
@@ -6458,7 +6815,7 @@ core::arch::global_asm!(".globl my_asm_sym\nmy_asm_sym: ret");
             let bad = make_synthetic_bc_with_irsymtab_version(bad_ver, true, &["s"], &[]);
             let r = scan_bc_summary_and_irsymtab(std::io::Cursor::new(&bad), 0, bad.len() as u64);
             assert!(
-                r.sym_hashes.is_none(),
+                r.sym_hashes().is_none(),
                 "irsymtab version {bad_ver} must fail closed"
             );
         }
@@ -6514,7 +6871,7 @@ core::arch::global_asm!(".globl my_asm_sym\nmy_asm_sym: ret");
             0,
             dup_block.len() as u64,
         );
-        assert!(r_dup.sym_hashes.is_none(), "duplicate STRTAB_BLOCK must fail closed");
+        assert!(r_dup.sym_hashes().is_none(), "duplicate STRTAB_BLOCK must fail closed");
 
         // Truncated bitcode stream -> fail closed.
         let r_trunc = scan_bc_summary_and_irsymtab(
@@ -6522,7 +6879,7 @@ core::arch::global_asm!(".globl my_asm_sym\nmy_asm_sym: ret");
             0,
             (v4.len() - 4) as u64,
         );
-        assert!(r_trunc.sym_hashes.is_none());
+        assert!(r_trunc.sym_hashes().is_none());
 
         // Out-of-bounds strtab offset inside irsymtab blob -> fail closed.
         // Construct an irsymtab where Symbols[0].Name.Offset points past STRTAB length.
@@ -6612,7 +6969,7 @@ core::arch::global_asm!(".globl my_asm_sym\nmy_asm_sym: ret");
             oob_offset_bc.len() as u64,
         );
         assert!(
-            r_oob.sym_hashes.is_none(),
+            r_oob.sym_hashes().is_none(),
             "out-of-bounds strtab offset must fail closed"
         );
     }
@@ -7100,6 +7457,11 @@ core::arch::global_asm!(".globl my_asm_sym\nmy_asm_sym: ret");
             local_obj_digests: Vec::new(),
             ephemeral_empty_dirs: Vec::new(),
             split_dwarf_scope_dir: None,
+            upstream_items: Vec::new(),
+            strong_undef_root_hashes: Vec::new(),
+            is_shared: false,
+            export_dynamic: false,
+            has_symbol_rewriting_flags: false,
         };
         let cand_comdat_weak = PrelinkCandidate {
             upstream_key: "f".repeat(64),
@@ -7113,6 +7475,11 @@ core::arch::global_asm!(".globl my_asm_sym\nmy_asm_sym: ret");
             local_obj_digests: Vec::new(),
             ephemeral_empty_dirs: Vec::new(),
             split_dwarf_scope_dir: None,
+            upstream_items: Vec::new(),
+            strong_undef_root_hashes: Vec::new(),
+            is_shared: false,
+            export_dynamic: false,
+            has_symbol_rewriting_flags: false,
         };
         assert!(
             cache
@@ -7271,6 +7638,210 @@ core::arch::global_asm!(".globl my_asm_sym\nmy_asm_sym: ret");
                 ("/lib/libc.so.6".to_string(), false),
                 ("/lib/ld-linux.so.2".to_string(), true),
             ])
+        );
+    }
+
+    #[test]
+    fn analyze_prelink_candidate_tracks_ordered_upstream_items_push_pop_state_and_strong_roots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let job_dir = tmp.path().join("job");
+        let sr_lib = job_dir.join("sysroot/lib");
+        let deps_dir = job_dir.join("deps");
+        let emit_dir = job_dir.join("emit");
+        let dtlto_dir = tmp.path().join("dtlto");
+        fs::create_dir_all(&sr_lib).unwrap();
+        fs::create_dir_all(&deps_dir).unwrap();
+        fs::create_dir_all(&emit_dir).unwrap();
+        fs::create_dir_all(dtlto_dir.join("native")).unwrap();
+
+        let foo_a_bytes = b"!<arch>\nfoo-archive".to_vec();
+        let foo_a_path = sr_lib.join("libfoo.a");
+        fs::write(&foo_a_path, &foo_a_bytes).unwrap();
+        let foo_a_canon = fs::canonicalize(&foo_a_path).unwrap();
+        let foo_a_digest = blake3::hash(&foo_a_bytes).to_hex().to_string();
+
+        let bar_so_bytes = b"\x7fELFbar-shared".to_vec();
+        let bar_so_path = sr_lib.join("libbar.so");
+        fs::write(&bar_so_path, &bar_so_bytes).unwrap();
+        let bar_so_canon = fs::canonicalize(&bar_so_path).unwrap();
+        let bar_so_digest = blake3::hash(&bar_so_bytes).to_hex().to_string();
+
+        fs::write(
+            sr_lib.join("libscript.so"),
+            b"GROUP ( libbar.so AS_NEEDED ( libfoo.a ) )",
+        )
+        .unwrap();
+
+        let pos_ro_bytes = b"!<arch>\npos-ro".to_vec();
+        let pos_ro_path = deps_dir.join("pos_ro.a");
+        fs::write(&pos_ro_path, &pos_ro_bytes).unwrap();
+        let pos_ro_canon = fs::canonicalize(&pos_ro_path).unwrap();
+        let pos_ro_digest = blake3::hash(&pos_ro_bytes).to_hex().to_string();
+
+        let nat0_bytes = b"\x7fELFnat0".to_vec();
+        let nat0_path = dtlto_dir.join("native/nat0.o");
+        fs::write(&nat0_path, &nat0_bytes).unwrap();
+        let nat0_canon = fs::canonicalize(&nat0_path).unwrap();
+        let nat0_digest = blake3::hash(&nat0_bytes).to_hex().to_string();
+
+        let cache = ThinLtoPrelinkCache::open(&tmp.path().join("cas")).unwrap();
+        let lld_bin = tmp.path().join("rust-lld");
+        fs::write(&lld_bin, b"lld").unwrap();
+
+        let roots = HostStagePathRoots {
+            job_dir: job_dir.clone(),
+            rustc_sysroot: tmp.path().join("rustc_sysroot"),
+            canonical_ws_rel_dir: None,
+            real_manifest_dir_mount: None,
+            real_out_dir_mount: None,
+        };
+        let mut staged_bc_digests = HashMap::new();
+        staged_bc_digests.insert("aaa.bc".to_string(), ("a".repeat(64), 100));
+        staged_bc_digests.insert("lazy.bc".to_string(), ("b".repeat(64), 100));
+
+        let args1 = vec![
+            "-sysroot=/__shardc__/sysroot".to_string(),
+            "-L/__shardc__/sysroot/lib".to_string(),
+            "-u".to_string(),
+            "foo".to_string(),
+            "-e".to_string(),
+            "_ignored_old_entry".to_string(),
+            "--entry=_start".to_string(),
+            "--wrap=bar".to_string(),
+            "--defsym=a=b".to_string(),
+            "--export-dynamic".to_string(),
+            "--no-export-dynamic".to_string(),
+            "/__shardc__/dtlto/aaa.bc".to_string(),
+            "--push-state".to_string(),
+            "--whole-archive".to_string(),
+            "--as-needed".to_string(),
+            "-Bstatic".to_string(),
+            "-lfoo".to_string(),
+            "--pop-state".to_string(),
+            "--start-lib".to_string(),
+            "/__shardc__/dtlto/lazy.bc".to_string(),
+            "/__shardc__/deps/pos_ro.a".to_string(),
+            "--end-lib".to_string(),
+            "/__shardc__/dtlto/native/nat0.o".to_string(),
+            "-lscript".to_string(),
+        ];
+        let cand1 = analyze_prelink_candidate(
+            &args1,
+            "/__shardc__/emit",
+            "/__shardc__/dtlto",
+            &dtlto_dir,
+            23,
+            "x86_64-unknown-linux-gnu",
+            "tenant-test",
+            &lld_bin,
+            &roots,
+            &HashMap::new(),
+            &staged_bc_digests,
+            &cache,
+            None,
+        )
+        .expect("cand1 must analyze");
+
+        assert_eq!(
+            cand1.upstream_items,
+            vec![
+                PrelinkUpstreamItem {
+                    kind: PrelinkUpstreamItemKind::Bc("aaa.bc".to_string()),
+                    in_start_lib: false,
+                    whole_archive: false,
+                    as_needed: false,
+                },
+                PrelinkUpstreamItem {
+                    kind: PrelinkUpstreamItemKind::File {
+                        path: foo_a_canon.clone(),
+                        digest: foo_a_digest.clone(),
+                    },
+                    in_start_lib: false,
+                    whole_archive: true,
+                    as_needed: true,
+                },
+                PrelinkUpstreamItem {
+                    kind: PrelinkUpstreamItemKind::Bc("lazy.bc".to_string()),
+                    in_start_lib: true,
+                    whole_archive: false,
+                    as_needed: false,
+                },
+                PrelinkUpstreamItem {
+                    kind: PrelinkUpstreamItemKind::File {
+                        path: pos_ro_canon,
+                        digest: pos_ro_digest,
+                    },
+                    in_start_lib: true,
+                    whole_archive: false,
+                    as_needed: false,
+                },
+                PrelinkUpstreamItem {
+                    kind: PrelinkUpstreamItemKind::File {
+                        path: nat0_canon,
+                        digest: nat0_digest,
+                    },
+                    in_start_lib: false,
+                    whole_archive: false,
+                    as_needed: false,
+                },
+                PrelinkUpstreamItem {
+                    kind: PrelinkUpstreamItemKind::File {
+                        path: bar_so_canon,
+                        digest: bar_so_digest,
+                    },
+                    in_start_lib: false,
+                    whole_archive: false,
+                    as_needed: false,
+                },
+                PrelinkUpstreamItem {
+                    kind: PrelinkUpstreamItemKind::File {
+                        path: foo_a_canon,
+                        digest: foo_a_digest,
+                    },
+                    in_start_lib: false,
+                    whole_archive: false,
+                    as_needed: true,
+                },
+            ]
+        );
+        let mut expected_roots1 = vec![sym_name_hash128("foo"), sym_name_hash128("_start")];
+        expected_roots1.sort_unstable();
+        assert_eq!(cand1.strong_undef_root_hashes, expected_roots1);
+        assert!(!cand1.is_shared);
+        assert!(!cand1.export_dynamic);
+        assert!(cand1.has_symbol_rewriting_flags);
+
+        let args2 = vec![
+            "-shared".to_string(),
+            "--export-dynamic".to_string(),
+            "-u".to_string(),
+            "foo".to_string(),
+            "--entry=_start".to_string(),
+            "/__shardc__/dtlto/aaa.bc".to_string(),
+        ];
+        let cand2 = analyze_prelink_candidate(
+            &args2,
+            "/__shardc__/emit",
+            "/__shardc__/dtlto",
+            &dtlto_dir,
+            23,
+            "x86_64-unknown-linux-gnu",
+            "tenant-test",
+            &lld_bin,
+            &roots,
+            &HashMap::new(),
+            &staged_bc_digests,
+            &cache,
+            None,
+        )
+        .expect("cand2 must analyze");
+
+        assert!(cand2.is_shared);
+        assert!(cand2.export_dynamic);
+        assert!(!cand2.has_symbol_rewriting_flags);
+        assert_eq!(
+            cand2.strong_undef_root_hashes,
+            vec![sym_name_hash128("foo")]
         );
     }
 }
