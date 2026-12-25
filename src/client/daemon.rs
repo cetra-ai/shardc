@@ -129,6 +129,10 @@ const MAX_CONCURRENT_VERIFY_CHUNKS: usize = 4;
 const CLIENT_CAS_PIN_GRACE: Duration = Duration::ZERO;
 const MAX_LOCAL_CAS_BLOB_BYTES: u64 = 256 * 1024 * 1024;
 const FIND_MISSING_BLOBS_CHUNK_SIZE: usize = 4_096;
+const PRESIGNED_RANGE_GET_MIN_RAW_BYTES: u64 = 64 * 1024 * 1024;
+const PRESIGNED_RANGE_GET_CHUNK_BYTES: u64 = 32 * 1024 * 1024;
+const PRESIGNED_RANGE_GET_MAX_CONCURRENCY: usize = 8;
+const PRESIGNED_RANGE_GET_MAX_ATTEMPTS: usize = 3;
 
 pub(crate) fn parse_trial_limit_notice(status: &tonic::Status) -> Option<String> {
     if status.code() != Code::ResourceExhausted {
@@ -17327,6 +17331,392 @@ fn decode_presigned_zstd_stream<W: std::io::Write>(
     Ok(bounded.inner)
 }
 
+/// Parses an HTTP `Content-Range` header of the form `bytes <start>-<end>/<total>`
+/// (trimming surrounding ASCII whitespace) and returns `(start, end, total)`.
+/// Returns `None` on malformed, unsatisfied (`bytes */N`), or invalid ranges (`start > end || end >= total`).
+fn parse_http_content_range(header_val: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = header_val.trim();
+    let rest = trimmed.strip_prefix("bytes ")?;
+    let (range_part, total_str) = rest.split_once('/')?;
+    let (start_str, end_str) = range_part.split_once('-')?;
+    let start: u64 = start_str.parse().ok()?;
+    let end: u64 = end_str.parse().ok()?;
+    let total: u64 = total_str.parse().ok()?;
+    if start > end || end >= total {
+        return None;
+    }
+    Some((start, end, total))
+}
+
+/// Returns true for transient HTTP statuses worth retrying on a presigned S3 range request.
+fn is_retryable_presigned_status(status: reqwest::StatusCode) -> bool {
+    status.is_server_error()
+        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        || status == reqwest::StatusCode::REQUEST_TIMEOUT
+}
+
+/// RAII wrapper around `VecDeque<JoinHandle<T>>` that aborts all remaining tasks on Drop
+/// (including async cancellation via `tokio::select!` or early `?` returns).
+struct AbortOnDropQueue<T>(VecDeque<tokio::task::JoinHandle<T>>);
+
+impl<T> AbortOnDropQueue<T> {
+    fn new() -> Self {
+        Self(VecDeque::new())
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn push_back(&mut self, handle: tokio::task::JoinHandle<T>) {
+        self.0.push_back(handle);
+    }
+
+    /// Awaits the front handle in place (so dropping the future mid-await still aborts it!),
+    /// popping it only after completion.
+    async fn join_front(&mut self) -> Option<Result<T, tokio::task::JoinError>> {
+        let res = self.0.front_mut()?.await;
+        self.0.pop_front();
+        Some(res)
+    }
+
+    fn abort_all(&mut self) {
+        while let Some(h) = self.0.pop_front() {
+            h.abort();
+        }
+    }
+}
+
+impl<T> Drop for AbortOnDropQueue<T> {
+    fn drop(&mut self) {
+        self.abort_all();
+    }
+}
+
+async fn finish_presigned_blocking_stream<T>(
+    stream_res: anyhow::Result<bool>,
+    tx: mpsc::Sender<Option<Vec<u8>>>,
+    blocking_handle: tokio::task::JoinHandle<anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    drop(tx);
+    match stream_res {
+        Err(err) => {
+            let _ = blocking_handle.await;
+            Err(err)
+        }
+        Ok(false) => match blocking_handle.await {
+            Ok(Err(e)) => Err(e),
+            Err(je) => Err(anyhow::anyhow!("presigned decode task failed: {je}")),
+            Ok(Ok(_)) => Err(anyhow::anyhow!("presigned decode task exited early")),
+        },
+        Ok(true) => blocking_handle
+            .await
+            .map_err(|je| anyhow::anyhow!("presigned decode task failed: {je}"))?,
+    }
+}
+
+async fn fetch_presigned_range_chunk(
+    http: reqwest::Client,
+    parsed_url: reqwest::Url,
+    r_start: u64,
+    r_end: u64,
+    expected_total: u64,
+) -> anyhow::Result<Vec<u8>> {
+    let expected_len: usize = usize::try_from(
+        r_end
+            .checked_sub(r_start)
+            .and_then(|d| d.checked_add(1))
+            .ok_or_else(|| anyhow::anyhow!("presigned range length overflow"))?,
+    )
+    .map_err(|_| anyhow::anyhow!("presigned range length exceeds usize"))?;
+
+    for attempt in 0..PRESIGNED_RANGE_GET_MAX_ATTEMPTS {
+        let mut resp = match http
+            .get(parsed_url.clone())
+            .header(reqwest::header::RANGE, format!("bytes={r_start}-{r_end}"))
+            .send()
+            .await
+            .map_err(|e| e.without_url())
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                if attempt + 1 < PRESIGNED_RANGE_GET_MAX_ATTEMPTS {
+                    tokio::time::sleep(Duration::from_millis(50u64 << attempt)).await;
+                    continue;
+                }
+                return Err(anyhow::Error::from(err)
+                    .context(format!("presigned HTTP range GET {r_start}-{r_end} failed")));
+            }
+        };
+
+        let status = resp.status();
+        if is_retryable_presigned_status(status) {
+            if attempt + 1 < PRESIGNED_RANGE_GET_MAX_ATTEMPTS {
+                tokio::time::sleep(Duration::from_millis(50u64 << attempt)).await;
+                continue;
+            }
+            anyhow::bail!("presigned HTTP range GET {r_start}-{r_end} returned status {status}");
+        }
+        anyhow::ensure!(
+            status == reqwest::StatusCode::PARTIAL_CONTENT,
+            "presigned HTTP range GET {r_start}-{r_end} returned unexpected status {status}"
+        );
+
+        let content_range_hdr = resp
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| {
+                anyhow::anyhow!("presigned HTTP 206 missing valid Content-Range header")
+            })?;
+        let (cr_start, cr_end, cr_total) =
+            parse_http_content_range(content_range_hdr).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "presigned HTTP 206 invalid Content-Range header: {content_range_hdr}"
+                )
+            })?;
+        anyhow::ensure!(
+            (cr_start, cr_end, cr_total) == (r_start, r_end, expected_total),
+            "presigned HTTP 206 Content-Range mismatch: expected bytes {r_start}-{r_end}/{expected_total}, got bytes {cr_start}-{cr_end}/{cr_total}"
+        );
+
+        let mut buf = Vec::with_capacity(expected_len);
+        let mut body_err: Option<anyhow::Error> = None;
+        loop {
+            match resp.chunk().await.map_err(|e| e.without_url()) {
+                Ok(Some(chunk)) => {
+                    if !buf
+                        .len()
+                        .checked_add(chunk.len())
+                        .is_some_and(|n| n <= expected_len)
+                    {
+                        anyhow::bail!(
+                            "presigned range response exceeded expected length ({expected_len} bytes)"
+                        );
+                    }
+                    buf.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    body_err = Some(anyhow::Error::from(err).context(format!(
+                        "presigned HTTP range {r_start}-{r_end} stream read failed"
+                    )));
+                    break;
+                }
+            }
+        }
+        if let Some(err) = body_err {
+            if attempt + 1 < PRESIGNED_RANGE_GET_MAX_ATTEMPTS {
+                tokio::time::sleep(Duration::from_millis(50u64 << attempt)).await;
+                continue;
+            }
+            return Err(err);
+        }
+        if buf.len() != expected_len {
+            if attempt + 1 < PRESIGNED_RANGE_GET_MAX_ATTEMPTS {
+                tokio::time::sleep(Duration::from_millis(50u64 << attempt)).await;
+                continue;
+            }
+            anyhow::bail!(
+                "presigned range response truncated: expected {expected_len} bytes, got {}",
+                buf.len()
+            );
+        }
+        return Ok(buf);
+    }
+
+    anyhow::bail!("presigned HTTP range GET {r_start}-{r_end} exhausted retries")
+}
+
+async fn stream_presigned_zstd_response_to_blocking_parallel_range<T, F>(
+    http: &reqwest::Client,
+    url: &str,
+    expected_digest: &str,
+    chunk_bytes: u64,
+    spawn_writer: F,
+) -> anyhow::Result<T>
+where
+    F: FnOnce(mpsc::Receiver<Option<Vec<u8>>>) -> tokio::task::JoinHandle<anyhow::Result<T>>,
+{
+    anyhow::ensure!(chunk_bytes > 0, "presigned range chunk_bytes must be > 0");
+    let parsed_url = validate_presigned_download_url(url)?;
+    CasStore::validate_digest(expected_digest)?;
+
+    let range0_end = chunk_bytes - 1;
+    let mut resp = {
+        let mut last_resp = None;
+        for attempt in 0..PRESIGNED_RANGE_GET_MAX_ATTEMPTS {
+            match http
+                .get(parsed_url.clone())
+                .header(reqwest::header::RANGE, format!("bytes=0-{range0_end}"))
+                .send()
+                .await
+                .map_err(|e| e.without_url())
+            {
+                Ok(r) => {
+                    if is_retryable_presigned_status(r.status()) {
+                        if attempt + 1 < PRESIGNED_RANGE_GET_MAX_ATTEMPTS {
+                            tokio::time::sleep(Duration::from_millis(50u64 << attempt)).await;
+                            continue;
+                        }
+                        anyhow::bail!("presigned HTTP GET returned status {}", r.status());
+                    }
+                    last_resp = Some(r);
+                    break;
+                }
+                Err(err) => {
+                    if attempt + 1 < PRESIGNED_RANGE_GET_MAX_ATTEMPTS {
+                        tokio::time::sleep(Duration::from_millis(50u64 << attempt)).await;
+                        continue;
+                    }
+                    return Err(anyhow::Error::from(err)
+                        .context("presigned HTTP Range 0 GET request failed"));
+                }
+            }
+        }
+        last_resp.ok_or_else(|| anyhow::anyhow!("presigned HTTP Range 0 GET exhausted retries"))?
+    };
+
+    if resp.status() == reqwest::StatusCode::OK {
+        let (tx, rx) = mpsc::channel::<Option<Vec<u8>>>(4);
+        let blocking_handle = spawn_writer(rx);
+
+        let stream_res: anyhow::Result<bool> = async {
+            loop {
+                match resp.chunk().await.map_err(|e| e.without_url()) {
+                    Ok(Some(chunk)) => {
+                        if tx.send(Some(chunk.to_vec())).await.is_err() {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(None) => {
+                        let _ = tx.send(None).await;
+                        return Ok(true);
+                    }
+                    Err(e) => {
+                        return Err(
+                            anyhow::Error::from(e).context("presigned HTTP stream read failed")
+                        );
+                    }
+                }
+            }
+        }
+        .await;
+
+        return finish_presigned_blocking_stream(stream_res, tx, blocking_handle).await;
+    }
+
+    if resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+        let content_range_hdr = resp
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| {
+                anyhow::anyhow!("presigned HTTP 206 missing valid Content-Range header")
+            })?;
+        let (r0_start, r0_end, total) =
+            parse_http_content_range(content_range_hdr).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "presigned HTTP 206 invalid Content-Range header: {content_range_hdr}"
+                )
+            })?;
+        anyhow::ensure!(
+            r0_start == 0,
+            "presigned HTTP 206 Range 0 start mismatch: expected 0, got {r0_start}"
+        );
+        let r0_expected_len = r0_end
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("presigned Range 0 end overflow"))?;
+        anyhow::ensure!(
+            r0_expected_len <= total,
+            "presigned Range 0 length {r0_expected_len} exceeds total {total}"
+        );
+
+        let (tx, rx) = mpsc::channel::<Option<Vec<u8>>>(4);
+        let blocking_handle = spawn_writer(rx);
+
+        let mut next_start: u64 = r0_expected_len;
+        let mut in_flight = AbortOnDropQueue::new();
+        let spawn_more_ranges = |in_flight: &mut AbortOnDropQueue<anyhow::Result<Vec<u8>>>,
+                                 next_start: &mut u64| {
+            while in_flight.len() < PRESIGNED_RANGE_GET_MAX_CONCURRENCY && *next_start < total {
+                let r_start = *next_start;
+                let r_end = r_start.saturating_add(chunk_bytes - 1).min(total - 1);
+                *next_start = r_end.saturating_add(1);
+                in_flight.push_back(tokio::spawn(fetch_presigned_range_chunk(
+                    http.clone(),
+                    parsed_url.clone(),
+                    r_start,
+                    r_end,
+                    total,
+                )));
+            }
+        };
+        spawn_more_ranges(&mut in_flight, &mut next_start);
+
+        let stream_res: anyhow::Result<bool> = async {
+            let mut r0_read: u64 = 0;
+            loop {
+                match resp.chunk().await.map_err(|e| e.without_url()) {
+                    Ok(Some(chunk)) => {
+                        let chunk_len = u64::try_from(chunk.len()).map_err(|_| {
+                            anyhow::anyhow!("presigned Range 0 chunk length overflow")
+                        })?;
+                        r0_read = r0_read.checked_add(chunk_len).ok_or_else(|| {
+                            anyhow::anyhow!("presigned Range 0 byte count overflow")
+                        })?;
+                        anyhow::ensure!(
+                            r0_read <= r0_expected_len,
+                            "presigned Range 0 response exceeded expected length ({r0_expected_len} bytes)"
+                        );
+                        if tx.send(Some(chunk.to_vec())).await.is_err() {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(None) => {
+                        anyhow::ensure!(
+                            r0_read == r0_expected_len,
+                            "presigned Range 0 response truncated: expected {r0_expected_len} bytes, got {r0_read}"
+                        );
+                        break;
+                    }
+                    Err(e) => {
+                        return Err(anyhow::Error::from(e)
+                            .context("presigned HTTP Range 0 stream read failed"));
+                    }
+                }
+            }
+
+            while let Some(joined) = in_flight.join_front().await {
+                let range_bytes =
+                    joined.map_err(|je| anyhow::anyhow!("presigned range task failed: {je}"))??;
+                spawn_more_ranges(&mut in_flight, &mut next_start);
+                const MAX_CHANNEL_SLICE_BYTES: usize = 1024 * 1024;
+                if range_bytes.len() <= MAX_CHANNEL_SLICE_BYTES {
+                    if tx.send(Some(range_bytes)).await.is_err() {
+                        return Ok(false);
+                    }
+                } else {
+                    for slice in range_bytes.chunks(MAX_CHANNEL_SLICE_BYTES) {
+                        if tx.send(Some(slice.to_vec())).await.is_err() {
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
+
+            let _ = tx.send(None).await;
+            Ok(true)
+        }
+        .await;
+
+        in_flight.abort_all();
+        return finish_presigned_blocking_stream(stream_res, tx, blocking_handle).await;
+    }
+
+    anyhow::bail!("presigned HTTP GET returned status {}", resp.status())
+}
+
 async fn stream_presigned_zstd_response_to_blocking<T, F>(
     http: &reqwest::Client,
     url: &str,
@@ -17375,21 +17765,7 @@ where
     }
     .await;
 
-    drop(tx);
-    match stream_res {
-        Err(err) => {
-            let _ = blocking_handle.await;
-            Err(err)
-        }
-        Ok(false) => match blocking_handle.await {
-            Ok(Err(e)) => Err(e),
-            Err(je) => Err(anyhow::anyhow!("presigned decode task failed: {je}")),
-            Ok(Ok(_)) => Err(anyhow::anyhow!("presigned decode task exited early")),
-        },
-        Ok(true) => blocking_handle
-            .await
-            .map_err(|je| anyhow::anyhow!("presigned decode task failed: {je}"))?,
-    }
+    finish_presigned_blocking_stream(stream_res, tx, blocking_handle).await
 }
 
 pub(crate) async fn download_verified_blob_from_presigned_url_to_staging(
@@ -17403,7 +17779,7 @@ pub(crate) async fn download_verified_blob_from_presigned_url_to_staging(
     let staging_dir = staging_dir.to_path_buf();
     let digest_owned = expected_digest.to_string();
     let tracker_owned = tracker.cloned();
-    stream_presigned_zstd_response_to_blocking(http, url, expected_digest, move |rx| {
+    let spawn_writer = move |rx| {
         tokio::task::spawn_blocking(move || -> anyhow::Result<PathBuf> {
             struct UnlinkOnDrop {
                 path: Option<PathBuf>,
@@ -17450,8 +17826,19 @@ pub(crate) async fn download_verified_blob_from_presigned_url_to_staging(
             unlink_guard.path = None;
             Ok(path)
         })
-    })
-    .await
+    };
+    if expected_size >= PRESIGNED_RANGE_GET_MIN_RAW_BYTES {
+        stream_presigned_zstd_response_to_blocking_parallel_range(
+            http,
+            url,
+            expected_digest,
+            PRESIGNED_RANGE_GET_CHUNK_BYTES,
+            spawn_writer,
+        )
+        .await
+    } else {
+        stream_presigned_zstd_response_to_blocking(http, url, expected_digest, spawn_writer).await
+    }
 }
 
 async fn download_verified_blob_from_presigned_url_to_cas(
@@ -17464,7 +17851,7 @@ async fn download_verified_blob_from_presigned_url_to_cas(
 ) -> anyhow::Result<PinGuard> {
     let cas_c = Arc::clone(cas);
     let digest_owned = expected_digest.to_string();
-    stream_presigned_zstd_response_to_blocking(http, url, expected_digest, move |rx| {
+    let spawn_writer = move |rx| {
         tokio::task::spawn_blocking(move || -> anyhow::Result<PinGuard> {
             let writer = cas_c.begin_write(digest_owned.clone(), is_executable)?;
             let io_writer = CasIoWriter {
@@ -17486,8 +17873,19 @@ async fn download_verified_blob_from_presigned_url_to_cas(
             );
             Ok(guard)
         })
-    })
-    .await
+    };
+    if expected_size >= PRESIGNED_RANGE_GET_MIN_RAW_BYTES {
+        stream_presigned_zstd_response_to_blocking_parallel_range(
+            http,
+            url,
+            expected_digest,
+            PRESIGNED_RANGE_GET_CHUNK_BYTES,
+            spawn_writer,
+        )
+        .await
+    } else {
+        stream_presigned_zstd_response_to_blocking(http, url, expected_digest, spawn_writer).await
+    }
 }
 
 async fn try_pin_local_cas_blob_or_copy_exec(
@@ -42306,6 +42704,317 @@ esac
             .await
             .is_err()
         );
+
+        server_task.abort();
+    }
+
+    #[test]
+    fn parse_http_content_range_valid_and_invalid() {
+        assert_eq!(
+            parse_http_content_range("bytes 0-99/1000"),
+            Some((0, 99, 1000))
+        );
+        assert_eq!(
+            parse_http_content_range("  bytes 0-99/1000  "),
+            Some((0, 99, 1000))
+        );
+        assert_eq!(parse_http_content_range("bytes 0-0/1"), Some((0, 0, 1)));
+
+        assert_eq!(parse_http_content_range("bytes 100-99/1000"), None);
+        assert_eq!(parse_http_content_range("bytes 0-1000/1000"), None);
+        assert_eq!(parse_http_content_range("bytes */1000"), None);
+        assert_eq!(parse_http_content_range("0-99/1000"), None);
+        assert_eq!(parse_http_content_range("bytes a-99/1000"), None);
+        assert_eq!(parse_http_content_range("bytes 0-b/1000"), None);
+        assert_eq!(parse_http_content_range("bytes 0-99/c"), None);
+        assert_eq!(parse_http_content_range(""), None);
+    }
+
+    #[tokio::test]
+    async fn stream_presigned_parallel_range_handles_206_multi_part_200_fallback_and_retry() {
+        use tokio::net::TcpListener;
+
+        // Deterministic incompressible pseudorandom payload (256 KiB) via xorshift64.
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut raw_payload = Vec::with_capacity(256 * 1024);
+        for _ in 0..(256 * 1024 / 8) {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            raw_payload.extend_from_slice(&state.to_le_bytes());
+        }
+        let expected_digest = blake3::hash(&raw_payload).to_hex().to_string();
+        let expected_size = raw_payload.len() as u64;
+        let zstd_bytes = zstd::encode_all(raw_payload.as_slice(), 0).unwrap();
+        let chunk_bytes: u64 = 64 * 1024;
+        assert!(
+            zstd_bytes.len() > 3 * (chunk_bytes as usize),
+            "expected >= 4 ranges, got compressed len {}",
+            zstd_bytes.len()
+        );
+
+        #[derive(Clone, Copy)]
+        enum RangeMode {
+            Multi206WithRetry,
+            Fallback200,
+            Single206,
+            TruncatedRange1,
+            MismatchedContentRange,
+            OversizeRange1,
+        }
+
+        let mode = Arc::new(std::sync::Mutex::new(RangeMode::Multi206WithRetry));
+        let req_count = Arc::new(AtomicUsize::new(0));
+        let injected_503 = Arc::new(AtomicBool::new(false));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+
+        let server_mode = Arc::clone(&mode);
+        let server_req_count = Arc::clone(&req_count);
+        let server_injected_503 = Arc::clone(&injected_503);
+        let server_body = Arc::new(zstd_bytes.clone());
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mode = *server_mode.lock().unwrap();
+                let req_count = Arc::clone(&server_req_count);
+                let injected_503 = Arc::clone(&server_injected_503);
+                let body = Arc::clone(&server_body);
+                tokio::spawn(async move {
+                    let mut req_buf = Vec::new();
+                    let mut tmp = [0u8; 1024];
+                    loop {
+                        match stream.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => {
+                                req_buf.extend_from_slice(&tmp[..n]);
+                                if req_buf.windows(4).any(|w| w == b"\r\n\r\n")
+                                    || req_buf.len() > 16 * 1024
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    req_count.fetch_add(1, Ordering::SeqCst);
+
+                    let req_str = String::from_utf8_lossy(&req_buf);
+                    let range_hdr = req_str.lines().find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        if k.trim().eq_ignore_ascii_case("range") {
+                            Some(v.trim().to_string())
+                        } else {
+                            None
+                        }
+                    });
+
+                    let parsed_range = range_hdr.as_deref().and_then(|h| {
+                        let rest = h.strip_prefix("bytes=")?;
+                        let (s, e) = rest.split_once('-')?;
+                        Some((s.parse::<usize>().ok()?, e.parse::<usize>().ok()?))
+                    });
+
+                    let total = body.len();
+                    match mode {
+                        RangeMode::Fallback200 => {
+                            let header = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = stream.write_all(header.as_bytes()).await;
+                            let _ = stream.write_all(&body).await;
+                            let _ = stream.shutdown().await;
+                        }
+                        RangeMode::Multi206WithRetry | RangeMode::Single206 => {
+                            let (r_start, req_end) = parsed_range.unwrap_or((0, total - 1));
+                            let r_end = req_end.min(total - 1);
+                            if matches!(mode, RangeMode::Multi206WithRetry)
+                                && r_start == 2 * 64 * 1024
+                                && !injected_503.swap(true, Ordering::SeqCst)
+                            {
+                                let _ = stream
+                                    .write_all(
+                                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                    )
+                                    .await;
+                                let _ = stream.shutdown().await;
+                                return;
+                            }
+                            let slice = &body[r_start..=r_end];
+                            let header = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {r_start}-{r_end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                slice.len()
+                            );
+                            let _ = stream.write_all(header.as_bytes()).await;
+                            let _ = stream.write_all(slice).await;
+                            let _ = stream.shutdown().await;
+                        }
+                        RangeMode::TruncatedRange1 => {
+                            let (r_start, req_end) = parsed_range.unwrap_or((0, total - 1));
+                            let r_end = req_end.min(total - 1);
+                            let slice = &body[r_start..=r_end];
+                            let header = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {r_start}-{r_end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                slice.len()
+                            );
+                            let _ = stream.write_all(header.as_bytes()).await;
+                            if r_start == 0 {
+                                let _ = stream.write_all(slice).await;
+                                let _ = stream.shutdown().await;
+                            } else {
+                                let _ = stream.write_all(&slice[..slice.len() / 2]).await;
+                                let _ = stream.flush().await;
+                                drop(stream);
+                            }
+                        }
+                        RangeMode::MismatchedContentRange => {
+                            let (r_start, req_end) = parsed_range.unwrap_or((0, total - 1));
+                            let r_end = req_end.min(total - 1);
+                            let slice = &body[r_start..=r_end];
+                            let reported_total = if r_start == 0 { total } else { total + 1 };
+                            let header = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {r_start}-{r_end}/{reported_total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                slice.len()
+                            );
+                            let _ = stream.write_all(header.as_bytes()).await;
+                            let _ = stream.write_all(slice).await;
+                            let _ = stream.shutdown().await;
+                        }
+                        RangeMode::OversizeRange1 => {
+                            let (r_start, req_end) = parsed_range.unwrap_or((0, total - 1));
+                            let r_end = req_end.min(total - 1);
+                            let slice = &body[r_start..=r_end];
+                            if r_start == 0 {
+                                let header = format!(
+                                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {r_start}-{r_end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    slice.len()
+                                );
+                                let _ = stream.write_all(header.as_bytes()).await;
+                                let _ = stream.write_all(slice).await;
+                            } else {
+                                let extra_len = slice.len() + 16;
+                                let header = format!(
+                                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {r_start}-{r_end}/{total}\r\nContent-Length: {extra_len}\r\nConnection: close\r\n\r\n"
+                                );
+                                let _ = stream.write_all(header.as_bytes()).await;
+                                let _ = stream.write_all(slice).await;
+                                let _ = stream.write_all(&[0xABu8; 16]).await;
+                            }
+                            let _ = stream.shutdown().await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(5))
+            .read_timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(30))
+            .build()
+            .unwrap();
+
+        let url = format!("{base_url}/blob?X-Amz-Signature=supersecret");
+
+        // 1. 206 multi-range + transient 503 retry on range 2 attempt 1.
+        *mode.lock().unwrap() = RangeMode::Multi206WithRetry;
+        req_count.store(0, Ordering::SeqCst);
+        injected_503.store(false, Ordering::SeqCst);
+        let digest_c = expected_digest.to_string();
+        let out_multi = stream_presigned_zstd_response_to_blocking_parallel_range(
+            &http,
+            &url,
+            &expected_digest,
+            chunk_bytes,
+            move |rx| {
+                tokio::task::spawn_blocking(move || {
+                    decode_presigned_zstd_stream(rx, &digest_c, expected_size, Vec::new())
+                })
+            },
+        )
+        .await
+        .expect("206 multi-range download with 503 retry should succeed");
+        assert!(
+            injected_503.load(Ordering::SeqCst),
+            "503 must have been injected"
+        );
+        assert_eq!(out_multi, raw_payload);
+        assert_eq!(blake3::hash(&out_multi).to_hex().as_str(), expected_digest);
+
+        // 2. 200 OK fallback.
+        *mode.lock().unwrap() = RangeMode::Fallback200;
+        let digest_c = expected_digest.to_string();
+        let out_200 = stream_presigned_zstd_response_to_blocking_parallel_range(
+            &http,
+            &url,
+            &expected_digest,
+            chunk_bytes,
+            move |rx| {
+                tokio::task::spawn_blocking(move || {
+                    decode_presigned_zstd_stream(rx, &digest_c, expected_size, Vec::new())
+                })
+            },
+        )
+        .await
+        .expect("200 OK fallback should succeed");
+        assert_eq!(out_200, raw_payload);
+        assert_eq!(blake3::hash(&out_200).to_hex().as_str(), expected_digest);
+
+        // 3. Single-range 206 (total <= chunk_bytes) -> exactly 1 request.
+        *mode.lock().unwrap() = RangeMode::Single206;
+        req_count.store(0, Ordering::SeqCst);
+        let digest_c = expected_digest.to_string();
+        let single_chunk_bytes = (zstd_bytes.len() as u64) + 1024;
+        let out_single = stream_presigned_zstd_response_to_blocking_parallel_range(
+            &http,
+            &url,
+            &expected_digest,
+            single_chunk_bytes,
+            move |rx| {
+                tokio::task::spawn_blocking(move || {
+                    decode_presigned_zstd_stream(rx, &digest_c, expected_size, Vec::new())
+                })
+            },
+        )
+        .await
+        .expect("single-range 206 should succeed");
+        assert_eq!(req_count.load(Ordering::SeqCst), 1);
+        assert_eq!(out_single, raw_payload);
+        assert_eq!(blake3::hash(&out_single).to_hex().as_str(), expected_digest);
+
+        // 4. Truncated range / mismatched Content-Range / oversize range all fail cleanly
+        //    and NEVER leak URL query parameters.
+        for bad_mode in [
+            RangeMode::TruncatedRange1,
+            RangeMode::MismatchedContentRange,
+            RangeMode::OversizeRange1,
+        ] {
+            *mode.lock().unwrap() = bad_mode;
+            let digest_c = expected_digest.to_string();
+            let err = stream_presigned_zstd_response_to_blocking_parallel_range(
+                &http,
+                &url,
+                &expected_digest,
+                chunk_bytes,
+                move |rx| {
+                    tokio::task::spawn_blocking(move || {
+                        decode_presigned_zstd_stream(rx, &digest_c, expected_size, Vec::new())
+                    })
+                },
+            )
+            .await
+            .expect_err("corrupt range response must fail");
+            let err_str = format!("{err:#}");
+            assert!(
+                !err_str.contains("supersecret") && !err_str.contains("X-Amz-Signature"),
+                "error leaked presigned URL query param: {err_str}"
+            );
+        }
 
         server_task.abort();
     }
