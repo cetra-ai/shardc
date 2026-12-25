@@ -2389,13 +2389,115 @@ pub(crate) fn compute_confined_canonical_thinlto_index_digest(
 
 type ParallelSlot<T> = std::sync::Mutex<Option<Result<T, String>>>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum DistInputRoot {
+    Dtlto,
+    Emit,
+}
+
+struct DistUniqueInput {
+    root: DistInputRoot,
+    rel_path: PathBuf,
+    is_index: bool,
+}
+
 struct ParsedDistJobPaths {
-    primary_rel: PathBuf,
+    primary_id: usize,
     primary_bc_name: String,
-    idx_root: PathBuf,
-    idx_rel: PathBuf,
-    imp_rels: Vec<(PathBuf, String)>,
+    idx_id: usize,
+    imp_ids: Vec<(usize, String)>,
     dwo_file_name: String,
+}
+
+struct TrackedEmitGuard<'a> {
+    target: &'a std::sync::Mutex<HashSet<PathBuf>>,
+    pending: Vec<PathBuf>,
+}
+
+impl Drop for TrackedEmitGuard<'_> {
+    fn drop(&mut self) {
+        if !self.pending.is_empty() {
+            let mut guard = self.target.lock().unwrap_or_else(|e| e.into_inner());
+            guard.extend(self.pending.drain(..));
+        }
+    }
+}
+
+/// Resolves or hashes one confined DTLTO input. When `is_index` is `true` and the
+/// file fits within `MAX_CANONICAL_INDEX_BC_BYTES`, reads the file ONCE to compute
+/// both the raw BLAKE3 digest and the canonical ThinLTO index digest from the same
+/// buffer; otherwise preserves exact streaming size-cap error, `precomputed_bc_digests`
+/// reuse, and fail-open empty canonical digest semantics.
+fn resolve_or_hash_dtlto_input_with_canonical(
+    root_dir: &Path,
+    rel_path: &Path,
+    dtlto_dir: &Path,
+    precomputed_bc_digests: &HashMap<String, (String, u64)>,
+    is_index: bool,
+) -> Result<(String, u64, Option<String>), String> {
+    if !is_index {
+        let (digest, size_bytes) = resolve_or_hash_confined_dtlto_input(
+            root_dir,
+            rel_path,
+            dtlto_dir,
+            precomputed_bc_digests,
+        )?;
+        return Ok((digest, size_bytes, None));
+    }
+
+    let mut file = safe_fs::open_confined_regular_file(root_dir, rel_path).map_err(|e| {
+        format!(
+            "failed opening confined DTLTO input {}: {e}",
+            rel_path.display()
+        )
+    })?;
+    let meta_len = file
+        .metadata()
+        .map_err(|e| {
+            format!(
+                "failed stat on confined DTLTO input {}: {e}",
+                rel_path.display()
+            )
+        })?
+        .len();
+    if meta_len > crate::dtlto_validate::MAX_DTLTO_SINGLE_INPUT_BYTES {
+        return Err(format!(
+            "DTLTO input {} size ({meta_len}) exceeds cap ({})",
+            rel_path.display(),
+            crate::dtlto_validate::MAX_DTLTO_SINGLE_INPUT_BYTES
+        ));
+    }
+
+    if meta_len <= crate::thinlto_index_hash::MAX_CANONICAL_INDEX_BC_BYTES as u64
+        && let Ok(bytes) = safe_fs::read_opened_file_bounded(
+            &mut file,
+            crate::thinlto_index_hash::MAX_CANONICAL_INDEX_BC_BYTES,
+        )
+    {
+        let size_bytes = bytes.len() as u64;
+        let canon = crate::thinlto_index_hash::compute_canonical_thinlto_index_digest(&bytes)
+            .unwrap_or_default();
+        let raw_digest = if root_dir == dtlto_dir
+            && rel_path.components().count() == 1
+            && let Some(file_name) = rel_path.to_str()
+            && let Some((digest, expected_size)) = precomputed_bc_digests.get(file_name)
+            && crate::dtlto_validate::is_valid_blake3_hex(digest)
+            && *expected_size == size_bytes
+        {
+            digest.clone()
+        } else {
+            blake3::hash(&bytes).to_hex().to_string()
+        };
+        return Ok((raw_digest, size_bytes, Some(canon)));
+    }
+
+    let (digest, size_bytes) = resolve_or_hash_confined_dtlto_input(
+        root_dir,
+        rel_path,
+        dtlto_dir,
+        precomputed_bc_digests,
+    )?;
+    Ok((digest, size_bytes, Some(String::new())))
 }
 
 fn resolve_or_hash_confined_dtlto_input(
@@ -2445,14 +2547,16 @@ fn parse_and_validate_dist_file(
     split_dwarf: Option<&DtltoSplitDwarfConfig>,
     precomputed_bc_digests: &HashMap<String, (String, u64)>,
 ) -> Result<ParsedDistFile, String> {
+    let mut tracked_guard = TrackedEmitGuard {
+        target: tracked_emit_intermediates,
+        pending: Vec::new(),
+    };
+
     let raw_path = Path::new(dist_file_path);
     let (dist_root, dist_rel) = if let Some(rel) =
         safe_fs::resolve_rel_under_root(emit_dir, "/__shardc__/emit", raw_path)
     {
-        tracked_emit_intermediates
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(rel.clone());
+        tracked_guard.pending.push(rel.clone());
         (emit_dir, rel)
     } else if let Some(rel) = safe_fs::resolve_rel_under_root(
         dtlto_dir,
@@ -2503,9 +2607,33 @@ fn parse_and_validate_dist_file(
     let mut job_out_rels = Vec::with_capacity(dist.jobs.len());
     let mut seen_dwo_rels: HashSet<String> = HashSet::new();
     let mut job_dwo_rel_paths: Vec<Option<String>> = Vec::with_capacity(dist.jobs.len());
-    let mut unique_inputs: Vec<(PathBuf, PathBuf)> = Vec::new();
-    let mut seen_inputs: HashSet<(PathBuf, PathBuf)> = HashSet::new();
-    let mut seen_indexes: HashSet<(PathBuf, PathBuf)> = HashSet::new();
+    let mut unique_inputs: Vec<DistUniqueInput> = Vec::new();
+    let mut input_ids: HashMap<(DistInputRoot, PathBuf), usize> = HashMap::new();
+    let mut dtlto_path_cache: HashMap<&str, (usize, String)> = HashMap::new();
+
+    let mut intern_input = |root: DistInputRoot, rel: PathBuf, is_index: bool| -> usize {
+        use std::collections::hash_map::Entry;
+        match input_ids.entry((root, rel)) {
+            Entry::Occupied(entry) => {
+                let id = *entry.get();
+                if is_index {
+                    unique_inputs[id].is_index = true;
+                }
+                id
+            }
+            Entry::Vacant(entry) => {
+                let id = unique_inputs.len();
+                let rel_path = entry.key().1.clone();
+                unique_inputs.push(DistUniqueInput {
+                    root,
+                    rel_path,
+                    is_index,
+                });
+                entry.insert(id);
+                id
+            }
+        }
+    };
 
     for (idx, job) in dist.jobs.iter().enumerate() {
         let (primary, idx_path, out_path) = parse_single_dtlto_job_args(&job.args)?;
@@ -2520,10 +2648,7 @@ fn parse_and_validate_dist_file(
                 .ok_or_else(|| {
                     format!("DTLTO job {idx} output {out_path:?} escapes emit_dir")
                 })?;
-        tracked_emit_intermediates
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(out_rel.clone());
+        tracked_guard.pending.push(out_rel.clone());
         job_out_rels.push(out_rel);
 
         if job.inputs.len() < 2 || job.inputs[0] != primary || job.inputs[1] != idx_path {
@@ -2539,23 +2664,31 @@ fn parse_and_validate_dist_file(
             ));
         }
 
-        let primary_rel = safe_fs::resolve_rel_under_root(
-            dtlto_dir,
-            crate::dtlto_validate::DTLTO_CANONICAL_DIR,
-            Path::new(primary),
-        )
-        .ok_or_else(|| {
-            format!("DTLTO job {idx} primary {primary:?} must reside under /__shardc__/dtlto")
-        })?;
-        if primary_rel.components().count() != 1 {
-            return Err(format!(
-                "DTLTO job {idx} primary {primary:?} must be a single-component filename under /__shardc__/dtlto"
-            ));
-        }
-        let primary_bc_name = primary_rel
-            .to_str()
-            .ok_or_else(|| format!("DTLTO job {idx} primary filename is not UTF-8"))?
-            .to_string();
+        let (primary_id, primary_bc_name) = if let Some((id, name)) = dtlto_path_cache.get(primary)
+        {
+            (*id, name.clone())
+        } else {
+            let primary_rel = safe_fs::resolve_rel_under_root(
+                dtlto_dir,
+                crate::dtlto_validate::DTLTO_CANONICAL_DIR,
+                Path::new(primary),
+            )
+            .ok_or_else(|| {
+                format!("DTLTO job {idx} primary {primary:?} must reside under /__shardc__/dtlto")
+            })?;
+            if primary_rel.components().count() != 1 {
+                return Err(format!(
+                    "DTLTO job {idx} primary {primary:?} must be a single-component filename under /__shardc__/dtlto"
+                ));
+            }
+            let primary_bc_name = primary_rel
+                .to_str()
+                .ok_or_else(|| format!("DTLTO job {idx} primary filename is not UTF-8"))?
+                .to_string();
+            let id = intern_input(DistInputRoot::Dtlto, primary_rel, false);
+            dtlto_path_cache.insert(primary, (id, primary_bc_name.clone()));
+            (id, primary_bc_name)
+        };
         let dwo_file_name = if let Some(sd) = split_dwarf {
             let stem = primary_bc_name
                 .strip_suffix(".bc")
@@ -2579,108 +2712,96 @@ fn parse_and_validate_dist_file(
             job_dwo_rel_paths.push(None);
             String::new()
         };
-        let primary_key = (dtlto_dir.to_path_buf(), primary_rel.clone());
-        if seen_inputs.insert(primary_key.clone()) {
-            unique_inputs.push(primary_key);
-        }
 
         let (idx_root, idx_rel) = if let Some(rel) =
             safe_fs::resolve_rel_under_root(emit_dir, "/__shardc__/emit", Path::new(idx_path))
         {
-            {
-                let mut guard = tracked_emit_intermediates
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                guard.insert(rel.clone());
-                if let Some(rel_str) = rel.to_str() {
-                    guard.insert(PathBuf::from(format!("{rel_str}.imports")));
-                }
+            tracked_guard.pending.push(rel.clone());
+            if let Some(rel_str) = rel.to_str() {
+                tracked_guard
+                    .pending
+                    .push(PathBuf::from(format!("{rel_str}.imports")));
             }
-            (emit_dir, rel)
+            (DistInputRoot::Emit, rel)
         } else if let Some(rel) = safe_fs::resolve_rel_under_root(
             dtlto_dir,
             crate::dtlto_validate::DTLTO_CANONICAL_DIR,
             Path::new(idx_path),
         ) {
-            (dtlto_dir, rel)
+            (DistInputRoot::Dtlto, rel)
         } else {
             return Err(format!(
                 "DTLTO job {idx} index {idx_path:?} escapes emit/dtlto roots"
             ));
         };
-        let idx_key = (idx_root.to_path_buf(), idx_rel.clone());
-        seen_indexes.insert(idx_key.clone());
-        if seen_inputs.insert(idx_key.clone()) {
-            unique_inputs.push(idx_key);
-        }
+        let idx_id = intern_input(idx_root, idx_rel, true);
 
-        let mut imp_rels = Vec::with_capacity(job.inputs.len() - 2);
+        let mut imp_ids = Vec::with_capacity(job.inputs.len() - 2);
         for imp_path in &job.inputs[2..] {
-            let imp_rel = safe_fs::resolve_rel_under_root(
-                dtlto_dir,
-                crate::dtlto_validate::DTLTO_CANONICAL_DIR,
-                Path::new(imp_path),
-            )
-            .ok_or_else(|| {
-                format!("DTLTO job {idx} import {imp_path:?} must reside under /__shardc__/dtlto")
-            })?;
-            if imp_rel.components().count() != 1 {
-                return Err(format!(
-                    "DTLTO job {idx} import {imp_path:?} must be a single-component filename under /__shardc__/dtlto"
-                ));
-            }
-            let imp_name = imp_rel
-                .to_str()
-                .ok_or_else(|| format!("DTLTO job {idx} import filename is not UTF-8"))?
-                .to_string();
-            let imp_key = (dtlto_dir.to_path_buf(), imp_rel.clone());
-            if seen_inputs.insert(imp_key.clone()) {
-                unique_inputs.push(imp_key);
-            }
-            imp_rels.push((imp_rel, imp_name));
+            let (imp_id, imp_name) = if let Some((id, name)) = dtlto_path_cache.get(imp_path.as_str())
+            {
+                (*id, name.clone())
+            } else {
+                let imp_rel = safe_fs::resolve_rel_under_root(
+                    dtlto_dir,
+                    crate::dtlto_validate::DTLTO_CANONICAL_DIR,
+                    Path::new(imp_path),
+                )
+                .ok_or_else(|| {
+                    format!("DTLTO job {idx} import {imp_path:?} must reside under /__shardc__/dtlto")
+                })?;
+                if imp_rel.components().count() != 1 {
+                    return Err(format!(
+                        "DTLTO job {idx} import {imp_path:?} must be a single-component filename under /__shardc__/dtlto"
+                    ));
+                }
+                let imp_name = imp_rel
+                    .to_str()
+                    .ok_or_else(|| format!("DTLTO job {idx} import filename is not UTF-8"))?
+                    .to_string();
+                let id = intern_input(DistInputRoot::Dtlto, imp_rel, false);
+                dtlto_path_cache.insert(imp_path.as_str(), (id, imp_name.clone()));
+                (id, imp_name)
+            };
+            imp_ids.push((imp_id, imp_name));
         }
 
         parsed_jobs.push(ParsedDistJobPaths {
-            primary_rel,
+            primary_id,
             primary_bc_name,
-            idx_root: idx_root.to_path_buf(),
-            idx_rel,
-            imp_rels,
+            idx_id,
+            imp_ids,
             dwo_file_name,
         });
     }
+    drop(tracked_guard);
 
     // Pass 2: parallel resolve/hash + .thinlto.bc index canonicalization.
-    let resolve_hash_and_canon =
-        |root_dir: &Path, rel_path: &Path| -> Result<(String, u64, Option<String>), String> {
-            let (digest, size_bytes) = resolve_or_hash_confined_dtlto_input(
-                root_dir,
-                rel_path,
-                dtlto_dir,
-                precomputed_bc_digests,
-            )?;
-            let canonical_index_digest =
-                if seen_indexes.contains(&(root_dir.to_path_buf(), rel_path.to_path_buf())) {
-                    Some(compute_confined_canonical_thinlto_index_digest(
-                        root_dir, rel_path,
-                    ))
-                } else {
-                    None
-                };
-            Ok((digest, size_bytes, canonical_index_digest))
+    let resolve_input = |inp: &DistUniqueInput| -> Result<(String, u64, Option<String>), String> {
+        let root_dir = match inp.root {
+            DistInputRoot::Dtlto => dtlto_dir,
+            DistInputRoot::Emit => emit_dir,
         };
+        resolve_or_hash_dtlto_input_with_canonical(
+            root_dir,
+            &inp.rel_path,
+            dtlto_dir,
+            precomputed_bc_digests,
+            inp.is_index,
+        )
+    };
 
     let mut resolved_slots: Vec<Result<(String, u64, Option<String>), String>> =
         Vec::with_capacity(unique_inputs.len());
     if unique_inputs.len() < 2 {
-        for (root_dir, rel_path) in &unique_inputs {
-            resolved_slots.push(resolve_hash_and_canon(root_dir, rel_path));
+        for inp in &unique_inputs {
+            resolved_slots.push(resolve_input(inp));
         }
     } else {
         let worker_count = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
-            .clamp(1, 8)
+            .clamp(1, 32)
             .min(unique_inputs.len());
         let next_idx = AtomicUsize::new(0);
         let abort = AtomicBool::new(false);
@@ -2699,8 +2820,7 @@ fn parse_and_validate_dist_file(
                         if idx >= unique_inputs.len() {
                             break;
                         }
-                        let (root_dir, rel_path) = &unique_inputs[idx];
-                        let res = resolve_hash_and_canon(root_dir, rel_path);
+                        let res = resolve_input(&unique_inputs[idx]);
                         if res.is_err() {
                             abort.store(true, Ordering::Release);
                         }
@@ -2721,14 +2841,12 @@ fn parse_and_validate_dist_file(
     }
 
     // Pass 3: deterministic assembly (first-appearance order & error selection).
-    let mut hashed_cache: HashMap<(PathBuf, PathBuf), (String, u64)> =
-        HashMap::with_capacity(unique_inputs.len());
-    let mut canonical_index_cache: HashMap<(PathBuf, PathBuf), String> =
-        HashMap::with_capacity(seen_indexes.len());
     let mut digest_to_host_file: HashMap<String, ConfinedHostFile> =
         HashMap::with_capacity(unique_inputs.len());
+    let mut resolved_by_id: Vec<(String, u64, Option<String>)> =
+        Vec::with_capacity(unique_inputs.len());
 
-    for (key, slot_res) in unique_inputs.into_iter().zip(resolved_slots) {
+    for (inp, slot_res) in unique_inputs.into_iter().zip(resolved_slots) {
         let (digest, size_bytes, canonical_opt) = slot_res?;
         if !digest_to_host_file.contains_key(&digest) {
             if digest_to_host_file.len() >= crate::dtlto_validate::MAX_DTLTO_UNIQUE_INPUTS_PER_BATCH
@@ -2738,60 +2856,59 @@ fn parse_and_validate_dist_file(
                     crate::dtlto_validate::MAX_DTLTO_UNIQUE_INPUTS_PER_BATCH
                 ));
             }
+            let root_dir = match inp.root {
+                DistInputRoot::Dtlto => dtlto_dir,
+                DistInputRoot::Emit => emit_dir,
+            };
             digest_to_host_file.insert(
                 digest.clone(),
                 ConfinedHostFile {
-                    root_dir: key.0.clone(),
-                    rel_path: key.1.clone(),
+                    root_dir: root_dir.to_path_buf(),
+                    rel_path: inp.rel_path,
                     size_bytes,
                 },
             );
         }
-        if let Some(canon_digest) = canonical_opt {
-            canonical_index_cache.insert(key.clone(), canon_digest);
-        }
-        hashed_cache.insert(key, (digest, size_bytes));
+        resolved_by_id.push((digest, size_bytes, canonical_opt));
     }
 
     let mut job_specs = Vec::with_capacity(parsed_jobs.len());
     for (idx, job) in parsed_jobs.into_iter().enumerate() {
-        let (primary_bc_digest, primary_bc_raw_size) =
-            hashed_cache[&(dtlto_dir.to_path_buf(), job.primary_rel)].clone();
-        let idx_key = (job.idx_root, job.idx_rel);
-        let (index_bc_digest, _index_bc_raw_size) = hashed_cache[&idx_key].clone();
+        let (ref primary_bc_digest, primary_bc_raw_size, _) = resolved_by_id[job.primary_id];
+        let (ref index_bc_digest, _index_bc_raw_size, ref canonical_opt) =
+            resolved_by_id[job.idx_id];
         let index_bc_name = format!("{index_bc_digest}.thinlto.bc");
-        let canonical_index_digest = canonical_index_cache
-            .get(&idx_key)
-            .cloned()
-            .unwrap_or_default();
+        let canonical_index_digest = canonical_opt.as_deref().unwrap_or_default().to_string();
 
-        let mut imports = Vec::with_capacity(job.imp_rels.len());
-        let mut heaviest_import: Option<(u64, String)> = None;
-        for (imp_rel, imp_name) in job.imp_rels {
-            let (imp_digest, imp_size) =
-                hashed_cache[&(dtlto_dir.to_path_buf(), imp_rel)].clone();
-            let replace_heaviest = match &heaviest_import {
+        let mut imports = Vec::with_capacity(job.imp_ids.len());
+        let mut heaviest_import: Option<(u64, &str)> = None;
+        for (imp_id, imp_name) in job.imp_ids {
+            let (ref imp_digest, imp_size, _) = resolved_by_id[imp_id];
+            let replace_heaviest = match heaviest_import {
                 None => true,
                 Some((best_size, best_digest)) => {
-                    imp_size > *best_size || (imp_size == *best_size && imp_digest < *best_digest)
+                    imp_size > best_size
+                        || (imp_size == best_size && imp_digest.as_str() < best_digest)
                 }
             };
             if replace_heaviest {
-                heaviest_import = Some((imp_size, imp_digest.clone()));
+                heaviest_import = Some((imp_size, imp_digest.as_str()));
             }
             imports.push(crate::proto::ThinLtoImportInput {
                 name: imp_name,
-                digest: imp_digest,
+                digest: imp_digest.clone(),
             });
         }
-        let cluster_affinity_digest = heaviest_import.map(|(_, d)| d).unwrap_or_default();
+        let cluster_affinity_digest = heaviest_import
+            .map(|(_, d)| d.to_string())
+            .unwrap_or_default();
 
         job_specs.push(crate::proto::ThinLtoJobSpec {
             job_index: idx as u32,
             primary_bc_name: job.primary_bc_name,
-            primary_bc_digest,
+            primary_bc_digest: primary_bc_digest.clone(),
             index_bc_name,
-            index_bc_digest,
+            index_bc_digest: index_bc_digest.clone(),
             imports,
             primary_bc_raw_size,
             cluster_affinity_digest,
@@ -22257,6 +22374,340 @@ with open(out_dir + "/output.dwo", "wb") as f:
         assert!(
             abort_state.staged_bc_digests.lock().unwrap().is_empty(),
             "CleanupForFallback must clear staged_bc_digests"
+        );
+    }
+
+    #[test]
+    fn resolve_or_hash_dtlto_input_with_canonical_matches_two_pass_and_handles_dedup_imports() {
+        struct MiniBitWriter {
+            bytes: Vec<u8>,
+            cur_byte: u8,
+            cur_bits: u32,
+        }
+        impl MiniBitWriter {
+            fn new() -> Self {
+                Self {
+                    bytes: b"BC\xc0\xde".to_vec(),
+                    cur_byte: 0,
+                    cur_bits: 0,
+                }
+            }
+            fn write_bits(&mut self, val: u64, n: u32) {
+                for i in 0..n {
+                    let bit = ((val >> i) & 1) as u8;
+                    self.cur_byte |= bit << self.cur_bits;
+                    self.cur_bits += 1;
+                    if self.cur_bits == 8 {
+                        self.bytes.push(self.cur_byte);
+                        self.cur_byte = 0;
+                        self.cur_bits = 0;
+                    }
+                }
+            }
+            fn write_vbr(&mut self, mut val: u64, width: u32) {
+                let cont = 1u64 << (width - 1);
+                let mask = cont - 1;
+                loop {
+                    let chunk = val & mask;
+                    val >>= width - 1;
+                    if val == 0 {
+                        self.write_bits(chunk, width);
+                        break;
+                    }
+                    self.write_bits(chunk | cont, width);
+                }
+            }
+            fn align32(&mut self) {
+                let bit_pos = self.bytes.len() * 8 + self.cur_bits as usize;
+                let rem = bit_pos % 32;
+                if rem != 0 {
+                    self.write_bits(0, (32 - rem) as u32);
+                }
+            }
+            fn enter_subblock(&mut self, cur_w: u32, id: u64, child_w: u32) -> usize {
+                self.write_bits(1, cur_w);
+                self.write_vbr(id, 8);
+                self.write_vbr(u64::from(child_w), 4);
+                self.align32();
+                let pos = self.bytes.len();
+                self.write_bits(0, 32);
+                pos
+            }
+            fn end_block(&mut self, cur_w: u32, word_pos: usize) {
+                self.write_bits(0, cur_w);
+                self.align32();
+                let words = ((self.bytes.len() - (word_pos + 4)) / 4) as u32;
+                self.bytes[word_pos..word_pos + 4].copy_from_slice(&words.to_le_bytes());
+            }
+            fn write_unabbrev(&mut self, cur_w: u32, code: u64, ops: &[u64]) {
+                self.write_bits(3, cur_w);
+                self.write_vbr(code, 6);
+                self.write_vbr(ops.len() as u64, 6);
+                for &op in ops {
+                    self.write_vbr(op, 6);
+                }
+            }
+        }
+        let make_index = |guid_a: u64, guid_b: u64| -> Vec<u8> {
+            let mut w = MiniBitWriter::new();
+            let mb = w.enter_subblock(2, 8, 4);
+            w.write_unabbrev(4, 1, &[2]);
+            let mst = w.enter_subblock(4, 19, 4);
+            w.write_unabbrev(4, 1, &[0, b'a' as u64, b'.' as u64, b'b' as u64, b'c' as u64]);
+            w.write_unabbrev(4, 2, &[1, 2, 3, 4, 5]);
+            w.end_block(4, mst);
+            let gs = w.enter_subblock(4, 20, 5);
+            w.write_unabbrev(5, 10, &[13]);
+            w.write_unabbrev(5, 20, &[0]);
+            w.write_unabbrev(5, 24, &[12]);
+            w.write_unabbrev(5, 16, &[1, guid_a >> 32, guid_a & 0xffff_ffff]);
+            w.write_unabbrev(5, 16, &[2, guid_b >> 32, guid_b & 0xffff_ffff]);
+            w.write_unabbrev(5, 4, &[1, 0, 0x42, 15, 0x10, 0, 1, 0, 0, 2, 2]);
+            w.end_block(5, gs);
+            w.end_block(4, mb);
+            w.align32();
+            w.bytes
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let emit_dir = dir.path().join("emit");
+        let dtlto_dir = dir.path().join("dtlto");
+        std::fs::create_dir_all(&emit_dir).unwrap();
+        std::fs::create_dir_all(&dtlto_dir).unwrap();
+
+        let idx0_bytes = make_index(0x1111_2222_3333_4444, 0xaaaa_bbbb_cccc_dddd);
+        let idx1_bytes = make_index(0x5555_6666_7777_8888, 0x9999_0000_1111_2222);
+        std::fs::write(emit_dir.join("j0.thinlto.bc"), &idx0_bytes).unwrap();
+        std::fs::write(emit_dir.join("j1.thinlto.bc"), &idx1_bytes).unwrap();
+
+        // 1. Single-read helper matches two-pass hash_confined_dtlto_input_bounded +
+        //    compute_confined_canonical_thinlto_index_digest.
+        let empty_digests = HashMap::new();
+        let (raw_two_pass, size_two_pass) =
+            hash_confined_dtlto_input_bounded(&emit_dir, Path::new("j0.thinlto.bc")).unwrap();
+        let canon_two_pass =
+            compute_confined_canonical_thinlto_index_digest(&emit_dir, Path::new("j0.thinlto.bc"));
+        assert!(!canon_two_pass.is_empty());
+        let (raw_single, size_single, canon_single) = resolve_or_hash_dtlto_input_with_canonical(
+            &emit_dir,
+            Path::new("j0.thinlto.bc"),
+            &dtlto_dir,
+            &empty_digests,
+            true,
+        )
+        .unwrap();
+        assert_eq!(raw_single, raw_two_pass);
+        assert_eq!(size_single, size_two_pass);
+        assert_eq!(canon_single, Some(canon_two_pass));
+
+        let (raw_non_idx, size_non_idx, canon_non_idx) = resolve_or_hash_dtlto_input_with_canonical(
+            &emit_dir,
+            Path::new("j0.thinlto.bc"),
+            &dtlto_dir,
+            &empty_digests,
+            false,
+        )
+        .unwrap();
+        assert_eq!(raw_non_idx, raw_two_pass);
+        assert_eq!(size_non_idx, size_two_pass);
+        assert_eq!(canon_non_idx, None);
+
+        // 2. Shared imports across multiple jobs deduplicate unique_inputs / input_sizes
+        //    and preserve exact cluster_affinity_digest tie-breaking.
+        let p0_bytes = b"BC\xc0\xdeprimary-0";
+        let p1_bytes = b"BC\xc0\xdeprimary-1";
+        let small_imp = b"small";
+        let eq_imp_a = b"tie-imp-payload-aaa";
+        let eq_imp_b = b"tie-imp-payload-bbb";
+        assert_eq!(eq_imp_a.len(), eq_imp_b.len());
+
+        let p0_digest = blake3::hash(p0_bytes).to_hex().to_string();
+        let p1_digest = blake3::hash(p1_bytes).to_hex().to_string();
+        let small_digest = blake3::hash(small_imp).to_hex().to_string();
+        let eq_a_digest = blake3::hash(eq_imp_a).to_hex().to_string();
+        let eq_b_digest = blake3::hash(eq_imp_b).to_hex().to_string();
+        let expected_tie = std::cmp::min(eq_a_digest.clone(), eq_b_digest.clone());
+
+        let p0_name = format!("{p0_digest}.bc");
+        let p1_name = format!("{p1_digest}.bc");
+        let small_name = format!("{small_digest}.bc");
+        let eq_a_name = format!("{eq_a_digest}.bc");
+        let eq_b_name = format!("{eq_b_digest}.bc");
+        std::fs::write(dtlto_dir.join(&p0_name), p0_bytes).unwrap();
+        std::fs::write(dtlto_dir.join(&p1_name), p1_bytes).unwrap();
+        std::fs::write(dtlto_dir.join(&small_name), small_imp).unwrap();
+        std::fs::write(dtlto_dir.join(&eq_a_name), eq_imp_a).unwrap();
+        std::fs::write(dtlto_dir.join(&eq_b_name), eq_imp_b).unwrap();
+
+        let shared_json = serde_json::json!({
+            "common": {
+                "args": [
+                    crate::worker::lld_driver::DTLTO_REMOTE_COMPILER_MARKER,
+                    "-c",
+                    "--target=x86_64-unknown-linux-gnu",
+                    "-O2"
+                ],
+                "inputs": []
+            },
+            "jobs": [
+                {
+                    "args": [
+                        format!("/__shardc__/dtlto/{p0_name}"),
+                        "-fthinlto-index=/__shardc__/emit/j0.thinlto.bc",
+                        "-o",
+                        "/__shardc__/emit/j0.o"
+                    ],
+                    "inputs": [
+                        format!("/__shardc__/dtlto/{p0_name}"),
+                        "/__shardc__/emit/j0.thinlto.bc",
+                        format!("/__shardc__/dtlto/{small_name}"),
+                        format!("/__shardc__/dtlto/{eq_b_name}"),
+                        format!("/__shardc__/dtlto/{eq_a_name}")
+                    ],
+                    "outputs": ["/__shardc__/emit/j0.o"]
+                },
+                {
+                    "args": [
+                        format!("/__shardc__/dtlto/{p1_name}"),
+                        "-fthinlto-index=/__shardc__/emit/j1.thinlto.bc",
+                        "-o",
+                        "/__shardc__/emit/j1.o"
+                    ],
+                    "inputs": [
+                        format!("/__shardc__/dtlto/{p1_name}"),
+                        "/__shardc__/emit/j1.thinlto.bc",
+                        format!("/__shardc__/dtlto/{eq_a_name}"),
+                        format!("/__shardc__/dtlto/{small_name}"),
+                        format!("/__shardc__/dtlto/{eq_b_name}")
+                    ],
+                    "outputs": ["/__shardc__/emit/j1.o"]
+                }
+            ]
+        });
+        std::fs::write(
+            emit_dir.join("shared.dist-file.json"),
+            serde_json::to_vec(&shared_json).unwrap(),
+        )
+        .unwrap();
+
+        let tracked = std::sync::Mutex::new(HashSet::new());
+        let parsed = parse_and_validate_dist_file(
+            "/__shardc__/emit/shared.dist-file.json",
+            &emit_dir,
+            &dtlto_dir,
+            "x86_64-unknown-linux-gnu",
+            22,
+            "job-dedup",
+            &tracked,
+            None,
+            &empty_digests,
+        )
+        .expect("shared-imports dist-file must parse");
+
+        // 7 unique inputs: p0, j0.thinlto.bc, small, eq_b, eq_a, p1, j1.thinlto.bc.
+        assert_eq!(parsed.digest_to_host_file.len(), 7);
+        assert_eq!(parsed.submit.input_sizes.len(), 7);
+        assert!(
+            parsed
+                .submit
+                .input_sizes
+                .windows(2)
+                .all(|w| w[0].digest < w[1].digest)
+        );
+        assert_eq!(parsed.submit.jobs[0].cluster_affinity_digest, expected_tie);
+        assert_eq!(parsed.submit.jobs[1].cluster_affinity_digest, expected_tie);
+
+        // 3. Partial-validation error and malformed JSON under emit_dir still flush all
+        //    discovered intermediates via TrackedEmitGuard.
+        let partial_err_json = serde_json::json!({
+            "common": {
+                "args": [
+                    crate::worker::lld_driver::DTLTO_REMOTE_COMPILER_MARKER,
+                    "-c",
+                    "--target=x86_64-unknown-linux-gnu",
+                    "-O2"
+                ],
+                "inputs": []
+            },
+            "jobs": [
+                {
+                    "args": [
+                        format!("/__shardc__/dtlto/{p0_name}"),
+                        "-fthinlto-index=/__shardc__/emit/j0.thinlto.bc",
+                        "-o",
+                        "/__shardc__/emit/partial0.o"
+                    ],
+                    "inputs": [
+                        format!("/__shardc__/dtlto/{p0_name}"),
+                        "/__shardc__/emit/j0.thinlto.bc"
+                    ],
+                    "outputs": ["/__shardc__/emit/partial0.o"]
+                },
+                {
+                    "args": [
+                        "/__shardc__/emit/outside_primary.bc",
+                        "-fthinlto-index=/__shardc__/emit/j1.thinlto.bc",
+                        "-o",
+                        "/__shardc__/emit/partial1.o"
+                    ],
+                    "inputs": [
+                        "/__shardc__/emit/outside_primary.bc",
+                        "/__shardc__/emit/j1.thinlto.bc"
+                    ],
+                    "outputs": ["/__shardc__/emit/partial1.o"]
+                }
+            ]
+        });
+        std::fs::write(
+            emit_dir.join("partial_err.dist-file.json"),
+            serde_json::to_vec(&partial_err_json).unwrap(),
+        )
+        .unwrap();
+        let tracked_partial = std::sync::Mutex::new(HashSet::new());
+        let err = parse_and_validate_dist_file(
+            "/__shardc__/emit/partial_err.dist-file.json",
+            &emit_dir,
+            &dtlto_dir,
+            "x86_64-unknown-linux-gnu",
+            22,
+            "job-partial-err",
+            &tracked_partial,
+            None,
+            &empty_digests,
+        )
+        .err()
+        .expect("partial invalid dist-file must fail");
+        assert!(err.contains("primary"), "unexpected error: {err}");
+        {
+            let guard = tracked_partial.lock().unwrap();
+            assert!(guard.contains(Path::new("partial_err.dist-file.json")));
+            assert!(guard.contains(Path::new("partial0.o")));
+            assert!(guard.contains(Path::new("j0.thinlto.bc")));
+            assert!(guard.contains(Path::new("j0.thinlto.bc.imports")));
+            assert!(guard.contains(Path::new("partial1.o")));
+        }
+
+        std::fs::write(emit_dir.join("malformed.dist-file.json"), b"{not-json").unwrap();
+        let tracked_malformed = std::sync::Mutex::new(HashSet::new());
+        assert!(
+            parse_and_validate_dist_file(
+                "/__shardc__/emit/malformed.dist-file.json",
+                &emit_dir,
+                &dtlto_dir,
+                "x86_64-unknown-linux-gnu",
+                22,
+                "job-malformed",
+                &tracked_malformed,
+                None,
+                &empty_digests,
+            )
+            .is_err()
+        );
+        assert!(
+            tracked_malformed
+                .lock()
+                .unwrap()
+                .contains(Path::new("malformed.dist-file.json"))
         );
     }
 
