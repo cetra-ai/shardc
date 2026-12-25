@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <deque>
@@ -2362,6 +2363,8 @@ int resolve_link_inputs(const ThinLinkManifest &manifest,
     }
   }
 
+  using Clock = std::chrono::steady_clock;
+  const Clock::time_point t_scan_start = Clock::now();
   std::vector<ScannedInput> scanned(manifest.inputs.size());
   std::atomic<size_t> cache_hits{0};
   std::atomic<size_t> cache_misses{0};
@@ -2408,11 +2411,13 @@ int resolve_link_inputs(const ThinLinkManifest &manifest,
     }
   }
 
+  const Clock::time_point t_scan_end = Clock::now();
   int resolve_rc = kExitOk;
   {
     SymbolResolver resolver(manifest, version_script, scanned, num_threads);
     resolve_rc = resolver.run(out, err);
   }
+  const Clock::time_point t_resolve_end = Clock::now();
 
   if (!file_indices.empty()) {
     unsigned free_workers = std::min<unsigned>(
@@ -2442,6 +2447,12 @@ int resolve_link_inputs(const ThinLinkManifest &manifest,
   if (resolve_rc == kExitOk) {
     out.summary_cache_hits = cache_hits.load(std::memory_order_relaxed);
     out.summary_cache_misses = cache_misses.load(std::memory_order_relaxed);
+    out.scan_ms =
+        std::chrono::duration<double, std::milli>(t_scan_end - t_scan_start)
+            .count();
+    out.resolve_only_ms =
+        std::chrono::duration<double, std::milli>(t_resolve_end - t_scan_end)
+            .count();
   }
   return resolve_rc;
 }

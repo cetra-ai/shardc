@@ -208,16 +208,18 @@ int main(int argc, char **argv) {
   }
 
   if (opts.stats) {
-    // resolve_link_inputs combines Stage 1 scan and Stage 2 symbol resolution;
-    // report combined scan+resolve time under resolve_ms with scan_ms=0.00.
-    const double resolve_ms =
+    const double total_resolve_ms =
         std::chrono::duration<double, std::milli>(t_resolve_end -
                                                   t_resolve_start)
             .count();
+    const double resolve_only_ms =
+        resolved.resolve_only_ms > 0.0 || resolved.scan_ms > 0.0
+            ? resolved.resolve_only_ms
+            : total_resolve_ms;
     llvm::errs() << "shardc-thin-link: stats modules="
                  << resolved.bitcode_modules.size()
-                 << " scan_ms=0.00"
-                 << " resolve_ms=" << llvm::format("%.2f", resolve_ms)
+                 << " scan_ms=" << llvm::format("%.2f", resolved.scan_ms)
+                 << " resolve_ms=" << llvm::format("%.2f", resolve_only_ms)
                  << " summary_ms=" << llvm::format("%.2f", tl_stats.summary_ms)
                  << " analyze_ms=" << llvm::format("%.2f", tl_stats.analyze_ms)
                  << " emit_ms=" << llvm::format("%.2f", tl_stats.emit_ms)

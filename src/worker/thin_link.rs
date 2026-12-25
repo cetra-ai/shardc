@@ -1806,6 +1806,7 @@ pub fn format_compact_thin_link_stats(stats_line: &str) -> Option<String> {
         Some(parsed.round() as u64)
     };
 
+    let mut scan_ms: Option<u64> = None;
     let mut resolve_ms = None;
     let mut summary_ms = None;
     let mut analyze_ms = None;
@@ -1818,6 +1819,7 @@ pub fn format_compact_thin_link_stats(stats_line: &str) -> Option<String> {
             continue;
         };
         match key {
+            "scan_ms" => scan_ms = Some(parse_ms(val)?),
             "resolve_ms" => resolve_ms = Some(parse_ms(val)?),
             "summary_ms" => summary_ms = Some(parse_ms(val)?),
             "analyze_ms" => analyze_ms = Some(parse_ms(val)?),
@@ -1828,8 +1830,13 @@ pub fn format_compact_thin_link_stats(stats_line: &str) -> Option<String> {
         }
     }
 
+    let scan_prefix = match scan_ms {
+        Some(c) if c > 0 => format!("c{c},"),
+        _ => String::new(),
+    };
+
     Some(format!(
-        "r{},s{},a{},e{},h{},m{}",
+        "{scan_prefix}r{},s{},a{},e{},h{},m{}",
         resolve_ms?, summary_ms?, analyze_ms?, emit_ms?, cache_hits?, cache_misses?
     ))
 }

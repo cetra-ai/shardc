@@ -63,6 +63,8 @@ struct ResolutionResult {
   llvm::DenseSet<llvm::GlobalValue::GUID> all_seen_bitcode_guids;
   size_t summary_cache_hits = 0;
   size_t summary_cache_misses = 0;
+  double scan_ms = 0.0;
+  double resolve_only_ms = 0.0;
 };
 
 // Returns kExitOk, kExitUnsupported (2) on fat-LTO .o / bitcode-in-archive / complex version script,
