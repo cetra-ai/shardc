@@ -65,6 +65,8 @@ pub const MIN_JOB_MEMORY_BYTES: u64 = 4 * 1024 * 1024; // 4 MiB
 pub const DEFAULT_JOBS_MEMORY_MAX_FRACTION: f64 = 0.85;
 pub const MIN_JOBS_MEMORY_MAX_FRACTION: f64 = 0.10;
 pub const MAX_JOBS_MEMORY_MAX_FRACTION: f64 = 0.95;
+pub const MIN_WORKER_SPEED_SCORE_SCALE: f64 = 0.01;
+pub const MAX_WORKER_SPEED_SCORE_SCALE: f64 = 10.0;
 pub const DEFAULT_JOB_PIDS_BASE: u32 = 64;
 pub const DEFAULT_JOB_PIDS_PER_SLOT: u32 = 16;
 pub const DEFAULT_MAX_JOB_PIDS: u32 = 512;
@@ -862,6 +864,11 @@ pub struct WorkerConfig {
     /// Optional explicit byte cap for `<cas_root>/delta_bases/` (0 or < 16 MiB disables).
     /// When `None`, resolves to `min(8 GiB, cas_max_bytes / 2)`.
     pub delta_base_cache_max_bytes: Option<u64>,
+    /// Multiplies the CPU speed score the worker measures at startup and reports to the
+    /// coordinator. The probe can't see CPU quotas, niceness or a busy host, so an operator
+    /// can set e.g. `0.3` to mark a capped background worker as slower. `1.0` (default)
+    /// leaves the measured score unchanged.
+    pub speed_score_scale: f64,
 }
 
 impl Default for WorkerConfig {
@@ -926,6 +933,7 @@ impl Default for WorkerConfig {
             drain_timeout_secs: DEFAULT_WORKER_DRAIN_TIMEOUT_SECS,
             imds_spot_monitor: false,
             delta_base_cache_max_bytes: None,
+            speed_score_scale: 1.0,
         }
     }
 }
@@ -1542,6 +1550,10 @@ impl Config {
             config.worker.jobs_memory_max_fraction =
                 parse_env_f64("SHARDC_WORKER_JOBS_MEMORY_MAX_FRACTION", &val)?;
         }
+        if let Some(val) = env("SHARDC_WORKER_SPEED_SCORE_SCALE") {
+            config.worker.speed_score_scale =
+                parse_env_f64("SHARDC_WORKER_SPEED_SCORE_SCALE", &val)?;
+        }
         if let Some(val) = env("SHARDC_WORKER_JOB_PIDS_BASE") {
             config.worker.job_pids_base =
                 parse_env_int("SHARDC_WORKER_JOB_PIDS_BASE", &val)?;
@@ -2083,6 +2095,11 @@ impl Config {
                     || (MIN_JOBS_MEMORY_MAX_FRACTION..=MAX_JOBS_MEMORY_MAX_FRACTION)
                         .contains(&jobs_mem_frac)),
             "invalid worker.jobs_memory_max_fraction ({jobs_mem_frac}): expected 0.0 (disabled) or {MIN_JOBS_MEMORY_MAX_FRACTION}..={MAX_JOBS_MEMORY_MAX_FRACTION}"
+        );
+        let speed_scale = config.worker.speed_score_scale;
+        anyhow::ensure!(
+            (MIN_WORKER_SPEED_SCORE_SCALE..=MAX_WORKER_SPEED_SCORE_SCALE).contains(&speed_scale),
+            "invalid worker.speed_score_scale ({speed_scale}): expected {MIN_WORKER_SPEED_SCORE_SCALE}..={MAX_WORKER_SPEED_SCORE_SCALE}"
         );
         if config.worker.max_job_pids > 0 {
             anyhow::ensure!(
@@ -5431,6 +5448,34 @@ async_c_cache_puts = false
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn config_loads_and_validates_worker_speed_score_scale() {
+        let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
+        assert_eq!(default_cfg.worker.speed_score_scale, 1.0);
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("speed_score_scale.toml");
+        std::fs::write(&cfg_path, "[worker]\nspeed_score_scale = 0.3\n").unwrap();
+        let toml_cfg = Config::load_with_env(Some(&cfg_path), &|_| None).unwrap();
+        assert_eq!(toml_cfg.worker.speed_score_scale, 0.3);
+
+        let env_cfg = Config::load_with_env(Some(&cfg_path), &|k| {
+            (k == "SHARDC_WORKER_SPEED_SCORE_SCALE").then(|| "0.5".to_string())
+        })
+        .unwrap();
+        assert_eq!(env_cfg.worker.speed_score_scale, 0.5);
+
+        for bad in ["0", "-1", "0.001", "11", "NaN", "inf", "fast"] {
+            assert!(
+                Config::load_with_env(None, &|k| {
+                    (k == "SHARDC_WORKER_SPEED_SCORE_SCALE").then(|| bad.to_string())
+                })
+                .is_err(),
+                "expected error for speed_score_scale={bad}"
+            );
+        }
     }
 
     #[test]
