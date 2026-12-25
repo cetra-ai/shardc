@@ -229,6 +229,9 @@ const DTLTO_S3_DOWNLOAD_CONCURRENCY: usize = 16;
 const DTLTO_S3_STANDALONE_STREAM_THRESHOLD_BYTES: u64 = 16 * 1024 * 1024;
 const DTLTO_S3_ZSTD_WINDOW_LOG_MAX: u32 = 27;
 const DTLTO_S3_PUT_MAX_ATTEMPTS: usize = 3;
+const PRESIGNED_PUT_CHUNK_BYTES: usize = 512 * 1024;
+const PRESIGNED_PUT_READAHEAD_CHUNKS: usize = 4;
+const LARGE_PRESIGNED_UPLOAD_LOG_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024;
 
 type DownloadWatchRx = tokio::sync::watch::Receiver<Option<Result<(), String>>>;
 type InFlightDownloadMap = Arc<Mutex<HashMap<CasBlobKey, DownloadWatchRx>>>;
@@ -1391,6 +1394,7 @@ impl GrpcOutputUploader {
                         }
                         OutputUploadPayload::File { path, size_bytes } => {
                             let src_path = path.clone();
+                            let compress_started = Instant::now();
                             let compress_res = tokio::task::spawn_blocking(move || {
                                 compress_file_to_zstd_temp(&src_path, size_bytes, &cas_tmp_dir)
                             })
@@ -1421,11 +1425,13 @@ impl GrpcOutputUploader {
                                     )));
                                 }
                             };
-                            let put_ok = match tokio::fs::File::open(&temp_path).await {
-                                Ok(file) => match http_client
+                            let compress_ms = compress_started.elapsed().as_millis() as u64;
+                            let put_started = Instant::now();
+                            let put_ok = match open_presigned_file_body(temp_path.as_ref()) {
+                                Ok(body) => match http_client
                                     .put(url)
                                     .header(reqwest::header::CONTENT_LENGTH, zst_size)
-                                    .body(reqwest::Body::from(file))
+                                    .body(body)
                                     .send()
                                     .await
                                 {
@@ -1459,6 +1465,18 @@ impl GrpcOutputUploader {
                                     false
                                 }
                             };
+                            let put_ms = put_started.elapsed().as_millis() as u64;
+                            if size_bytes >= LARGE_PRESIGNED_UPLOAD_LOG_THRESHOLD_BYTES {
+                                tracing::info!(
+                                    %digest,
+                                    raw_size_bytes = size_bytes,
+                                    zst_size,
+                                    compress_ms,
+                                    put_ms,
+                                    put_ok,
+                                    "worker large presigned S3 PUT timing"
+                                );
+                            }
                             drop(temp_path);
                             Ok((
                                 OutputUploadEntry {
@@ -1505,6 +1523,10 @@ impl GrpcOutputUploader {
                     },
                 })
                 .collect();
+            let has_large_confirm = confirm_items
+                .iter()
+                .any(|item| item.raw_size_bytes >= LARGE_PRESIGNED_UPLOAD_LOG_THRESHOLD_BYTES);
+            let confirm_started = has_large_confirm.then(Instant::now);
             let mut confirmed: HashSet<String> = HashSet::with_capacity(uploaded_entries.len());
             for chunk in confirm_items.chunks(MAX_PRESIGNED_RPC_ITEMS) {
                 let mut client = self.cas_pool.next_client();
@@ -1532,6 +1554,14 @@ impl GrpcOutputUploader {
                         );
                     }
                 }
+            }
+            if let Some(started) = confirm_started {
+                let confirm_ms = started.elapsed().as_millis() as u64;
+                tracing::info!(
+                    count = confirm_items.len(),
+                    confirm_ms,
+                    "worker large presigned S3 confirm timing"
+                );
             }
             for entry in uploaded_entries {
                 if confirmed.contains(&entry.digest) {
@@ -3423,6 +3453,37 @@ where
         .map_err(|e| anyhow::anyhow!("S3 pre-signed GET blocking task failed: {e}"))?
 }
 
+/// Opens `path` immediately and returns a streaming `reqwest::Body` that reads
+/// `PRESIGNED_PUT_CHUNK_BYTES` (512 KiB) chunks on a blocking thread with
+/// bounded read-ahead (`PRESIGNED_PUT_READAHEAD_CHUNKS`), avoiding `reqwest`'s
+/// 4 KiB per-read `tokio::fs::File` overhead. Must be called inside a Tokio
+/// runtime (invokes `tokio::task::spawn_blocking` after `File::open` succeeds).
+fn open_presigned_file_body(path: &Path) -> std::io::Result<reqwest::Body> {
+    let mut file = std::fs::File::open(path)?;
+    let (tx, rx) = mpsc::channel::<std::io::Result<Vec<u8>>>(PRESIGNED_PUT_READAHEAD_CHUNKS);
+    tokio::task::spawn_blocking(move || {
+        use std::io::Read as _;
+        loop {
+            let mut buf = vec![0u8; PRESIGNED_PUT_CHUNK_BYTES];
+            match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.truncate(n);
+                    if tx.blocking_send(Ok(buf)).is_err() {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    let _ = tx.blocking_send(Err(e));
+                    break;
+                }
+            }
+        }
+    });
+    Ok(reqwest::Body::wrap_stream(ReceiverStream::new(rx)))
+}
+
 enum PresignedPutSource<'a> {
     Bytes(tonic::codegen::Bytes),
     TempFile { path: &'a Path, size_bytes: u64 },
@@ -3447,10 +3508,9 @@ async fn put_presigned_with_retry(
                 (bytes.len() as u64, reqwest::Body::from(bytes.clone()))
             }
             PresignedPutSource::TempFile { path, size_bytes } => {
-                let file = tokio::fs::File::open(*path).await.map_err(|e| {
-                    format!("{label} failed opening staged S3 PUT temp file: {e}")
-                })?;
-                (*size_bytes, reqwest::Body::from(file))
+                let body = open_presigned_file_body(path)
+                    .map_err(|e| format!("{label} failed opening staged S3 PUT temp file: {e}"))?;
+                (*size_bytes, body)
             }
         };
         match http
@@ -25536,6 +25596,82 @@ mod tests {
             "GET stream error leaked presigned URL credentials: {stream_err_str}"
         );
         trunc_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn open_presigned_file_body_streams_multi_chunk_file_and_fails_on_missing() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let missing_path = tmp.path().join("does-not-exist.zst");
+        let err = open_presigned_file_body(&missing_path)
+            .expect_err("missing path should fail synchronously");
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+
+        let payload_len = (1024 + 256) * 1024;
+        assert!(payload_len > 2 * PRESIGNED_PUT_CHUNK_BYTES);
+        let payload = make_prng_bytes(payload_len, 0x51a7_c0de_2026_1225);
+        let expected_hash = blake3::hash(&payload);
+        let file_path = tmp.path().join("multi-chunk.zst");
+        std::fs::write(&file_path, &payload).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 16 * 1024];
+            let header_end = loop {
+                let n = sock.read(&mut chunk).await.unwrap();
+                assert!(n > 0, "unexpected EOF before HTTP headers");
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let header_text = String::from_utf8_lossy(&buf[..header_end]).to_string();
+            let mut lines = header_text.split("\r\n");
+            let req_line = lines.next().unwrap_or("");
+            assert!(req_line.starts_with("PUT /upload/multi-chunk.zst "));
+            let mut content_length: Option<usize> = None;
+            for line in lines {
+                if let Some((k, v)) = line.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_length = v.trim().parse().ok();
+                }
+            }
+            let content_length = content_length.expect("missing Content-Length header");
+            while buf.len() < header_end + content_length {
+                let n = sock.read(&mut chunk).await.unwrap();
+                assert!(n > 0, "unexpected EOF before Content-Length bytes received");
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            let body = buf[header_end..header_end + content_length].to_vec();
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            (content_length, body)
+        });
+
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = reqwest::Url::parse(&format!("http://{addr}/upload/multi-chunk.zst")).unwrap();
+        put_presigned_with_retry(
+            &http,
+            &url,
+            PresignedPutSource::TempFile {
+                path: &file_path,
+                size_bytes: payload_len as u64,
+            },
+            "multi-chunk test",
+        )
+        .await
+        .expect("put_presigned_with_retry should succeed");
+
+        let (received_len, received_body) = srv.await.unwrap();
+        assert_eq!(received_len, payload_len);
+        assert_eq!(received_body.len(), payload_len);
+        assert_eq!(blake3::hash(&received_body), expected_hash);
     }
 
     fn make_prng_bytes(len: usize, mut state: u64) -> Vec<u8> {
