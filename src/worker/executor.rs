@@ -2160,6 +2160,8 @@ struct DtltoHostStageContext {
 #[derive(Debug, Clone, Default)]
 struct DtltoPhaseTelemetry {
     stage_ms: u64,
+    stage_breakdown: String,
+    stage_breakdown_max_ms: u64,
     thin_link_ms: u64,
     thin_link_backend: String,
     thin_link_stats_tag: String,
@@ -3615,7 +3617,14 @@ async fn handle_dtlto_ipc_connection(
                 ))
             });
 
-            let stage_res: Result<(String, Vec<crate::worker::rlib_unpack::RlibUnpackPinGuard>), String> =
+            let stage_res: Result<
+                (
+                    String,
+                    Vec<crate::worker::rlib_unpack::RlibUnpackPinGuard>,
+                    String,
+                ),
+                String,
+            > =
                 match tokio::time::timeout(remaining_timeout, stage_handle).await {
                     Err(_elapsed) => {
                         cancel.store(true, Ordering::Release);
@@ -3959,7 +3968,7 @@ async fn handle_dtlto_ipc_connection(
                                                 tel.used_mold = used_mold;
                                             }
                                             serialized.push('\n');
-                                            Ok((serialized, staged.pins))
+                                            Ok((serialized, staged.pins, staged.stage_breakdown))
                                         }
                                         Ok(serialized) => {
                                             drop(staged.pins);
@@ -3996,6 +4005,13 @@ async fn handle_dtlto_ipc_connection(
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 tel.stage_ms = tel.stage_ms.saturating_add(wall_ms);
+                if let Ok((_, _, ref sb)) = stage_res
+                    && !sb.is_empty()
+                    && (tel.stage_breakdown.is_empty() || wall_ms >= tel.stage_breakdown_max_ms)
+                {
+                    tel.stage_breakdown = sb.clone();
+                    tel.stage_breakdown_max_ms = wall_ms;
+                }
             }
             tracing::debug!(
                 job_id = %job_id,
@@ -4004,7 +4020,7 @@ async fn handle_dtlto_ipc_connection(
                 "dtlto host StageInputs timing"
             );
             match stage_res {
-                Ok((serialized, pins)) => {
+                Ok((serialized, pins, _stage_breakdown)) => {
                     let _ = tokio::time::timeout(DTLTO_IPC_WRITE_TIMEOUT, async {
                         stream.write_all(serialized.as_bytes()).await?;
                         stream.flush().await?;
@@ -7099,6 +7115,7 @@ fn build_dtlto_job_telemetry(
         && !phase.prelink_hit
         && phase.prelink_miss_reason.is_empty()
         && !phase.used_mold
+        && phase.stage_breakdown.is_empty()
     {
         None
     } else {
@@ -7137,6 +7154,7 @@ fn build_dtlto_job_telemetry(
             fleet_compute_ms: 0,
             slowest_task_ms: 0,
             slowest_bc_name: String::new(),
+            stage_breakdown: phase.stage_breakdown,
         })
     }
 }
@@ -7152,6 +7170,7 @@ fn log_dtlto_worker_telemetry(
             exit_code,
             wall_ms = t.wall_ms,
             stage_ms = t.stage_ms,
+            stage_breakdown = %t.stage_breakdown,
             thin_link_ms = t.thin_link_ms,
             parse_dist_ms = t.parse_dist_ms,
             s3_upload_ms = t.s3_upload_ms,
@@ -25105,5 +25124,13 @@ exit 0
         }
         let t4 = build_dtlto_job_telemetry(0, 0, None, 519, 0, &abort_other_backend).unwrap();
         assert_eq!(t4.prelink_miss_reason, "miss_interface_changed|tl_err:boom");
+
+        let abort_stage_bd = DtltoAbortState::default();
+        {
+            let mut tel = abort_stage_bd.telemetry.lock().unwrap();
+            tel.stage_breakdown = "hits=3,s3=1,spl=2,fb=0,wait=1/42ms".to_string();
+        }
+        let t5 = build_dtlto_job_telemetry(0, 0, None, 0, 0, &abort_stage_bd).unwrap();
+        assert_eq!(t5.stage_breakdown, "hits=3,s3=1,spl=2,fb=0,wait=1/42ms");
     }
 }

@@ -6571,6 +6571,7 @@ impl CoordinatorState {
                         misses = t.misses,
                         wall_ms = t.wall_ms,
                         stage_ms = t.stage_ms,
+                        stage_breakdown = %t.stage_breakdown,
                         thin_link_ms = t.thin_link_ms,
                         parse_dist_ms = t.parse_dist_ms,
                         s3_upload_ms = t.s3_upload_ms,
@@ -15364,6 +15365,7 @@ fn merge_dtlto_job_telemetry(
         local_fallback_jobs,
         fallback_reason,
         stage_ms,
+        stage_breakdown,
         thin_link_ms,
         parse_dist_ms,
         s3_upload_ms,
@@ -15386,6 +15388,7 @@ fn merge_dtlto_job_telemetry(
                 )
             },
             t.stage_ms,
+            scrub_dtlto_ascii_128(&t.stage_breakdown),
             t.thin_link_ms,
             t.parse_dist_ms,
             t.s3_upload_ms,
@@ -15400,6 +15403,7 @@ fn merge_dtlto_job_telemetry(
             0,
             String::new(),
             0,
+            String::new(),
             0,
             0,
             0,
@@ -15418,6 +15422,7 @@ fn merge_dtlto_job_telemetry(
         && local_fallback_jobs == 0
         && fallback_reason.is_empty()
         && stage_ms == 0
+        && stage_breakdown.is_empty()
         && thin_link_ms == 0
         && parse_dist_ms == 0
         && s3_upload_ms == 0
@@ -15453,6 +15458,7 @@ fn merge_dtlto_job_telemetry(
             fleet_compute_ms: coord.fleet_compute_ms,
             slowest_task_ms: coord.slowest_task_ms,
             slowest_bc_name,
+            stage_breakdown,
         })
     }
 }
@@ -32608,6 +32614,7 @@ mod tests {
             fleet_compute_ms: 888,
             slowest_task_ms: 777,
             slowest_bc_name: "spoofed.bc".to_string(),
+            stage_breakdown: "hits=1,s3=2,spl=3,fb=4,wait=5/6ms".to_string(),
         };
         let coord = DtltoCoordTelemetry {
             jobs: 16,
@@ -32659,6 +32666,27 @@ mod tests {
 
         // Completely empty coordinator + None worker drops to None.
         assert!(merge_dtlto_job_telemetry(DtltoCoordTelemetry::default(), None).is_none());
+    }
+
+    #[test]
+    fn merge_dtlto_job_telemetry_preserves_and_scrubs_stage_breakdown() {
+        let dirty = format!(
+            "hits=1,s3=2,spl=3,fb=1,wait=2/15ms,top=lib\x1b[31m\n\t\u{2603}foo.rlib:{}",
+            "x".repeat(160)
+        );
+        let worker_tel = DtltoJobTelemetry {
+            stage_breakdown: dirty,
+            ..Default::default()
+        };
+        let merged = merge_dtlto_job_telemetry(DtltoCoordTelemetry::default(), Some(worker_tel))
+            .expect("non-empty stage_breakdown must not be dropped");
+        assert!(!merged.stage_breakdown.is_empty());
+        assert!(merged.stage_breakdown.len() <= 128);
+        assert!(merged
+            .stage_breakdown
+            .chars()
+            .all(|c| c.is_ascii_graphic() || c == ' '));
+        assert!(merged.stage_breakdown.starts_with("hits=1,s3=2,spl=3,fb=1,wait=2/15ms"));
     }
 
     #[test]

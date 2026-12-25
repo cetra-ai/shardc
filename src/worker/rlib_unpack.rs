@@ -1815,6 +1815,101 @@ pub struct HostStagePathRoots {
     pub real_out_dir_mount: Option<String>,
 }
 
+#[derive(Debug, Default)]
+pub struct StageBreakdownStats {
+    pub local_hits: AtomicUsize,
+    pub s3_split_hits: AtomicUsize,
+    pub local_splits: AtomicUsize,
+    pub fused_fallbacks: AtomicUsize,
+    pub inflight_waits: AtomicUsize,
+    pub inflight_wait_ms: AtomicU64,
+    pub slowest_rlib: Mutex<Option<(String, u64, usize)>>,
+}
+
+impl StageBreakdownStats {
+    pub fn record_rlib_timing(&self, rlib_path: &Path, elapsed_ms: u64, max_split_ways: usize) {
+        if elapsed_ms == 0 {
+            return;
+        }
+        let raw_name = rlib_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("rlib");
+        let mut guard = self.slowest_rlib.lock().unwrap_or_else(|e| e.into_inner());
+        let replace = match guard.as_ref() {
+            None => true,
+            Some((_, prev_ms, prev_ways)) => {
+                elapsed_ms > *prev_ms || (elapsed_ms == *prev_ms && max_split_ways > *prev_ways)
+            }
+        };
+        if replace {
+            *guard = Some((raw_name.to_string(), elapsed_ms, max_split_ways));
+        }
+    }
+
+    pub fn format_compact(&self) -> String {
+        let local_hits = self.local_hits.load(Ordering::Relaxed);
+        let s3_split_hits = self.s3_split_hits.load(Ordering::Relaxed);
+        let local_splits = self.local_splits.load(Ordering::Relaxed);
+        let fused_fallbacks = self.fused_fallbacks.load(Ordering::Relaxed);
+        let inflight_waits = self.inflight_waits.load(Ordering::Relaxed);
+        let inflight_wait_ms = self.inflight_wait_ms.load(Ordering::Relaxed);
+
+        let mut out = format!(
+            "hits={local_hits},s3={s3_split_hits},spl={local_splits},fb={fused_fallbacks},wait={inflight_waits}/{inflight_wait_ms}ms"
+        );
+
+        let slowest = self
+            .slowest_rlib
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some((raw_name, top_ms, top_ways)) = slowest
+            && top_ms > 0
+        {
+            let base = raw_name.rsplit(['/', '\\']).next().unwrap_or(&raw_name);
+            let mut top_name: String = base
+                .chars()
+                .filter(|c| c.is_ascii_graphic())
+                .take(32)
+                .collect();
+            if top_name.is_empty() {
+                top_name = "rlib".to_string();
+            }
+            out.push_str(&format!(",top={top_name}:{top_ms}ms(w{top_ways})"));
+        }
+
+        if out.len() > 128 {
+            out.truncate(128);
+        }
+        out
+    }
+}
+
+struct InFlightWaitTimer<'a> {
+    stats: Option<&'a StageBreakdownStats>,
+    started: Instant,
+}
+
+impl<'a> InFlightWaitTimer<'a> {
+    fn start(stats: Option<&'a StageBreakdownStats>) -> Self {
+        Self {
+            stats,
+            started: Instant::now(),
+        }
+    }
+}
+
+impl Drop for InFlightWaitTimer<'_> {
+    fn drop(&mut self) {
+        if let Some(s) = self.stats {
+            let elapsed_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            s.inflight_waits.fetch_add(1, Ordering::Relaxed);
+            s.inflight_wait_ms.fetch_add(elapsed_ms, Ordering::Relaxed);
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct HostStageOutcome {
     pub outcome: UnpackRlibsOutcome,
@@ -1823,6 +1918,7 @@ pub struct HostStageOutcome {
     pub cache_misses: usize,
     pub pure_native_hits: usize,
     pub staged_bc_digests: HashMap<String, (String, u64)>,
+    pub stage_breakdown: String,
 }
 
 fn open_nonblocking_regular_file(host_path: &Path) -> Result<(File, fs::Metadata), UnpackRlibsError> {
@@ -2518,6 +2614,7 @@ pub(crate) fn try_split_giant_bitcode_member(
         opt_pool,
         cancel,
         None,
+        None,
     )
 }
 
@@ -2533,6 +2630,7 @@ fn try_split_giant_bitcode_member_with_slot(
     opt_pool: &Arc<OptPermitPool>,
     cancel: &AtomicBool,
     in_flight_slot: Option<&InFlightUnpackSlot>,
+    stats: Option<&StageBreakdownStats>,
 ) -> Result<Option<Vec<CachedRlibMember>>, UnpackRlibsError> {
     if split_ways < 2 {
         return Ok(None);
@@ -2570,9 +2668,18 @@ fn try_split_giant_bitcode_member_with_slot(
             cancel,
             in_flight_slot,
         )? {
-            FusedSplitOutcome::Succeeded(members) => return Ok(Some(members)),
+            FusedSplitOutcome::Succeeded(members) => {
+                if let Some(s) = stats {
+                    s.local_splits.fetch_add(1, Ordering::Relaxed);
+                }
+                return Ok(Some(members));
+            }
             FusedSplitOutcome::FailOpenUnsplit => return Ok(None),
-            FusedSplitOutcome::FallbackToThreeTool => {}
+            FusedSplitOutcome::FallbackToThreeTool => {
+                if let Some(s) = stats {
+                    s.fused_fallbacks.fetch_add(1, Ordering::Relaxed);
+                }
+            }
         }
     }
 
@@ -2909,6 +3016,10 @@ fn try_split_giant_bitcode_member_with_slot(
         );
         cleanup_split_artifacts(temp_dir, member_idx, split_ways);
         return Ok(None);
+    }
+
+    if let Some(s) = stats {
+        s.local_splits.fetch_add(1, Ordering::Relaxed);
     }
 
     Ok(Some(members))
@@ -3490,6 +3601,7 @@ impl RlibUnpackCache {
         key: &RlibUnpackCacheKey,
         cancel: &AtomicBool,
         is_foreground: bool,
+        stats: Option<&StageBreakdownStats>,
     ) -> Result<Option<InFlightLeaderGuard<'_>>, UnpackRlibsError> {
         if cancel.load(Ordering::Acquire) {
             return Err(UnpackRlibsError::Fallback(
@@ -3510,6 +3622,7 @@ impl RlibUnpackCache {
                 }));
             }
         };
+        let _wait_timer = InFlightWaitTimer::start(stats);
         if is_foreground {
             wait_slot.request_foreground_boost();
         }
@@ -3536,6 +3649,7 @@ impl RlibUnpackCache {
         key: &RlibUnpackCacheKey,
         cancel: &AtomicBool,
         is_foreground: bool,
+        stats: Option<&StageBreakdownStats>,
     ) -> Result<bool, UnpackRlibsError> {
         if cancel.load(Ordering::Acquire) {
             return Err(UnpackRlibsError::Fallback(
@@ -3549,6 +3663,7 @@ impl RlibUnpackCache {
         let Some(wait_slot) = wait_slot else {
             return Ok(false);
         };
+        let _wait_timer = InFlightWaitTimer::start(stats);
         if is_foreground {
             wait_slot.request_foreground_boost();
         }
@@ -3634,6 +3749,32 @@ impl RlibUnpackCache {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn get_or_unpack_and_pin_with_split_and_remote_stats(
+        self: &Arc<Self>,
+        rlib_host_path: &Path,
+        key: &RlibUnpackCacheKey,
+        max_rlib_extract_bytes: u64,
+        split_tools: Option<&crate::worker::clang::LlvmSplitTools>,
+        remote_fetcher: Option<&dyn RlibSplitRemoteFetcher>,
+        split_publisher: Option<&Arc<dyn RlibSplitPublisher>>,
+        cancel: &AtomicBool,
+        stats: Option<&StageBreakdownStats>,
+    ) -> Result<(PathBuf, CachedRlibManifest, RlibUnpackPinGuard, bool), UnpackRlibsError> {
+        self.get_or_unpack_and_pin_inner_with_priority(
+            rlib_host_path,
+            key,
+            max_rlib_extract_bytes,
+            split_tools,
+            GIANT_BITCODE_SPLIT_THRESHOLD_BYTES,
+            remote_fetcher,
+            split_publisher,
+            cancel,
+            true,
+            stats,
+        )
+    }
+
     /// Internal seam allowing unit tests to exercise splitting with a small threshold (e.g. 16 bytes)
     /// without allocating a 48 MiB `.rlib` fixture.
     #[allow(clippy::too_many_arguments)]
@@ -3658,6 +3799,7 @@ impl RlibUnpackCache {
             split_publisher,
             cancel,
             true,
+            None,
         )
     }
 
@@ -3673,6 +3815,49 @@ impl RlibUnpackCache {
         split_publisher: Option<&Arc<dyn RlibSplitPublisher>>,
         cancel: &AtomicBool,
         is_foreground: bool,
+        stats: Option<&StageBreakdownStats>,
+    ) -> Result<(PathBuf, CachedRlibManifest, RlibUnpackPinGuard, bool), UnpackRlibsError> {
+        let rlib_started = Instant::now();
+        let res = self.get_or_unpack_and_pin_inner_with_priority_impl(
+            rlib_host_path,
+            key,
+            max_rlib_extract_bytes,
+            split_tools,
+            split_threshold_bytes,
+            remote_fetcher,
+            split_publisher,
+            cancel,
+            is_foreground,
+            stats,
+        );
+        if let Ok((_, ref manifest, _, _)) = res
+            && let Some(s) = stats
+        {
+            let elapsed_ms = u64::try_from(rlib_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let max_ways = manifest
+                .split_members
+                .iter()
+                .map(|m| m.slices.len())
+                .max()
+                .unwrap_or(0);
+            s.record_rlib_timing(rlib_host_path, elapsed_ms, max_ways);
+        }
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn get_or_unpack_and_pin_inner_with_priority_impl(
+        self: &Arc<Self>,
+        rlib_host_path: &Path,
+        key: &RlibUnpackCacheKey,
+        max_rlib_extract_bytes: u64,
+        split_tools: Option<&crate::worker::clang::LlvmSplitTools>,
+        split_threshold_bytes: u64,
+        remote_fetcher: Option<&dyn RlibSplitRemoteFetcher>,
+        split_publisher: Option<&Arc<dyn RlibSplitPublisher>>,
+        cancel: &AtomicBool,
+        is_foreground: bool,
+        stats: Option<&StageBreakdownStats>,
     ) -> Result<(PathBuf, CachedRlibManifest, RlibUnpackPinGuard, bool), UnpackRlibsError> {
         if cancel.load(Ordering::Acquire) {
             return Err(UnpackRlibsError::Fallback(
@@ -3690,7 +3875,7 @@ impl RlibUnpackCache {
             if let Some((dir, manifest, pin)) = self.get_and_pin(key)? {
                 return Ok((dir, manifest, pin, true));
             }
-            match self.acquire_in_flight_or_wait(key, cancel, is_foreground)? {
+            match self.acquire_in_flight_or_wait(key, cancel, is_foreground, stats)? {
                 Some(guard) => {
                     if let Some((dir, manifest, pin)) = self.get_and_pin(key)? {
                         return Ok((dir, manifest, pin, true));
@@ -3727,7 +3912,7 @@ impl RlibUnpackCache {
                 drop(leader_guard);
                 return Ok((dir, manifest, pin, true));
             }
-            let _ = self.wait_if_in_flight(&raw_only_key, cancel, is_foreground)?;
+            let _ = self.wait_if_in_flight(&raw_only_key, cancel, is_foreground, stats)?;
             if let Some((dir, manifest, pin)) = self.get_and_pin(&raw_only_key)?
                 && !manifest.has_embedded_llvmbc
             {
@@ -3943,6 +4128,12 @@ impl RlibUnpackCache {
                                                                 remote_split_meta,
                                                             ),
                                                         );
+                                                    }
+                                                    if !remote_covered.is_empty()
+                                                        && let Some(s) = stats
+                                                    {
+                                                        s.s3_split_hits
+                                                            .fetch_add(1, Ordering::Relaxed);
                                                     }
                                                 }
                                             }
@@ -4338,6 +4529,7 @@ impl RlibUnpackCache {
                                     &self.opt_pool,
                                     cancel,
                                     Some(leader_slot),
+                                    stats,
                                 );
                                 *results_slots[slot_idx]
                                     .lock()
@@ -4844,6 +5036,7 @@ impl ProactiveRlibPrewarmer {
                         None,
                         &cancel,
                         false,
+                        None,
                     );
                     let elapsed_ms = started.elapsed().as_millis();
                     match res {
@@ -5332,6 +5525,7 @@ pub fn stage_dtlto_inputs_with_cache_and_remote(
     let mut cache_hits: usize = 0;
     let mut cache_misses: usize = 0;
     let mut pure_native_hits: usize = 0;
+    let stats = StageBreakdownStats::default();
 
     let split_llvm_major = split_tools.map_or(0, |t| t.llvm_major);
     let split_uniquified = split_tools.is_some_and(|t| t.supports_uniquified_split());
@@ -5440,6 +5634,7 @@ pub fn stage_dtlto_inputs_with_cache_and_remote(
                 let next_idx = &next_idx;
                 let prewarmed_out = &prewarmed_out;
                 let pins_out = &pins_out;
+                let stats_ref = &stats;
                 s.spawn(move || {
                     while !local_stop.load(Ordering::Acquire) && !cancel.load(Ordering::Acquire) {
                         let idx = next_idx.fetch_add(1, Ordering::Relaxed);
@@ -5457,7 +5652,7 @@ pub fn stage_dtlto_inputs_with_cache_and_remote(
                         } else {
                             None
                         };
-                        match cache.get_or_unpack_and_pin_with_split_and_remote(
+                        match cache.get_or_unpack_and_pin_with_split_and_remote_stats(
                             host_path,
                             key,
                             max_staged_bytes,
@@ -5465,6 +5660,7 @@ pub fn stage_dtlto_inputs_with_cache_and_remote(
                             fetcher_ref,
                             publisher_ref,
                             cancel,
+                            Some(stats_ref),
                         ) {
                             Ok((entry_dir, manifest, pin, cache_hit)) => {
                                 prewarmed_out
@@ -5541,7 +5737,7 @@ pub fn stage_dtlto_inputs_with_cache_and_remote(
                         )
                     } else {
                         let (entry_dir, manifest, pin, cache_hit) = cache
-                            .get_or_unpack_and_pin_with_split_and_remote(
+                            .get_or_unpack_and_pin_with_split_and_remote_stats(
                                 &host_path,
                                 &key,
                                 max_staged_bytes,
@@ -5557,6 +5753,7 @@ pub fn stage_dtlto_inputs_with_cache_and_remote(
                                     None
                                 },
                                 cancel,
+                                Some(&stats),
                             )?;
                         pins.push(pin);
                         (
@@ -5592,7 +5789,7 @@ pub fn stage_dtlto_inputs_with_cache_and_remote(
                                 split_uniquified,
                             };
                             let (entry_dir, manifest, pin, cache_hit) = cache
-                                .get_or_unpack_and_pin_with_split_and_remote(
+                                .get_or_unpack_and_pin_with_split_and_remote_stats(
                                     &host_path,
                                     &key,
                                     max_staged_bytes,
@@ -5608,6 +5805,7 @@ pub fn stage_dtlto_inputs_with_cache_and_remote(
                                         None
                                     },
                                     cancel,
+                                    Some(&stats),
                                 )?;
                             pins.push(pin);
                             (
@@ -5627,6 +5825,7 @@ pub fn stage_dtlto_inputs_with_cache_and_remote(
                                     root_dir.join(&rel_path).display()
                                 ))
                             })?;
+                            let writable_started = Instant::now();
                             unpack_single_rlib_direct(
                                 file,
                                 arg,
@@ -5648,6 +5847,10 @@ pub fn stage_dtlto_inputs_with_cache_and_remote(
                                 &mut rewritten_args,
                                 Some(cancel),
                             )?;
+                            let writable_ms =
+                                u64::try_from(writable_started.elapsed().as_millis())
+                                    .unwrap_or(u64::MAX);
+                            stats.record_rlib_timing(&root_dir.join(&rel_path), writable_ms, 0);
                             i += 1;
                             continue;
                         }
@@ -5670,6 +5873,7 @@ pub fn stage_dtlto_inputs_with_cache_and_remote(
                 continue;
             }
 
+            let stage_member_started = Instant::now();
             stage_cached_rlib_manifest_members(
                 entry_dir,
                 manifest,
@@ -5690,6 +5894,15 @@ pub fn stage_dtlto_inputs_with_cache_and_remote(
                 &mut rewritten_args,
                 cancel,
             )?;
+            let stage_member_ms =
+                u64::try_from(stage_member_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let max_ways = manifest
+                .split_members
+                .iter()
+                .map(|m| m.slices.len())
+                .max()
+                .unwrap_or(0);
+            stats.record_rlib_timing(&host_path, stage_member_ms, max_ways);
             i += 1;
             continue;
         }
@@ -5757,6 +5970,8 @@ pub fn stage_dtlto_inputs_with_cache_and_remote(
     }
 
     cache.flush_host_file_digests();
+    stats.local_hits.store(cache_hits, Ordering::Relaxed);
+    let stage_breakdown = stats.format_compact();
 
     Ok(HostStageOutcome {
         outcome: UnpackRlibsOutcome {
@@ -5770,6 +5985,7 @@ pub fn stage_dtlto_inputs_with_cache_and_remote(
         cache_misses,
         pure_native_hits,
         staged_bc_digests,
+        stage_breakdown,
     })
 }
 
@@ -5787,6 +6003,7 @@ fn resolve_single_local_rlib(
     cache: &Arc<RlibUnpackCache>,
     cancel: &AtomicBool,
     split_tools: Option<&crate::worker::clang::LlvmSplitTools>,
+    stats: &StageBreakdownStats,
 ) -> Result<ResolvedLocalRlib, UnpackRlibsError> {
     let canon_key = fs::canonicalize(abs_path).unwrap_or_else(|_| abs_path.to_path_buf());
     let rlib_digest = match precomputed_rlib_digests
@@ -5802,13 +6019,17 @@ fn resolve_single_local_rlib(
         split_llvm_major: split_tools.map_or(0, |t| t.llvm_major),
         split_uniquified: split_tools.is_some_and(|t| t.supports_uniquified_split()),
     };
-    let (entry_dir, manifest, pin, cache_hit) = cache.get_or_unpack_and_pin_with_split(
-        abs_path,
-        &key,
-        max_staged_bytes,
-        split_tools,
-        cancel,
-    )?;
+    let (entry_dir, manifest, pin, cache_hit) = cache
+        .get_or_unpack_and_pin_with_split_and_remote_stats(
+            abs_path,
+            &key,
+            max_staged_bytes,
+            split_tools,
+            None,
+            None,
+            cancel,
+            Some(stats),
+        )?;
     Ok(ResolvedLocalRlib {
         entry_dir,
         manifest,
@@ -5866,6 +6087,7 @@ pub fn stage_local_dtlto_inputs_with_cache(
         scan_i += 1;
     }
 
+    let stats = StageBreakdownStats::default();
     let mut resolved_rlibs: HashMap<PathBuf, ResolvedLocalRlib> =
         HashMap::with_capacity(unique_rlibs.len());
     if unique_rlibs.len() > 1 {
@@ -5881,6 +6103,7 @@ pub fn stage_local_dtlto_inputs_with_cache(
 
         std::thread::scope(|s| {
             for _ in 0..num_workers {
+                let stats_ref = &stats;
                 s.spawn(|| {
                     loop {
                         if local_abort.load(Ordering::Acquire) {
@@ -5901,6 +6124,7 @@ pub fn stage_local_dtlto_inputs_with_cache(
                             cache,
                             cancel,
                             split_tools,
+                            stats_ref,
                         );
                         if res.is_err() {
                             local_abort.store(true, Ordering::Release);
@@ -5944,6 +6168,7 @@ pub fn stage_local_dtlto_inputs_with_cache(
     let mut cache_hits: usize = 0;
     let mut cache_misses: usize = 0;
     let mut pure_native_hits: usize = 0;
+    let stats = StageBreakdownStats::default();
 
     let mut i = 0;
     while i < lld_args.len() {
@@ -5980,6 +6205,7 @@ pub fn stage_local_dtlto_inputs_with_cache(
                     cache,
                     cancel,
                     split_tools,
+                    &stats,
                 )?;
                 resolved_rlibs.insert(abs_path.clone(), resolved);
             }
@@ -6010,6 +6236,7 @@ pub fn stage_local_dtlto_inputs_with_cache(
                 continue;
             }
 
+            let stage_member_started = Instant::now();
             stage_cached_rlib_manifest_members(
                 &resolved.entry_dir,
                 &resolved.manifest,
@@ -6030,6 +6257,16 @@ pub fn stage_local_dtlto_inputs_with_cache(
                 &mut rewritten_args,
                 cancel,
             )?;
+            let stage_member_ms =
+                u64::try_from(stage_member_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let max_ways = resolved
+                .manifest
+                .split_members
+                .iter()
+                .map(|m| m.slices.len())
+                .max()
+                .unwrap_or(0);
+            stats.record_rlib_timing(&abs_path, stage_member_ms, max_ways);
             i += 1;
             continue;
         }
@@ -6069,6 +6306,8 @@ pub fn stage_local_dtlto_inputs_with_cache(
     }
 
     cache.flush_host_file_digests();
+    stats.local_hits.store(cache_hits, Ordering::Relaxed);
+    let stage_breakdown = stats.format_compact();
 
     Ok(HostStageOutcome {
         outcome: UnpackRlibsOutcome {
@@ -6082,6 +6321,7 @@ pub fn stage_local_dtlto_inputs_with_cache(
         cache_misses,
         pure_native_hits,
         staged_bc_digests,
+        stage_breakdown,
     })
 }
 
@@ -8021,7 +8261,7 @@ cat "$in" > "$out"
 
         let leader_cancel = AtomicBool::new(false);
         let leader_guard = cache
-            .acquire_in_flight_or_wait(&key, &leader_cancel, true)
+            .acquire_in_flight_or_wait(&key, &leader_cancel, true, None)
             .unwrap()
             .expect("leader must acquire in-flight slot");
 
@@ -8084,7 +8324,7 @@ cat "$in" > "$out"
 
         // 2. Blocked waiter wakes when leader drops without committing, acquires leadership, and succeeds.
         let leader_guard = cache
-            .acquire_in_flight_or_wait(&key, &cancel, true)
+            .acquire_in_flight_or_wait(&key, &cancel, true, None)
             .unwrap()
             .expect("leader must acquire in-flight slot");
         let cache_c = Arc::clone(&cache);
@@ -8608,7 +8848,7 @@ cat "$in" > "$out"
 
         let leader_cancel = AtomicBool::new(false);
         let leader_guard = cache
-            .acquire_in_flight_or_wait(&key1, &leader_cancel, true)
+            .acquire_in_flight_or_wait(&key1, &leader_cancel, true, None)
             .unwrap()
             .expect("leader must acquire in-flight slot");
         assert!(
@@ -10027,6 +10267,10 @@ cat "$in" > "$out"
             Some(&link_publisher_dyn),
         )
         .expect("link-leader miss must unpack, locally split, and publish");
+        assert!(!outcome.stage_breakdown.is_empty());
+        assert!(outcome.stage_breakdown.len() <= 128);
+        assert!(outcome.stage_breakdown.is_ascii());
+        assert!(outcome.stage_breakdown.contains("spl=1"));
 
         {
             let published = link_publisher.published.lock().unwrap();
@@ -10043,6 +10287,39 @@ cat "$in" > "$out"
         );
         link_publisher.published.lock().unwrap().clear();
         assert_eq!(cache2.inner.lock().unwrap().entries[&key_link].pin_count, 0);
+    }
+
+    #[test]
+    fn proactive_prewarm_stage_breakdown_formats_counters_and_bounds_ascii() {
+        let stats = StageBreakdownStats::default();
+        stats.local_hits.store(4, Ordering::Relaxed);
+        stats.s3_split_hits.store(2, Ordering::Relaxed);
+        stats.local_splits.store(1, Ordering::Relaxed);
+        stats.fused_fallbacks.store(1, Ordering::Relaxed);
+        stats.inflight_waits.store(3, Ordering::Relaxed);
+        stats.inflight_wait_ms.store(75, Ordering::Relaxed);
+
+        let zero_only = stats.format_compact();
+        assert_eq!(zero_only, "hits=4,s3=2,spl=1,fb=1,wait=3/75ms");
+
+        stats.record_rlib_timing(
+            Path::new("/tmp/deps/libvery_long_crate_name_with_non_ascii_\u{2603}_suffix-1234567890.rlib"),
+            1234,
+            8,
+        );
+        let with_top = stats.format_compact();
+        assert!(with_top.len() <= 128);
+        assert!(with_top.is_ascii());
+        assert!(with_top.starts_with("hits=4,s3=2,spl=1,fb=1,wait=3/75ms,top="));
+        assert!(with_top.ends_with(":1234ms(w8)"));
+        let top_part = with_top
+            .split(",top=")
+            .nth(1)
+            .unwrap()
+            .split(':')
+            .next()
+            .unwrap();
+        assert!(top_part.len() <= 32);
     }
 
     #[test]
