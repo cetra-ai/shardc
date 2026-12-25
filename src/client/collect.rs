@@ -1298,6 +1298,48 @@ fn native_dir_entry_allowed(
     is_archive_ext || is_verbatim || is_cli_ref
 }
 
+/// Returns `true` when `dir` is a transitive `-L native=<other_crate_out_dir>` search path
+/// propagated by Cargo to a non-linking `lib`/`rlib` crate that does not request any native
+/// libraries on its CLI (`-l ...`, verbatim static files, or `-C link-arg=` file refs) and
+/// does not own `dir` under its own `OUT_DIR`.
+///
+/// Skipping these unused archives prevents hashing/uploading transitive static libraries
+/// into pure-Rust `.rlib` action keys (and ensures Run 1A speculative `build.rs` builds and
+/// Run 1D cached `build.rs` builds produce identical `input_manifest`s for downstream crates).
+fn can_skip_transitive_native_search_dir(
+    dir: &SearchDir,
+    classified: &ClassifiedRemote,
+    out_dir_env_norm: Option<&Path>,
+    out_dir_hygiene: bool,
+) -> bool {
+    if !out_dir_hygiene {
+        return false;
+    }
+    if classified.remote_link_kind != crate::client::classify::RemoteLinkKind::None {
+        return false;
+    }
+    if !classified.cli_native_libs.is_empty() || !classified.verbatim_static_files.is_empty() {
+        return false;
+    }
+    if !extract_native_dir_cli_referenced_files(dir, classified).is_empty() {
+        return false;
+    }
+    if let Some(own_out_dir) = out_dir_env_norm {
+        let dir_norm = lexical_normalize(&dir.path);
+        if dir_norm.starts_with(own_out_dir) {
+            return false;
+        }
+        if let (Ok(dir_c), Ok(out_c)) = (
+            crate::platform::canonicalize_clean(&dir.path),
+            crate::platform::canonicalize_clean(own_out_dir),
+        ) && dir_c.starts_with(&out_c)
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// Collects and sorts all allowed regular files in `dir` for deterministic emission.
 /// Returns `Ok(Vec::new())` if `dir` does not exist on disk.
 fn collect_allowed_native_dir_entries(
@@ -1691,6 +1733,14 @@ pub fn try_collect_cargo_inputs_with_options(
         .or_else(|| crate::toolchain::native_host_default_target_triple())
         .unwrap_or("");
     for dir in &classified.native_search_dirs {
+        if can_skip_transitive_native_search_dir(
+            dir,
+            classified,
+            out_dir_env_norm.as_deref(),
+            options.out_dir_hygiene,
+        ) {
+            continue;
+        }
         let dir_entries =
             collect_allowed_native_dir_entries(dir, classified, options.out_dir_hygiene)?;
         if dir_entries.is_empty() {
@@ -2016,6 +2066,14 @@ pub async fn try_collect_cargo_inputs_with_daemon_options(
         .or_else(|| crate::toolchain::native_host_default_target_triple())
         .unwrap_or("");
     for dir in &classified.native_search_dirs {
+        if can_skip_transitive_native_search_dir(
+            dir,
+            classified,
+            out_dir_env_norm.as_deref(),
+            options.out_dir_hygiene,
+        ) {
+            continue;
+        }
         let dir_entries =
             collect_allowed_native_dir_entries(dir, classified, options.out_dir_hygiene)?;
         if dir_entries.is_empty() {
