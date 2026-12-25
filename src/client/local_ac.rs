@@ -108,6 +108,16 @@ CREATE TABLE IF NOT EXISTS local_bs_results (
 
 CREATE INDEX IF NOT EXISTS idx_local_bs_results_lru
     ON local_bs_results(last_accessed_ns);
+
+CREATE TABLE IF NOT EXISTS local_bs_hints (
+    hint_key TEXT PRIMARY KEY,
+    hint_json BLOB NOT NULL,
+    entry_bytes INTEGER NOT NULL,
+    last_accessed_ns INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_local_bs_hints_lru
+    ON local_bs_hints(last_accessed_ns);
 ";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -318,6 +328,8 @@ impl LocalActionCache {
                  SELECT COALESCE(MAX(last_accessed_ns), 0) AS ts FROM local_bs_manifests
                  UNION ALL
                  SELECT COALESCE(MAX(last_accessed_ns), 0) AS ts FROM local_bs_results
+                 UNION ALL
+                 SELECT COALESCE(MAX(last_accessed_ns), 0) AS ts FROM local_bs_hints
              )",
             [],
             |row| row.get(0),
@@ -1358,6 +1370,208 @@ impl LocalActionCache {
              WHERE coordinator_url = ?1 AND tenant_scope = ?2 AND concrete_key = ?3",
             params![coordinator_url, tenant_scope, concrete_key],
         )?;
+        Ok(())
+    }
+
+    fn evict_bs_hints_in_tx(tx: &Transaction<'_>) -> anyhow::Result<()> {
+        let count: i64 =
+            tx.query_row("SELECT COUNT(*) FROM local_bs_hints", [], |r| r.get(0))?;
+        let mut count_u64 = u64::try_from(count).unwrap_or(0);
+        while count_u64 > crate::client::build_script_hints::MAX_LOCAL_BS_HINTS_ROWS {
+            let victim: Option<String> = tx
+                .query_row(
+                    "SELECT hint_key FROM local_bs_hints
+                     ORDER BY last_accessed_ns ASC
+                     LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(hint_key) = victim else {
+                break;
+            };
+            let deleted = tx.execute(
+                "DELETE FROM local_bs_hints WHERE hint_key = ?1",
+                params![hint_key],
+            )?;
+            if deleted == 0 {
+                break;
+            }
+            count_u64 = count_u64.saturating_sub(1);
+        }
+        Ok(())
+    }
+
+    /// Returns a stored `BuildScriptHintRecord` for `hint_key`, updating `last_accessed_ns`
+    /// on hit and self-healing (deleting the row) if `hint_json` is corrupt.
+    pub fn get_build_script_hint(
+        &self,
+        hint_key: &str,
+    ) -> anyhow::Result<Option<crate::client::build_script_hints::BuildScriptHintRecord>> {
+        if self.max_entries == 0 || self.max_bytes == 0 {
+            return Ok(None);
+        }
+        let mut inner = self
+            .inner
+            .lock()
+            .expect("local action cache mutex poisoned");
+        let row: Option<Vec<u8>> = inner
+            .conn
+            .query_row(
+                "SELECT hint_json FROM local_bs_hints WHERE hint_key = ?1",
+                params![hint_key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(hint_json) = row else {
+            return Ok(None);
+        };
+        match serde_json::from_slice::<crate::client::build_script_hints::BuildScriptHintRecord>(
+            &hint_json,
+        ) {
+            Ok(record) => {
+                let ts = inner.next_ts_ns();
+                inner.conn.execute(
+                    "UPDATE local_bs_hints SET last_accessed_ns = ?1 WHERE hint_key = ?2",
+                    params![ts, hint_key],
+                )?;
+                Ok(Some(record))
+            }
+            Err(_) => {
+                let _ = inner.conn.execute(
+                    "DELETE FROM local_bs_hints WHERE hint_key = ?1",
+                    params![hint_key],
+                );
+                Ok(None)
+            }
+        }
+    }
+
+    /// Upserts `hint` under `hint_key`, preserving `poisoned = true` if an existing valid
+    /// record is already poisoned, and enforces the `MAX_LOCAL_BS_HINTS_ROWS` cap.
+    pub fn put_build_script_hint(
+        &self,
+        hint_key: &str,
+        hint: &crate::client::build_script_hints::BuildScriptHintRecord,
+    ) -> anyhow::Result<()> {
+        if self.max_entries == 0 || self.max_bytes == 0 {
+            return Ok(());
+        }
+        let initial_json = serde_json::to_vec(hint)?;
+        if initial_json.len() > crate::client::build_script_hints::MAX_LOCAL_BS_HINT_BYTES {
+            anyhow::bail!(
+                "build-script hint_json ({} bytes) exceeds MAX_LOCAL_BS_HINT_BYTES ({})",
+                initial_json.len(),
+                crate::client::build_script_hints::MAX_LOCAL_BS_HINT_BYTES
+            );
+        }
+
+        let mut inner = self
+            .inner
+            .lock()
+            .expect("local action cache mutex poisoned");
+        let ts = inner.next_ts_ns();
+        let tx = inner.conn.transaction()?;
+
+        let existing_raw: Option<Vec<u8>> = tx
+            .query_row(
+                "SELECT hint_json FROM local_bs_hints WHERE hint_key = ?1",
+                params![hint_key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let existing_poisoned = existing_raw
+            .as_deref()
+            .and_then(|bytes| {
+                serde_json::from_slice::<crate::client::build_script_hints::BuildScriptHintRecord>(
+                    bytes,
+                )
+                .ok()
+            })
+            .is_some_and(|rec| rec.poisoned);
+
+        let hint_json = if existing_poisoned && !hint.poisoned {
+            let mut updated = hint.clone();
+            updated.poisoned = true;
+            let bytes = serde_json::to_vec(&updated)?;
+            if bytes.len() > crate::client::build_script_hints::MAX_LOCAL_BS_HINT_BYTES {
+                anyhow::bail!(
+                    "build-script hint_json ({} bytes) exceeds MAX_LOCAL_BS_HINT_BYTES ({})",
+                    bytes.len(),
+                    crate::client::build_script_hints::MAX_LOCAL_BS_HINT_BYTES
+                );
+            }
+            bytes
+        } else {
+            initial_json
+        };
+        let entry_bytes = i64::try_from(hint_json.len()).unwrap_or(i64::MAX);
+
+        tx.execute(
+            "INSERT INTO local_bs_hints (hint_key, hint_json, entry_bytes, last_accessed_ns)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(hint_key) DO UPDATE SET
+                 hint_json = excluded.hint_json,
+                 entry_bytes = excluded.entry_bytes,
+                 last_accessed_ns = excluded.last_accessed_ns",
+            params![hint_key, hint_json, entry_bytes, ts],
+        )?;
+        Self::evict_bs_hints_in_tx(&tx)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Marks `hint_key` as poisoned (updating an existing valid row or inserting a minimal
+    /// poisoned tombstone if missing or corrupt).
+    pub fn poison_build_script_hint(&self, hint_key: &str) -> anyhow::Result<()> {
+        if self.max_entries == 0 || self.max_bytes == 0 {
+            return Ok(());
+        }
+        let mut inner = self
+            .inner
+            .lock()
+            .expect("local action cache mutex poisoned");
+        let ts = inner.next_ts_ns();
+        let tx = inner.conn.transaction()?;
+
+        let existing_raw: Option<Vec<u8>> = tx
+            .query_row(
+                "SELECT hint_json FROM local_bs_hints WHERE hint_key = ?1",
+                params![hint_key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let record = match existing_raw.as_deref().and_then(|bytes| {
+            serde_json::from_slice::<crate::client::build_script_hints::BuildScriptHintRecord>(
+                bytes,
+            )
+            .ok()
+        }) {
+            Some(mut rec) => {
+                rec.poisoned = true;
+                rec
+            }
+            None => crate::client::build_script_hints::BuildScriptHintRecord {
+                canonical_directives: Vec::new(),
+                observed_duration_ms: 0,
+                has_rs_files_in_out_dir: true,
+                poisoned: true,
+            },
+        };
+
+        let hint_json = serde_json::to_vec(&record)?;
+        let entry_bytes = i64::try_from(hint_json.len()).unwrap_or(i64::MAX);
+        tx.execute(
+            "INSERT INTO local_bs_hints (hint_key, hint_json, entry_bytes, last_accessed_ns)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(hint_key) DO UPDATE SET
+                 hint_json = excluded.hint_json,
+                 entry_bytes = excluded.entry_bytes,
+                 last_accessed_ns = excluded.last_accessed_ns",
+            params![hint_key, hint_json, entry_bytes, ts],
+        )?;
+        Self::evict_bs_hints_in_tx(&tx)?;
+        tx.commit()?;
         Ok(())
     }
 }
@@ -2694,5 +2908,127 @@ mod tests {
             .query_row("PRAGMA synchronous;", [], |row| row.get(0))
             .unwrap();
         assert_eq!(sync_mode, 0);
+    }
+
+    #[test]
+    fn local_bs_hints_roundtrip_poison_preservation_and_survives_epoch_reconcile() {
+        use crate::client::build_script_hints::{BuildScriptHintRecord, MAX_LOCAL_BS_HINT_BYTES};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("local_ac.db");
+        let cache = LocalActionCache::open(&db_path, 100, 10 * 1024 * 1024).unwrap();
+
+        let coord = "http://coord.example:50051";
+        let scope = "tenant-a";
+        cache.set_scope_meta(coord, scope, "e1", 1024).unwrap();
+
+        let hint = BuildScriptHintRecord {
+            canonical_directives: vec![
+                "cargo:rustc-cfg=prefixed".to_string(),
+                "cargo:rustc-link-search=native=/__shardc__/out/lib".to_string(),
+            ],
+            observed_duration_ms: 12_345,
+            has_rs_files_in_out_dir: false,
+            poisoned: false,
+        };
+        cache.put_build_script_hint("hk-1", &hint).unwrap();
+        assert_eq!(cache.get_build_script_hint("hk-1").unwrap(), Some(hint.clone()));
+
+        // Epoch reconcile, purge_unepoched_entries, and purge_scope_and_set_meta must spare local_bs_hints.
+        assert!(cache.reconcile_build_script_epoch(coord, scope, "e2").unwrap());
+        assert_eq!(cache.get_build_script_hint("hk-1").unwrap(), Some(hint.clone()));
+        cache
+            .purge_scope_and_set_meta(coord, scope, "e3", 2048)
+            .unwrap();
+        assert_eq!(cache.get_build_script_hint("hk-1").unwrap(), Some(hint.clone()));
+
+        // Poisoning an existing hint flips poisoned=true while preserving directives.
+        cache.poison_build_script_hint("hk-1").unwrap();
+        let poisoned = cache.get_build_script_hint("hk-1").unwrap().unwrap();
+        assert!(poisoned.poisoned);
+        assert_eq!(poisoned.canonical_directives, hint.canonical_directives);
+
+        // Subsequent put with poisoned=false must preserve poisoned=true and update entry_bytes.
+        let updated_unpoisoned = BuildScriptHintRecord {
+            canonical_directives: vec!["cargo:rustc-cfg=updated".to_string()],
+            observed_duration_ms: 20_000,
+            has_rs_files_in_out_dir: false,
+            poisoned: false,
+        };
+        cache
+            .put_build_script_hint("hk-1", &updated_unpoisoned)
+            .unwrap();
+        let after_put = cache.get_build_script_hint("hk-1").unwrap().unwrap();
+        assert!(after_put.poisoned);
+        assert_eq!(
+            after_put.canonical_directives,
+            vec!["cargo:rustc-cfg=updated".to_string()]
+        );
+        {
+            let inner = cache.inner.lock().unwrap();
+            let (raw_len, entry_bytes): (i64, i64) = inner
+                .conn
+                .query_row(
+                    "SELECT length(hint_json), entry_bytes FROM local_bs_hints WHERE hint_key = 'hk-1'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(raw_len, entry_bytes);
+        }
+
+        // Poisoning a missing key writes a minimal poisoned tombstone.
+        cache.poison_build_script_hint("hk-missing").unwrap();
+        let tombstone = cache.get_build_script_hint("hk-missing").unwrap().unwrap();
+        assert_eq!(
+            tombstone,
+            BuildScriptHintRecord {
+                canonical_directives: Vec::new(),
+                observed_duration_ms: 0,
+                has_rs_files_in_out_dir: true,
+                poisoned: true,
+            }
+        );
+
+        // Corrupt existing row heals on get and can be cleanly overwritten on put.
+        {
+            let inner = cache.inner.lock().unwrap();
+            inner
+                .conn
+                .execute(
+                    "INSERT INTO local_bs_hints (hint_key, hint_json, entry_bytes, last_accessed_ns)
+                     VALUES ('hk-corrupt', X'FF00FE', 3, 1)",
+                    [],
+                )
+                .unwrap();
+            inner
+                .conn
+                .execute(
+                    "INSERT INTO local_bs_hints (hint_key, hint_json, entry_bytes, last_accessed_ns)
+                     VALUES ('hk-corrupt-put', X'FF00FE', 3, 1)",
+                    [],
+                )
+                .unwrap();
+        }
+        assert_eq!(cache.get_build_script_hint("hk-corrupt").unwrap(), None);
+        cache
+            .put_build_script_hint("hk-corrupt-put", &hint)
+            .unwrap();
+        assert_eq!(cache.get_build_script_hint("hk-corrupt-put").unwrap(), Some(hint));
+
+        // Oversized hint is rejected.
+        let oversized = BuildScriptHintRecord {
+            canonical_directives: vec!["x".repeat(MAX_LOCAL_BS_HINT_BYTES)],
+            observed_duration_ms: 1_000,
+            has_rs_files_in_out_dir: false,
+            poisoned: false,
+        };
+        assert!(cache.put_build_script_hint("hk-big", &oversized).is_err());
+
+        // Zero-capacity cache returns Ok(None)/Ok(()) without persisting.
+        let zero_cache = LocalActionCache::open(&dir.path().join("zero.db"), 0, 0).unwrap();
+        zero_cache.put_build_script_hint("hk-zero", &oversized).ok();
+        zero_cache.poison_build_script_hint("hk-zero").unwrap();
+        assert_eq!(zero_cache.get_build_script_hint("hk-zero").unwrap(), None);
     }
 }
