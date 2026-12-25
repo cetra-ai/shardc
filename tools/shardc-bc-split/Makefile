@@ -9,7 +9,7 @@ RPATH_FLAGS ?= -Wl,-rpath,$(LLVM_LIBDIR)
 EXTRA_LDFLAGS ?=
 PREFIX ?= /usr/local
 
-CXXFLAGS := -O3 -std=c++17 -Wall -Wextra $(LLVM_CXXFLAGS)
+CXXFLAGS := -O3 -std=c++17 -pthread -Wall -Wextra $(LLVM_CXXFLAGS)
 LDFLAGS := $(shell $(LLVM_CONFIG) --ldflags --libs core bitreader bitwriter transformutils ipo analysis passes support --link-shared) $(RPATH_FLAGS) $(EXTRA_LDFLAGS)
 
 .PHONY: all clean install

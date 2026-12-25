@@ -5,7 +5,11 @@
 #include "llvm/Bitcode/BitcodeReader.h"
 #include "llvm/Bitcode/BitcodeWriter.h"
 #include "llvm/Config/llvm-config.h"
+#include "llvm/IR/Comdat.h"
+#include "llvm/IR/GlobalAlias.h"
+#include "llvm/IR/GlobalIFunc.h"
 #include "llvm/IR/GlobalValue.h"
+#include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/PassManager.h"
@@ -16,18 +20,25 @@
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/IPO/StripDeadPrototypes.h"
 #include "llvm/Transforms/IPO/StripSymbols.h"
-#include "llvm/Transforms/Utils/SplitModule.h"
 
+#include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <type_traits>
+#include <unordered_map>
+#include <vector>
 
 namespace {
 
 constexpr unsigned kMinSplitWays = 2;
 constexpr unsigned kMaxSplitWays = 256;
+constexpr unsigned kMinThreads = 1;
+constexpr unsigned kMaxThreads = 256;
 
 bool isAsciiWs(unsigned char c) {
   return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f';
@@ -41,6 +52,8 @@ struct Options {
   std::string out_prefix;
   bool has_out_prefix = false;
   bool prune_dead_debug = true;
+  unsigned threads = 0;
+  bool has_threads = false;
   std::string in_bc;
   bool has_in_bc = false;
 };
@@ -48,7 +61,7 @@ struct Options {
 void printUsage() {
   llvm::errs()
       << "Usage: shardc-bc-split --ways <N> --suffix <S> --out-prefix <PREFIX> "
-         "[--prune-dead-debug <0|1>] <IN_BC>\n"
+         "[--prune-dead-debug <0|1>] [--threads <N>] <IN_BC>\n"
          "       shardc-bc-split --version\n";
 }
 
@@ -111,6 +124,22 @@ bool parseArgs(int argc, char **argv, Options &opts) {
                      << "' (expected 0 or 1)\n";
         return false;
       }
+    } else if (arg == "--threads") {
+      if (i + 1 >= argc) {
+        llvm::errs() << "shardc-bc-split: missing value for --threads\n";
+        return false;
+      }
+      llvm::StringRef val(argv[++i]);
+      unsigned parsed = 0;
+      if (!llvm::to_integer(val, parsed, 10) || parsed < kMinThreads ||
+          parsed > kMaxThreads) {
+        llvm::errs() << "shardc-bc-split: invalid --threads '" << val
+                     << "' (expected " << kMinThreads << ".." << kMaxThreads
+                     << ")\n";
+        return false;
+      }
+      opts.threads = parsed;
+      opts.has_threads = true;
     } else if (arg.starts_with("-")) {
       llvm::errs() << "shardc-bc-split: unknown option '" << arg << "'\n";
       return false;
@@ -172,6 +201,10 @@ void uniquifyRange(RangeT &&range, llvm::StringRef suffix,
       new_name.append(suffix.data(), suffix.size());
     }
     gv.setName(new_name);
+    // ORDERING CRITICAL (LLVM 23 assertion): set ExternalLinkage before
+    // HiddenVisibility.
+    gv.setLinkage(llvm::GlobalValue::ExternalLinkage);
+    gv.setVisibility(llvm::GlobalValue::HiddenVisibility);
   }
 }
 
@@ -203,12 +236,97 @@ bool hasNonWhitespaceInlineAsmAndClear(ModuleT &M) {
   return false;
 }
 
-void uniquifyInternalGlobals(llvm::Module &M, llvm::StringRef suffix) {
+void uniquifyAndExternalize(llvm::Module &M, llvm::StringRef suffix) {
   std::size_t anon_idx = 0;
   uniquifyRange(M.functions(), suffix, anon_idx);
   uniquifyRange(M.globals(), suffix, anon_idx);
   uniquifyRange(M.aliases(), suffix, anon_idx);
   uniquifyRange(M.ifuncs(), suffix, anon_idx);
+}
+
+std::unordered_map<std::string, unsigned>
+computePartitions(const llvm::Module &M, unsigned ways) {
+  std::unordered_map<std::string, unsigned> gv_part;
+  std::unordered_map<std::string, unsigned> comdat_part;
+  unsigned rr = 0;
+
+  auto assignPass1 = [&](const llvm::GlobalValue &gv) {
+    if (gv.isDeclaration()) {
+      return;
+    }
+    llvm::StringRef name = gv.getName();
+    if (name.starts_with("llvm.") || gv.hasAppendingLinkage()) {
+      gv_part[name.str()] = 0;
+      return;
+    }
+    if (const llvm::Comdat *C = gv.getComdat()) {
+      std::string cname = C->getName().str();
+      auto [it, inserted] = comdat_part.try_emplace(cname, rr);
+      if (inserted) {
+        rr = (rr + 1) % ways;
+      }
+      gv_part[name.str()] = it->second;
+      return;
+    }
+    gv_part[name.str()] = rr;
+    rr = (rr + 1) % ways;
+  };
+
+  for (const llvm::Function &F : M.functions()) {
+    assignPass1(F);
+  }
+  for (const llvm::GlobalVariable &G : M.globals()) {
+    assignPass1(G);
+  }
+
+  // Pass 2: process ifuncs BEFORE aliases so any GlobalAlias targeting an
+  // ifunc or unified comdat observes the final partition.
+  for (const llvm::GlobalIFunc &I : M.ifuncs()) {
+    if (I.isDeclaration()) {
+      continue;
+    }
+    unsigned part = 0;
+    if (const llvm::Function *resolver = I.getResolverFunction()) {
+      auto it = gv_part.find(resolver->getName().str());
+      if (it != gv_part.end()) {
+        part = it->second;
+      }
+    }
+    if (const llvm::Comdat *C = I.getComdat()) {
+      std::string cname = C->getName().str();
+      auto cit = comdat_part.find(cname);
+      if (cit != comdat_part.end() && cit->second != part) {
+        for (const llvm::Function &F : M.functions()) {
+          if (!F.isDeclaration() && F.getComdat() == C) {
+            gv_part[F.getName().str()] = part;
+          }
+        }
+        for (const llvm::GlobalVariable &G : M.globals()) {
+          if (!G.isDeclaration() && G.getComdat() == C) {
+            gv_part[G.getName().str()] = part;
+          }
+        }
+      }
+      comdat_part[cname] = part;
+    }
+    gv_part[I.getName().str()] = part;
+  }
+
+  for (const llvm::GlobalAlias &A : M.aliases()) {
+    if (A.isDeclaration()) {
+      continue;
+    }
+    unsigned part = 0;
+    if (const llvm::GlobalObject *target = A.getAliaseeObject()) {
+      auto it = gv_part.find(target->getName().str());
+      if (it != gv_part.end()) {
+        part = it->second;
+      }
+    }
+    gv_part[A.getName().str()] = part;
+  }
+
+  return gv_part;
 }
 
 void pruneDeadMetadataAndPrototypes(llvm::Module &M) {
@@ -228,6 +346,176 @@ void pruneDeadMetadataAndPrototypes(llvm::Module &M) {
   MPM.addPass(llvm::StripDeadPrototypesPass());
   MPM.addPass(llvm::StripDeadDebugInfoPass());
   MPM.run(M, MAM);
+}
+
+void copyDeclAttrs(llvm::GlobalValue *decl, const llvm::GlobalValue &src) {
+  decl->setVisibility(src.getVisibility());
+  decl->setDSOLocal(src.isDSOLocal());
+  decl->setDLLStorageClass(src.getDLLStorageClass());
+  decl->setUnnamedAddr(src.getUnnamedAddr());
+}
+
+bool emitPartition(llvm::MemoryBufferRef mem_ref, const Options &opts,
+                   const std::unordered_map<std::string, unsigned> &gv_part,
+                   unsigned part_idx, std::mutex &err_mu) {
+  llvm::LLVMContext ctx;
+  llvm::Expected<std::unique_ptr<llvm::Module>> mod_or_err =
+      llvm::getLazyBitcodeModule(mem_ref, ctx, /*ShouldLazyLoadMetadata=*/true);
+  if (!mod_or_err) {
+    std::lock_guard<std::mutex> lock(err_mu);
+    llvm::errs() << "shardc-bc-split: failed to parse bitcode '" << opts.in_bc
+                 << "': " << llvm::toString(mod_or_err.takeError()) << "\n";
+    return false;
+  }
+  std::unique_ptr<llvm::Module> M = std::move(*mod_or_err);
+
+  if (hasNonWhitespaceInlineAsmAndClear(*M)) {
+    std::lock_guard<std::mutex> lock(err_mu);
+    llvm::errs()
+        << "shardc-bc-split: module has non-empty inline assembly; "
+           "skipping split\n";
+    return false;
+  }
+
+  uniquifyAndExternalize(*M, opts.suffix);
+
+  if (llvm::Error err = M->materializeMetadata()) {
+    std::lock_guard<std::mutex> lock(err_mu);
+    llvm::errs() << "shardc-bc-split: failed to materialize metadata for '"
+                 << opts.in_bc << "': " << llvm::toString(std::move(err))
+                 << "\n";
+    return false;
+  }
+
+  auto isOwned = [&](const llvm::GlobalValue &gv) -> bool {
+    auto it = gv_part.find(gv.getName().str());
+    return it != gv_part.end() && it->second == part_idx;
+  };
+
+  for (llvm::Function &F : M->functions()) {
+    if (F.isDeclaration()) {
+      continue;
+    }
+    if (isOwned(F)) {
+      if (llvm::Error err = F.materialize()) {
+        std::lock_guard<std::mutex> lock(err_mu);
+        llvm::errs() << "shardc-bc-split: failed to materialize function '"
+                     << F.getName() << "': " << llvm::toString(std::move(err))
+                     << "\n";
+        return false;
+      }
+    } else {
+      F.deleteBody();
+      F.setComdat(nullptr);
+    }
+  }
+
+  std::vector<llvm::GlobalVariable *> to_erase;
+  for (llvm::GlobalVariable &G : M->globals()) {
+    if (G.isDeclaration()) {
+      continue;
+    }
+    if (isOwned(G)) {
+      if (llvm::Error err = G.materialize()) {
+        std::lock_guard<std::mutex> lock(err_mu);
+        llvm::errs() << "shardc-bc-split: failed to materialize global '"
+                     << G.getName() << "': " << llvm::toString(std::move(err))
+                     << "\n";
+        return false;
+      }
+      continue;
+    }
+    if (part_idx != 0 &&
+        (G.hasAppendingLinkage() ||
+         (G.getName().starts_with("llvm.") && G.use_empty()))) {
+      to_erase.push_back(&G);
+      continue;
+    }
+    G.setInitializer(nullptr);
+    G.setComdat(nullptr);
+    G.clearMetadata();
+    G.setLinkage(llvm::GlobalValue::ExternalLinkage);
+  }
+  for (llvm::GlobalVariable *G : to_erase) {
+    G->eraseFromParent();
+  }
+
+  std::vector<llvm::GlobalAlias *> non_owned_aliases;
+  for (llvm::GlobalAlias &A : M->aliases()) {
+    if (!A.isDeclaration() && !isOwned(A)) {
+      non_owned_aliases.push_back(&A);
+    }
+  }
+  for (llvm::GlobalAlias *A : non_owned_aliases) {
+    std::string name = A->getName().str();
+    A->setName("");
+    llvm::GlobalValue *decl = nullptr;
+    if (auto *FT = llvm::dyn_cast<llvm::FunctionType>(A->getValueType())) {
+      decl = llvm::Function::Create(FT, llvm::GlobalValue::ExternalLinkage,
+                                    A->getAddressSpace(), name, M.get());
+    } else {
+      decl = new llvm::GlobalVariable(
+          *M, A->getValueType(), /*isConstant=*/false,
+          llvm::GlobalValue::ExternalLinkage, nullptr, name, nullptr,
+          A->getThreadLocalMode(), A->getAddressSpace());
+    }
+    copyDeclAttrs(decl, *A);
+    A->replaceAllUsesWith(decl);
+    A->eraseFromParent();
+  }
+
+  std::vector<llvm::GlobalIFunc *> non_owned_ifuncs;
+  for (llvm::GlobalIFunc &I : M->ifuncs()) {
+    if (!I.isDeclaration() && !isOwned(I)) {
+      non_owned_ifuncs.push_back(&I);
+    }
+  }
+  for (llvm::GlobalIFunc *I : non_owned_ifuncs) {
+    std::string name = I->getName().str();
+    I->setName("");
+    auto *FT = llvm::cast<llvm::FunctionType>(I->getValueType());
+    auto *decl = llvm::Function::Create(FT, llvm::GlobalValue::ExternalLinkage,
+                                        I->getAddressSpace(), name, M.get());
+    copyDeclAttrs(decl, *I);
+    I->replaceAllUsesWith(decl);
+    I->eraseFromParent();
+  }
+
+  if (opts.prune_dead_debug) {
+    pruneDeadMetadataAndPrototypes(*M);
+  }
+
+  llvm::ProfileSummaryInfo PSI(*M);
+  llvm::ModuleSummaryIndex summary_index = llvm::buildModuleSummaryIndex(
+      *M,
+      [](const llvm::Function &) -> llvm::BlockFrequencyInfo * {
+        return nullptr;
+      },
+      &PSI);
+
+  std::string out_path = opts.out_prefix + std::to_string(part_idx) + ".bc";
+  std::error_code ec;
+  llvm::raw_fd_ostream OS(out_path, ec, llvm::sys::fs::OF_None);
+  if (ec) {
+    std::lock_guard<std::mutex> lock(err_mu);
+    llvm::errs() << "shardc-bc-split: failed to open '" << out_path
+                 << "': " << ec.message() << "\n";
+    return false;
+  }
+
+  llvm::WriteBitcodeToFile(*M, OS, /*ShouldPreserveUseListOrder=*/false,
+                           &summary_index, /*GenerateHash=*/true);
+  OS.flush();
+  OS.close();
+  if (OS.has_error()) {
+    std::lock_guard<std::mutex> lock(err_mu);
+    llvm::errs() << "shardc-bc-split: failed to write '" << out_path
+                 << "': " << OS.error().message() << "\n";
+    OS.clear_error();
+    return false;
+  }
+
+  return true;
 }
 
 } // namespace
@@ -251,80 +539,62 @@ int main(int argc, char **argv) {
                  << "': " << ec.message() << "\n";
     return 1;
   }
+  const llvm::MemoryBufferRef mem_ref = (*buf_or_err)->getMemBufferRef();
 
-  llvm::LLVMContext ctx;
-  llvm::Expected<std::unique_ptr<llvm::Module>> mod_or_err =
-      llvm::parseBitcodeFile((*buf_or_err)->getMemBufferRef(), ctx);
-  if (!mod_or_err) {
-    llvm::errs() << "shardc-bc-split: failed to parse bitcode '" << opts.in_bc
-                 << "': " << llvm::toString(mod_or_err.takeError()) << "\n";
-    return 1;
-  }
-  std::unique_ptr<llvm::Module> M = std::move(*mod_or_err);
-
-  if (hasNonWhitespaceInlineAsmAndClear(*M)) {
-    llvm::errs()
-        << "shardc-bc-split: module has non-empty inline assembly; "
-           "skipping split\n";
-    return 2;
-  }
-
-  uniquifyInternalGlobals(*M, opts.suffix);
-
-  unsigned written = 0;
-  bool had_error = false;
-  llvm::SplitModule(
-      *M, opts.ways,
-      [&](std::unique_ptr<llvm::Module> MPart) {
-        if (had_error) {
-          return;
-        }
-        const unsigned part_idx = written++;
-        if (opts.prune_dead_debug) {
-          pruneDeadMetadataAndPrototypes(*MPart);
-        }
-
-        llvm::ProfileSummaryInfo PSI(*MPart);
-        llvm::ModuleSummaryIndex summary_index = llvm::buildModuleSummaryIndex(
-            *MPart,
-            [](const llvm::Function &) -> llvm::BlockFrequencyInfo * {
-              return nullptr;
-            },
-            &PSI);
-
-        std::string out_path =
-            opts.out_prefix + std::to_string(part_idx) + ".bc";
-        std::error_code ec;
-        llvm::raw_fd_ostream OS(out_path, ec, llvm::sys::fs::OF_None);
-        if (ec) {
-          llvm::errs() << "shardc-bc-split: failed to open '" << out_path
-                       << "': " << ec.message() << "\n";
-          had_error = true;
-          return;
-        }
-
-        llvm::WriteBitcodeToFile(*MPart, OS,
-                                 /*ShouldPreserveUseListOrder=*/false,
-                                 &summary_index, /*GenerateHash=*/true);
-        OS.flush();
-        OS.close();
-        if (OS.has_error()) {
-          llvm::errs() << "shardc-bc-split: failed to write '" << out_path
-                       << "': " << OS.error().message() << "\n";
-          OS.clear_error();
-          had_error = true;
-          return;
-        }
-      },
-      /*PreserveLocals=*/false, /*RoundRobin=*/false);
-
-  if (had_error || written != opts.ways) {
-    if (!had_error) {
-      llvm::errs() << "shardc-bc-split: expected " << opts.ways
-                   << " partitions, wrote " << written << "\n";
+  std::unordered_map<std::string, unsigned> gv_part;
+  {
+    llvm::LLVMContext ctx;
+    llvm::Expected<std::unique_ptr<llvm::Module>> mod_or_err =
+        llvm::getLazyBitcodeModule(mem_ref, ctx,
+                                   /*ShouldLazyLoadMetadata=*/true);
+    if (!mod_or_err) {
+      llvm::errs() << "shardc-bc-split: failed to parse bitcode '" << opts.in_bc
+                   << "': " << llvm::toString(mod_or_err.takeError()) << "\n";
+      return 1;
     }
-    return 1;
+    std::unique_ptr<llvm::Module> M = std::move(*mod_or_err);
+
+    if (hasNonWhitespaceInlineAsmAndClear(*M)) {
+      llvm::errs()
+          << "shardc-bc-split: module has non-empty inline assembly; "
+             "skipping split\n";
+      return 2;
+    }
+
+    uniquifyAndExternalize(*M, opts.suffix);
+    gv_part = computePartitions(*M, opts.ways);
   }
 
-  return 0;
+  const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+  const unsigned effective_threads =
+      opts.has_threads ? opts.threads : std::min(opts.ways, std::min(16u, hw));
+  const unsigned num_threads = std::min(opts.ways, effective_threads);
+
+  std::atomic<unsigned> next_part{0};
+  std::atomic<bool> had_error{false};
+  std::mutex err_mu;
+
+  std::vector<std::thread> workers;
+  workers.reserve(num_threads);
+  for (unsigned t = 0; t < num_threads; ++t) {
+    workers.emplace_back([&]() {
+      while (!had_error.load(std::memory_order_relaxed)) {
+        const unsigned part_idx =
+            next_part.fetch_add(1, std::memory_order_relaxed);
+        if (part_idx >= opts.ways) {
+          break;
+        }
+        if (!emitPartition(mem_ref, opts, gv_part, part_idx, err_mu)) {
+          had_error.store(true, std::memory_order_relaxed);
+          break;
+        }
+      }
+    });
+  }
+
+  for (std::thread &worker : workers) {
+    worker.join();
+  }
+
+  return had_error.load() ? 1 : 0;
 }
