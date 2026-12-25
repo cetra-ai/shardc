@@ -299,6 +299,7 @@ fn decode_variants_bin(bytes: &[u8]) -> anyhow::Result<Vec<Vec<u8>>> {
 #[derive(Debug)]
 pub struct LocalActionCache {
     inner: Mutex<LocalAcInner>,
+    scope_meta_cache: std::sync::RwLock<HashMap<(String, String), Option<ScopeMeta>>>,
     max_entries: u64,
     max_bytes: u64,
 }
@@ -337,9 +338,38 @@ impl LocalActionCache {
 
         Ok(Self {
             inner: Mutex::new(LocalAcInner { conn, last_ts_ns }),
+            scope_meta_cache: std::sync::RwLock::new(HashMap::new()),
             max_entries,
             max_bytes,
         })
+    }
+
+    fn update_scope_meta_cache_locked(
+        &self,
+        coordinator_url: &str,
+        tenant_scope: &str,
+        meta: Option<ScopeMeta>,
+    ) {
+        self.scope_meta_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((coordinator_url.to_string(), tenant_scope.to_string()), meta);
+    }
+
+    /// Non-blocking cache-only lookup of `ScopeMeta` for `(coordinator_url, tenant_scope)`.
+    /// Returns `None` on cache miss, `Some(val)` on cache hit.
+    pub fn get_scope_meta_cached(
+        &self,
+        coordinator_url: &str,
+        tenant_scope: &str,
+    ) -> Option<Option<ScopeMeta>> {
+        let cache = self
+            .scope_meta_cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        cache
+            .get(&(coordinator_url.to_string(), tenant_scope.to_string()))
+            .cloned()
     }
 
     /// Returns persisted `(cache_epoch, max_cached_binary_bytes)` for `(coordinator_url, tenant_scope)`.
@@ -348,6 +378,16 @@ impl LocalActionCache {
         coordinator_url: &str,
         tenant_scope: &str,
     ) -> anyhow::Result<Option<ScopeMeta>> {
+        let key = (coordinator_url.to_string(), tenant_scope.to_string());
+        {
+            let cache = self
+                .scope_meta_cache
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = cache.get(&key) {
+                return Ok(cached.clone());
+            }
+        }
         let inner = self
             .inner
             .lock()
@@ -362,10 +402,12 @@ impl LocalActionCache {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        Ok(row.map(|(cache_epoch, max_bin)| ScopeMeta {
+        let meta = row.map(|(cache_epoch, max_bin)| ScopeMeta {
             cache_epoch,
             max_cached_binary_bytes: u64::try_from(max_bin).unwrap_or(0),
-        }))
+        });
+        self.update_scope_meta_cache_locked(coordinator_url, tenant_scope, meta.clone());
+        Ok(meta)
     }
 
     /// Persists `(cache_epoch, max_cached_binary_bytes)` for `(coordinator_url, tenant_scope)`.
@@ -394,6 +436,14 @@ impl LocalActionCache {
                  max_cached_binary_bytes = excluded.max_cached_binary_bytes",
             params![coordinator_url, tenant_scope, cache_epoch, max_bin_i64],
         )?;
+        self.update_scope_meta_cache_locked(
+            coordinator_url,
+            tenant_scope,
+            Some(ScopeMeta {
+                cache_epoch: cache_epoch.to_string(),
+                max_cached_binary_bytes: max_bin_i64 as u64,
+            }),
+        );
         Ok(())
     }
 
@@ -495,6 +545,14 @@ impl LocalActionCache {
             params![coordinator_url, tenant_scope, new_cache_epoch, max_bin_i64],
         )?;
         tx.commit()?;
+        self.update_scope_meta_cache_locked(
+            coordinator_url,
+            tenant_scope,
+            Some(ScopeMeta {
+                cache_epoch: new_cache_epoch.to_string(),
+                max_cached_binary_bytes: max_bin_i64 as u64,
+            }),
+        );
         let total = u64::try_from(deleted_entries)
             .unwrap_or(0)
             .saturating_add(u64::try_from(deleted_bs_manifests).unwrap_or(0))
@@ -563,6 +621,14 @@ impl LocalActionCache {
             params![coordinator_url, tenant_scope, remote_cache_epoch],
         )?;
         tx.commit()?;
+        self.update_scope_meta_cache_locked(
+            coordinator_url,
+            tenant_scope,
+            Some(ScopeMeta {
+                cache_epoch: remote_cache_epoch.to_string(),
+                max_cached_binary_bytes: 0,
+            }),
+        );
         Ok(true)
     }
 
@@ -3030,5 +3096,55 @@ mod tests {
         zero_cache.put_build_script_hint("hk-zero", &oversized).ok();
         zero_cache.poison_build_script_hint("hk-zero").unwrap();
         assert_eq!(zero_cache.get_build_script_hint("hk-zero").unwrap(), None);
+    }
+
+    #[test]
+    fn local_ac_scope_meta_cache_tracks_all_mutators() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("local_ac.db");
+        let cache = LocalActionCache::open(&db_path, 100, 10 * 1024 * 1024).unwrap();
+
+        let coord = "http://coord.example:50051";
+        let scope = "tenant-meta";
+
+        // 1. Initial cache miss -> get_scope_meta populates negative cache entry.
+        assert_eq!(cache.get_scope_meta_cached(coord, scope), None);
+        assert_eq!(cache.get_scope_meta(coord, scope).unwrap(), None);
+        assert_eq!(cache.get_scope_meta_cached(coord, scope), Some(None));
+
+        // 2. set_scope_meta updates cache immediately.
+        cache.set_scope_meta(coord, scope, "ep-1", 4096).unwrap();
+        let expected_1 = Some(ScopeMeta {
+            cache_epoch: "ep-1".to_string(),
+            max_cached_binary_bytes: 4096,
+        });
+        assert_eq!(cache.get_scope_meta_cached(coord, scope), Some(expected_1.clone()));
+        assert_eq!(cache.get_scope_meta(coord, scope).unwrap(), expected_1);
+
+        // 3. purge_scope_and_set_meta updates cache immediately.
+        cache
+            .purge_scope_and_set_meta(coord, scope, "ep-2", 8192)
+            .unwrap();
+        let expected_2 = Some(ScopeMeta {
+            cache_epoch: "ep-2".to_string(),
+            max_cached_binary_bytes: 8192,
+        });
+        assert_eq!(cache.get_scope_meta_cached(coord, scope), Some(expected_2.clone()));
+        assert_eq!(cache.get_scope_meta(coord, scope).unwrap(), expected_2);
+
+        // 4. reconcile_build_script_epoch no-op (empty or matching epoch) preserves max_cached_binary_bytes.
+        assert!(!cache.reconcile_build_script_epoch(coord, scope, "").unwrap());
+        assert!(!cache.reconcile_build_script_epoch(coord, scope, "ep-2").unwrap());
+        assert_eq!(cache.get_scope_meta_cached(coord, scope), Some(expected_2.clone()));
+        assert_eq!(cache.get_scope_meta(coord, scope).unwrap(), expected_2);
+
+        // 5. reconcile_build_script_epoch epoch change updates cache with max_cached_binary_bytes == 0.
+        assert!(cache.reconcile_build_script_epoch(coord, scope, "ep-3").unwrap());
+        let expected_3 = Some(ScopeMeta {
+            cache_epoch: "ep-3".to_string(),
+            max_cached_binary_bytes: 0,
+        });
+        assert_eq!(cache.get_scope_meta_cached(coord, scope), Some(expected_3.clone()));
+        assert_eq!(cache.get_scope_meta(coord, scope).unwrap(), expected_3);
     }
 }
