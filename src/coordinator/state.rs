@@ -1403,6 +1403,9 @@ pub(crate) fn should_allocate_multicore_slots(
     if req.driver_kind != crate::proto::DriverKind::Rustc as i32 {
         return false;
     }
+    if crate::action_key::request_requires_dtlto_leader(req) {
+        return true;
+    }
     if should_try_bitcode_sharding(config, req) {
         return true;
     }
@@ -1455,7 +1458,9 @@ fn is_heavy_compile_crate(req: &ExecuteRequest) -> bool {
         && (req.estimated_duration_ms >= HEAVY_REGISTRY_MIN_DURATION_MS
             || (req.estimated_duration_ms == 0
                 && req.source_bytes >= HEAVY_REGISTRY_MIN_SOURCE_BYTES));
-    heavy_ws || heavy_reg
+    let dtlto_leader = req.driver_kind == crate::proto::DriverKind::Rustc as i32
+        && crate::action_key::request_requires_dtlto_leader(req);
+    heavy_ws || heavy_reg || dtlto_leader
 }
 
 /// Returns the clamped duration estimate used for worker speed ranking and LPT queue ordering.
@@ -1777,9 +1782,6 @@ impl BinaryDeltaBaseLru {
     }
 }
 
-const PREWARM_RECENT_GIANT_MIN_BYTES: u64 = 32 * 1024 * 1024; // 32 MiB
-const PREWARM_RECENT_GIANT_WEIGHT_MULT: u64 = 3;
-
 #[derive(Debug, Clone)]
 struct PrewarmedRlibEntry {
     worker_id: String,
@@ -1887,7 +1889,6 @@ impl PrewarmedRlibAffinityLru {
         let ns_map = self.entries.get(ns)?;
         let mut seen_hits: HashSet<&str> = HashSet::new();
         let mut totals: HashMap<&'a str, (u64, u64)> = HashMap::new();
-        let mut most_recent_giant: Option<(&'a str, u64, u64)> = None;
         for digest in digests {
             let Some(entry) = ns_map.get(digest.as_str()) else {
                 continue;
@@ -1902,29 +1903,6 @@ impl PrewarmedRlibAffinityLru {
                 let slot = totals.entry(entry.worker_id.as_str()).or_insert((0, 0));
                 slot.0 = slot.0.saturating_add(entry.size_bytes);
                 slot.1 = slot.1.max(entry.seq);
-                if entry.size_bytes >= PREWARM_RECENT_GIANT_MIN_BYTES {
-                    let replace = match most_recent_giant {
-                        None => true,
-                        Some((best_wid, best_seq, best_size)) => {
-                            (
-                                entry.seq,
-                                entry.size_bytes,
-                                std::cmp::Reverse(entry.worker_id.as_str()),
-                            ) > (best_seq, best_size, std::cmp::Reverse(best_wid))
-                        }
-                    };
-                    if replace {
-                        most_recent_giant =
-                            Some((entry.worker_id.as_str(), entry.seq, entry.size_bytes));
-                    }
-                }
-            }
-        }
-        if let Some((recent_wid, _, recent_size)) = most_recent_giant {
-            if let Some(slot) = totals.get_mut(recent_wid) {
-                slot.0 = slot
-                    .0
-                    .saturating_add(recent_size.saturating_mul(PREWARM_RECENT_GIANT_WEIGHT_MULT - 1));
             }
         }
         totals
@@ -4730,7 +4708,11 @@ impl CoordinatorState {
                 } else {
                     std::cmp::Ordering::Equal
                 };
-                let pf_floor_ord = if heavy_ws && allow_parallel_frontend && desired_pf >= 2 {
+                let pf_floor_ord = if heavy_ws
+                    && allow_parallel_frontend
+                    && desired_pf >= 2
+                    && !matches!(preferred_worker, Some(PreferredLinkWorker::ColdPrewarmedRlib(_)))
+                {
                     let a_meets = worker_supports_parallel_frontend(a, req, None)
                         && raw_free_for(a) >= desired_pf as usize;
                     let b_meets = worker_supports_parallel_frontend(b, req, None)
@@ -35885,7 +35867,7 @@ mod tests {
         assert!(lru.get("acme", &d1).is_some());
         assert!(lru.get("acme", &d3).is_some());
 
-        // 2. Duplicate input digests in query are not double-counted (150M * 7 = 1050M would beat d3's 300M * 3 = 900M if not deduped).
+        // 2. Duplicate input digests in query are not double-counted (150M * 7 = 1050M would beat d3's 300M if not deduped).
         assert_eq!(
             lru.best_candidate_worker(
                 "acme",
@@ -35956,7 +35938,7 @@ mod tests {
     }
 
     #[test]
-    fn prewarmed_rlib_affinity_prefers_most_recent_giant_rlib_over_older_cumulative_bytes() {
+    fn prewarmed_rlib_affinity_prefers_cumulative_bytes_over_single_recent_giant_rlib() {
         let (_dir, state) = test_state();
         let reg = |id: &str| {
             let sid = state.alloc_session_id();
@@ -35992,7 +35974,7 @@ mod tests {
 
         let mib = 1024 * 1024u64;
 
-        // 1-2. Newer 120 MiB giant rlib (3x weighted = 360 MiB) beats two older 100 MiB rlibs (200 MiB).
+        // 1-2. Cumulative 200 MiB (two older 100 MiB rlibs) beats one newer 120 MiB rlib regardless of digest order.
         let mut lru = PrewarmedRlibAffinityLru::with_capacity(8);
         let d_old1 = blake3::hash(b"recent-old-1").to_hex().to_string();
         let d_old2 = blake3::hash(b"recent-old-2").to_hex().to_string();
@@ -36006,14 +35988,14 @@ mod tests {
                 &[d_old1.clone(), d_old2.clone(), d_new.clone()],
                 &candidates,
             ),
-            Some("w-new")
+            Some("w-old")
         );
         assert_eq!(
             lru.best_candidate_worker("acme", &[d_new, d_old1, d_old2], &candidates),
-            Some("w-new")
+            Some("w-old")
         );
 
-        // 3. Overwhelming older locality (500 MiB > 120 MiB * 3 = 360 MiB) still wins.
+        // 3. Larger older locality (500 MiB > 120 MiB) also wins.
         let mut lru_heavy = PrewarmedRlibAffinityLru::with_capacity(8);
         let d_heavy1 = blake3::hash(b"heavy-old-1").to_hex().to_string();
         let d_heavy2 = blake3::hash(b"heavy-old-2").to_hex().to_string();
@@ -36026,7 +36008,7 @@ mod tests {
             Some("w-old")
         );
 
-        // 4. < 32 MiB entries receive no recency multiplier and equal-byte < 32 MiB entries still tie-break by max_seq.
+        // 4. Cumulative < 32 MiB entries (40 MiB > 25 MiB) win and equal-byte entries tie-break by max_seq.
         let mut lru_small = PrewarmedRlibAffinityLru::with_capacity(8);
         let d_s_old1 = blake3::hash(b"small-old-1").to_hex().to_string();
         let d_s_old2 = blake3::hash(b"small-old-2").to_hex().to_string();
@@ -36293,7 +36275,7 @@ mod tests {
         );
         assert_eq!(assign_and_abort(&cold_scoped_b3, None), "w-b");
 
-        // 7. Equal raw bytes (2.0 GiB each): 200 MiB on w-a wins via 3x recent-giant bonus as well as higher max_seq.
+        // 7. Equal cumulative bytes (2.0 GiB each): w-a wins via higher max_seq.
         state.record_prewarmed_rlib(&acme_access.namespace, &d_a2, 200 * mib, "w-a");
         let cold_tie_req = make_link_req(
             "cold_waiter_bin",
@@ -38891,6 +38873,149 @@ mod tests {
         medium_measured_reg.source_bytes = 1024 * 1024;
         medium_measured_reg.estimated_duration_ms = 20_000;
         assert!(!is_heavy_compile_crate(&medium_measured_reg));
+    }
+
+    #[tokio::test]
+    async fn is_heavy_compile_crate_includes_cold_dtlto_link_leader_and_grants_16_pf_slots() {
+        let dir = TempDir::new().unwrap();
+        let cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            ..Config::default()
+        };
+        let state = CoordinatorState::open(&cfg).unwrap();
+
+        let tc = ToolchainInfo {
+            rustc_release: "1.99.0-nightly".to_string(),
+            commit_hash: "abcdef1234567890".to_string(),
+            commit_date: "2026-11-03".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: "23.0".to_string(),
+            target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
+            parallel_frontend_supported: true,
+            supports_sysroot_lld_linking: true,
+            supports_bundled_rust_lld: true,
+            supports_dtlto_leader: true,
+            ..Default::default()
+        };
+
+        let reg_worker = |id: &str| {
+            let sid = state.alloc_session_id();
+            let (tx, _rx) = mpsc::channel(32);
+            let (sd_tx, _sd_rx) = oneshot::channel();
+            state.register_worker(
+                sid,
+                WorkerRegister {
+                    worker_id: id.to_string(),
+                    cpu_cores: 48,
+                    max_concurrent_jobs: 48,
+                    toolchains: vec![tc.clone()],
+                    sandbox_mode: SANDBOX_MODE_LINUX_NS.to_string(),
+                    tenant_pool: crate::config::DEFAULT_TENANT_POOL.to_string(),
+                    supports_tree_bundles: true,
+                    ..Default::default()
+                },
+                tx,
+                sd_tx,
+            );
+            sid
+        };
+        let sid_prewarmed = reg_worker("w-prewarmed");
+
+        let rlib_digest = blake3::hash(b"cold-dtlto-leader-rlib").to_hex().to_string();
+        let req = ExecuteRequest {
+            protocol_version: PROTOCOL_VERSION,
+            driver_kind: crate::proto::DriverKind::Rustc as i32,
+            rustc_release: "1.99.0-nightly".to_string(),
+            rustc_commit_hash: "abcdef1234567890".to_string(),
+            rustc_commit_date: "2026-11-03".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: "23.0".to_string(),
+            link_mode: crate::proto::LinkMode::ClientVirtualSysroot as i32,
+            thinlto_mode: crate::proto::ThinLtoMode::ScopedRlibDtlto as i32,
+            normalized_args: vec![
+                "--crate-name".to_string(),
+                "cold_dtlto_bin".to_string(),
+                "--crate-type".to_string(),
+                "bin".to_string(),
+                "src/main.rs".to_string(),
+            ],
+            input_manifest: vec![crate::proto::InputFile {
+                canonical_path: "deps/libgiant.rlib".to_string(),
+                kind: crate::proto::InputKind::Regular as i32,
+                digest: rlib_digest.clone(),
+                ..Default::default()
+            }],
+            is_workspace_crate: true,
+            estimated_duration_ms: 0,
+            source_bytes: 512,
+            parallel_frontend_threads: 16,
+            ..Default::default()
+        };
+
+        assert!(should_allocate_multicore_slots(&cfg.coordinator, &req));
+        assert!(is_heavy_compile_crate(&req));
+
+        let assigned = match state.try_assign_job(&req, None) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned cold DTLTO link leader, got {other:?}"),
+        };
+        assert_eq!(assigned.worker_id, "w-prewarmed");
+        assert_eq!(assigned.parallel_frontend_threads, 16);
+        assert_eq!(assigned.cpu_slots, 16);
+        state.finish_job(
+            sid_prewarmed,
+            &assigned.job_id,
+            JobEvent::Failed("cleanup".to_string()),
+        );
+
+        let _sid_idle = reg_worker("w-idle");
+        state.record_prewarmed_rlib("", &rlib_digest, 64 * 1024 * 1024, "w-prewarmed");
+
+        let filler_req = ExecuteRequest {
+            protocol_version: PROTOCOL_VERSION,
+            driver_kind: crate::proto::DriverKind::Rustc as i32,
+            rustc_release: "1.99.0-nightly".to_string(),
+            rustc_commit_hash: "abcdef1234567890".to_string(),
+            rustc_commit_date: "2026-11-03".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: "23.0".to_string(),
+            normalized_args: vec![
+                "--crate-type".to_string(),
+                "rlib".to_string(),
+                "-C".to_string(),
+                "codegen-units=36".to_string(),
+                "src/lib.rs".to_string(),
+            ],
+            is_workspace_crate: true,
+            estimated_duration_ms: 20_000,
+            source_bytes: 256 * 1024,
+            ..Default::default()
+        };
+        let filler = match state.try_assign_job(&filler_req, Some("w-idle")) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned filler job on w-prewarmed, got {other:?}"),
+        };
+        assert_eq!(filler.worker_id, "w-prewarmed");
+        assert_eq!(filler.cpu_slots, 36);
+
+        let affinity_assigned = match state.try_assign_job(&req, None) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned cold DTLTO link leader with affinity, got {other:?}"),
+        };
+        assert_eq!(affinity_assigned.worker_id, "w-prewarmed");
+
+        state.finish_job(
+            sid_prewarmed,
+            &affinity_assigned.job_id,
+            JobEvent::Failed("cleanup".to_string()),
+        );
+        state.finish_job(
+            sid_prewarmed,
+            &filler.job_id,
+            JobEvent::Failed("cleanup".to_string()),
+        );
     }
 
     #[tokio::test]
