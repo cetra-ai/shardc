@@ -996,6 +996,9 @@ pub enum DaemonRequest {
         hint_key: String,
         hint: crate::client::build_script_hints::BuildScriptHintRecord,
     },
+    HoldBuildLease {
+        build_id: String,
+    },
     GetInfo,
     Shutdown,
 }
@@ -4352,6 +4355,11 @@ pub struct UdsClaimGuard {
     _stream: IpcStream,
 }
 
+#[derive(Debug)]
+pub struct BuildLeaseGuard {
+    _stream: crate::client::ipc::IpcStream,
+}
+
 struct DaemonState {
     jobserver: LocalSlotBroker,
     hash_cache: Arc<FileHashCache>,
@@ -4427,6 +4435,8 @@ struct DaemonState {
     in_flight_downloads: InFlightDownloadMap,
     missing_stubs_builds: std::sync::Mutex<HashMap<String, (Instant, u32)>>,
     swept_target_epochs: std::sync::Mutex<HashMap<(String, PathBuf), (String, u64)>>,
+    pub(crate) speculative_bs:
+        Arc<crate::client::build_script_speculative::SpeculativeBuildScriptManager>,
 }
 
 type ShadowNegativeCache = std::sync::Mutex<HashMap<(String, String, String), (String, Instant)>>;
@@ -4836,12 +4846,24 @@ impl DaemonState {
     }
 
     fn reap_stale_registered_builds(&self, max_age: Duration) {
-        let mut guard = self
-            .registered_builds
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        guard.retain(|_, b| b.last_activity_at.elapsed() < max_age);
-        drop(guard);
+        let mut reaped_ids = Vec::new();
+        {
+            let mut guard = self
+                .registered_builds
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            guard.retain(|id, b| {
+                let keep = b.last_activity_at.elapsed() < max_age;
+                if !keep {
+                    reaped_ids.push(id.clone());
+                }
+                keep
+            });
+        }
+        for id in reaped_ids {
+            self.speculative_bs.cancel_build(&id);
+            let _ = self.speculative_bs.take_mismatch_retry_needed(&id);
+        }
         let mut missing_guard = self
             .missing_stubs_builds
             .lock()
@@ -7067,6 +7089,9 @@ pub async fn run_daemon_with_shutdown(
         in_flight_downloads: Arc::new(std::sync::Mutex::new(HashMap::new())),
         missing_stubs_builds: std::sync::Mutex::new(HashMap::new()),
         swept_target_epochs: std::sync::Mutex::new(HashMap::new()),
+        speculative_bs: Arc::new(
+            crate::client::build_script_speculative::SpeculativeBuildScriptManager::new(),
+        ),
     });
 
     let tick_interval = idle_timeout
@@ -7210,6 +7235,8 @@ pub async fn run_daemon_with_shutdown(
             }
         }
     }
+
+    state.speculative_bs.cancel_all();
 
     tokio::join!(
         state.drain_background_c_puts(BG_C_PUT_SHUTDOWN_DRAIN_TIMEOUT),
@@ -8893,6 +8920,8 @@ async fn handle_connection_with_guard(
             exit_code,
             wall_ms,
         } => {
+            state.speculative_bs.cancel_build(&build_id);
+            let _ = state.speculative_bs.take_mismatch_retry_needed(&build_id);
             {
                 let mut reg = state
                     .registered_builds
@@ -9606,6 +9635,25 @@ async fn handle_connection_with_guard(
             .await?;
         }
 
+        DaemonRequest::HoldBuildLease { build_id } => {
+            if write_json_frame(&mut write_half, &DaemonResponse::Ack)
+                .await
+                .is_err()
+            {
+                state.speculative_bs.cancel_build(&build_id);
+                return Ok(());
+            }
+            let mut shutdown_rx = state.rpc_shutdown_tx.subscribe();
+            tokio::select! {
+                _ = wait_for_uds_eof(&mut read_half) => {
+                    state.speculative_bs.cancel_build(&build_id);
+                }
+                _ = shutdown_rx.wait_for(|&v| v) => {
+                    state.speculative_bs.cancel_build(&build_id);
+                }
+            }
+        }
+
         DaemonRequest::GetInfo => {
             let mut connected_urls = BTreeSet::new();
             {
@@ -9694,6 +9742,7 @@ async fn handle_connection_with_guard(
         }
 
         DaemonRequest::Shutdown => {
+            state.speculative_bs.cancel_all();
             tokio::join!(
                 state.drain_background_c_puts(BG_C_PUT_SHUTDOWN_DRAIN_TIMEOUT),
                 state.drain_bg_bs_puts(BG_BS_PUT_SHUTDOWN_DRAIN_TIMEOUT),
@@ -21427,6 +21476,23 @@ impl DaemonClient {
         }
     }
 
+    pub async fn hold_build_lease(&self, build_id: String) -> anyhow::Result<BuildLeaseGuard> {
+        let mut stream = IpcStream::connect(&self.socket_path)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to connect to daemon socket {}",
+                    self.socket_path.display()
+                )
+            })?;
+        write_json_frame(&mut stream, &DaemonRequest::HoldBuildLease { build_id }).await?;
+        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            DaemonResponse::Ack => Ok(BuildLeaseGuard { _stream: stream }),
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
     pub async fn get_base_sysroot(
         &self,
         target_triple: &str,
@@ -22927,6 +22993,9 @@ esac
             in_flight_downloads: Arc::new(std::sync::Mutex::new(HashMap::new())),
             missing_stubs_builds: std::sync::Mutex::new(HashMap::new()),
             swept_target_epochs: std::sync::Mutex::new(HashMap::new()),
+            speculative_bs: Arc::new(
+                crate::client::build_script_speculative::SpeculativeBuildScriptManager::new(),
+            ),
         };
 
         let (c1, slots1) = state.try_claim_local_slot().expect("first claim");
@@ -23074,6 +23143,9 @@ esac
             in_flight_downloads: Arc::new(std::sync::Mutex::new(HashMap::new())),
             missing_stubs_builds: std::sync::Mutex::new(HashMap::new()),
             swept_target_epochs: std::sync::Mutex::new(HashMap::new()),
+            speculative_bs: Arc::new(
+                crate::client::build_script_speculative::SpeculativeBuildScriptManager::new(),
+            ),
         });
 
         // 1. Speculative permit blocks while a normal permit is held and wakes immediately on release.
@@ -23295,6 +23367,9 @@ esac
             in_flight_downloads: Arc::new(std::sync::Mutex::new(HashMap::new())),
             missing_stubs_builds: std::sync::Mutex::new(HashMap::new()),
             swept_target_epochs: std::sync::Mutex::new(HashMap::new()),
+            speculative_bs: Arc::new(
+                crate::client::build_script_speculative::SpeculativeBuildScriptManager::new(),
+            ),
         };
 
         // 1. Unit behavior: mark, check, forget, clear, and bounding.
@@ -24471,6 +24546,9 @@ esac
             in_flight_downloads: Arc::new(std::sync::Mutex::new(HashMap::new())),
             missing_stubs_builds: std::sync::Mutex::new(HashMap::new()),
             swept_target_epochs: std::sync::Mutex::new(HashMap::new()),
+            speculative_bs: Arc::new(
+                crate::client::build_script_speculative::SpeculativeBuildScriptManager::new(),
+            ),
         })
     }
 
@@ -43992,6 +44070,9 @@ esac
                 in_flight_downloads: Arc::new(std::sync::Mutex::new(HashMap::new())),
                 missing_stubs_builds: std::sync::Mutex::new(HashMap::new()),
                 swept_target_epochs: std::sync::Mutex::new(HashMap::new()),
+                speculative_bs: Arc::new(
+                    crate::client::build_script_speculative::SpeculativeBuildScriptManager::new(),
+                ),
             }
         }
 
@@ -50450,6 +50531,9 @@ esac
             in_flight_downloads: Arc::new(std::sync::Mutex::new(HashMap::new())),
             missing_stubs_builds: std::sync::Mutex::new(HashMap::new()),
             swept_target_epochs: std::sync::Mutex::new(HashMap::new()),
+            speculative_bs: Arc::new(
+                crate::client::build_script_speculative::SpeculativeBuildScriptManager::new(),
+            ),
         });
 
         let uds_listener = UnixListener::bind(&sock_path).unwrap();
@@ -50759,6 +50843,9 @@ esac
                 in_flight_downloads: Arc::new(std::sync::Mutex::new(HashMap::new())),
                 missing_stubs_builds: std::sync::Mutex::new(HashMap::new()),
                 swept_target_epochs: std::sync::Mutex::new(HashMap::new()),
+                speculative_bs: Arc::new(
+                    crate::client::build_script_speculative::SpeculativeBuildScriptManager::new(),
+                ),
             })
         };
 
@@ -51177,6 +51264,9 @@ esac
                 in_flight_downloads: Arc::new(std::sync::Mutex::new(HashMap::new())),
                 missing_stubs_builds: std::sync::Mutex::new(HashMap::new()),
                 swept_target_epochs: std::sync::Mutex::new(HashMap::new()),
+                speculative_bs: Arc::new(
+                    crate::client::build_script_speculative::SpeculativeBuildScriptManager::new(),
+                ),
             });
             let uds_listener = UnixListener::bind(&sock_path).unwrap();
             let srv = Arc::clone(&state);
@@ -51802,6 +51892,9 @@ esac
                 in_flight_downloads: Arc::new(std::sync::Mutex::new(HashMap::new())),
                 missing_stubs_builds: std::sync::Mutex::new(HashMap::new()),
                 swept_target_epochs: std::sync::Mutex::new(HashMap::new()),
+                speculative_bs: Arc::new(
+                    crate::client::build_script_speculative::SpeculativeBuildScriptManager::new(),
+                ),
             });
             let uds_listener = UnixListener::bind(&sock_path).unwrap();
             let srv = Arc::clone(&state);
@@ -52251,6 +52344,9 @@ esac
             in_flight_downloads: Arc::new(std::sync::Mutex::new(HashMap::new())),
             missing_stubs_builds: std::sync::Mutex::new(HashMap::new()),
             swept_target_epochs: std::sync::Mutex::new(HashMap::new()),
+            speculative_bs: Arc::new(
+                crate::client::build_script_speculative::SpeculativeBuildScriptManager::new(),
+            ),
         });
 
         let uds_listener = UnixListener::bind(&sock_path).unwrap();
@@ -55473,6 +55569,122 @@ esac
             .unwrap()
             .expect("hint must be persisted in local_ac");
         assert_eq!(stored, hint);
+
+        uds_task.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daemon_hold_build_lease_eof_cancels_speculative_build_script_jobs() {
+        use crate::client::build_script_speculative::{
+            InternalRunObservedRequest, SpeculativeJobOutcome,
+        };
+        use crate::platform::canonicalize_clean;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = make_daemon_state_for_test(dir.path());
+        let sock_path = dir.path().join("daemon.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let srv = Arc::clone(&state);
+        let uds_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let s = Arc::clone(&srv);
+                tokio::spawn(async move {
+                    let _ = handle_connection_with_guard(s, stream, None).await;
+                });
+            }
+        });
+
+        let client = DaemonClient::for_socket(&sock_path);
+        let lease = client
+            .hold_build_lease("b-lease-1".to_string())
+            .await
+            .expect("hold_build_lease should return Ack");
+
+        let pkg_dir = dir.path().join("target/debug/build/foo-lease");
+        let out_dir = pkg_dir.join("out");
+        let tmp_parent = dir.path().join("tmp");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        std::fs::create_dir_all(&tmp_parent).unwrap();
+        std::fs::write(pkg_dir.join("output"), b"cargo:rustc-cfg=speculative\n").unwrap();
+        std::fs::write(pkg_dir.join("root-output"), b"/tmp/out").unwrap();
+        std::fs::write(pkg_dir.join("invoked.timestamp"), b"1").unwrap();
+
+        let ready_file = dir.path().join("lease-helper.ready");
+        let helper = dir.path().join("mock-lease-helper.sh");
+        std::fs::write(
+            &helper,
+            format!(
+                "#!/bin/sh\ntouch \"{}\"\nsleep 30\n",
+                ready_file.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&helper).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&helper, perms).unwrap();
+
+        let canon_out = canonicalize_clean(&out_dir).unwrap();
+        let req = InternalRunObservedRequest {
+            manifest_dir: dir.path().to_path_buf(),
+            out_dir: out_dir.clone(),
+            private_tmp_parent: tmp_parent,
+            real_binary_path: PathBuf::from("/bin/true"),
+            rustc_sysroot: None,
+            cargo_host_target_lib_dirs: Vec::new(),
+            relocatable_dep_roots: Vec::new(),
+            shardc_readonly_paths: Vec::new(),
+            shardc_rw_dirs: Vec::new(),
+            shardc_staging_dir: None,
+            daemon_socket_path: None,
+            daemon_socket_parent_dir: None,
+            outer_path_entries: Vec::new(),
+            allow_tier2: false,
+            private_jobserver_tokens: 4,
+            program: PathBuf::from("/bin/true"),
+            args: Vec::new(),
+            current_dir: dir.path().to_path_buf(),
+            env: Vec::new(),
+        };
+
+        state
+            .speculative_bs
+            .start_job(
+                "b-lease-1".to_string(),
+                canon_out.clone(),
+                "hk-lease-1".to_string(),
+                vec!["cargo:rustc-cfg=speculative".to_string()],
+                helper,
+                req,
+                None,
+            )
+            .unwrap();
+
+        let ready_deadline = Instant::now() + Duration::from_secs(5);
+        while !ready_file.exists() {
+            assert!(
+                Instant::now() < ready_deadline,
+                "helper script did not start in time"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Dropping BuildLeaseGuard closes the UDS stream (simulating SIGINT/SIGKILL EOF).
+        drop(lease);
+
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(2),
+            state.speculative_bs.wait_for_out_dir(&canon_out),
+        )
+        .await
+        .expect("speculative job must cancel within 2s after BuildLeaseGuard EOF");
+        assert_eq!(outcome, Some(SpeculativeJobOutcome::Cancelled));
+        assert!(!pkg_dir.join("output").exists());
+        assert!(!pkg_dir.join("root-output").exists());
+        assert!(!pkg_dir.join("invoked.timestamp").exists());
 
         uds_task.abort();
     }

@@ -2455,8 +2455,16 @@ pub async fn run_cargo(
 
     let mut active_build_id: Option<String> = None;
     let mut build_started: Option<Instant> = None;
+    let mut build_lease: Option<crate::client::daemon::BuildLeaseGuard> = None;
     if let (Some(dc), Some(tpl)) = (daemon.as_ref(), build_start_template.as_ref()) {
         let (build_id, started) = tpl.start_build(dc).await;
+        build_lease = tokio::time::timeout(
+            Duration::from_millis(200),
+            dc.hold_build_lease(build_id.clone()),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok);
         cmd.env("SHARDC_BUILD_ID", &build_id);
         active_build_id = Some(build_id);
         build_started = Some(started);
@@ -2734,6 +2742,7 @@ pub async fn run_cargo(
                 dc.finish_build(build_id, exit_code, wall_ms),
             )
             .await;
+            drop(build_lease.take());
 
             if let Some(target_root) = effective_thin_target_dir.as_ref() {
                 let _ = tokio::time::timeout(
@@ -2754,6 +2763,13 @@ pub async fn run_cargo(
 
             if let Some(tpl) = build_start_template.as_ref() {
                 let (retry_build_id, retry_started) = tpl.start_build(dc).await;
+                build_lease = tokio::time::timeout(
+                    Duration::from_millis(200),
+                    dc.hold_build_lease(retry_build_id.clone()),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok);
                 cmd.env("SHARDC_BUILD_ID", &retry_build_id);
                 active_build_id = Some(retry_build_id);
                 build_started = Some(retry_started);
@@ -2790,6 +2806,7 @@ pub async fn run_cargo(
         .and_then(Result::ok)
         .flatten();
     }
+    drop(build_lease);
 
     let force_summary = std::env::var("SHARDC_SUMMARY")
         .ok()
