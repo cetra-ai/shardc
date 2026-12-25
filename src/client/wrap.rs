@@ -5812,6 +5812,7 @@ async fn run_wrap_traced(
             "crate references env var blocked from automatic remote forwarding as a potential secret; add it to client.forward_env to opt in, or compile locally"
         );
     }
+    let skip_unused_out_dir = can_skip_unused_out_dir(&classified, &env_result);
     let mut normalized_env = env_result.env_vars;
     let mut uses_canonical_path_env_macro = env_result.uses_canonical_path_env_macro;
     let mut env_scan_truncated = env_result.env_scan_truncated;
@@ -6023,6 +6024,7 @@ async fn run_wrap_traced(
                 CollectOptions {
                     use_tree_bundles: use_bundles_this_attempt,
                     out_dir_hygiene: config.client.out_dir_hygiene,
+                    skip_unused_out_dir,
                 },
             )
             .await;
@@ -7703,6 +7705,7 @@ async fn run_wrap_traced(
         CollectOptions {
             use_tree_bundles: false,
             out_dir_hygiene: config.client.out_dir_hygiene,
+            skip_unused_out_dir,
         },
     );
     if let (Some(t), Some(started)) = (trace.as_mut(), collect_started) {
@@ -11515,6 +11518,7 @@ async fn try_client_assembler_sharding(
             CollectOptions {
                 use_tree_bundles: use_bundles_this_attempt,
                 out_dir_hygiene: config.client.out_dir_hygiene,
+                skip_unused_out_dir: false,
             },
         )
         .await;
@@ -12764,6 +12768,18 @@ mod exec_stub_target_tests {
         assert_eq!(fs::read(&dll_dest).unwrap(), dll_bytes);
         assert!(!has_pe_exec_stub_magic_file(&dll_dest));
     }
+}
+
+fn can_skip_unused_out_dir(
+    classified: &crate::client::classify::ClassifiedRemote,
+    env_result: &crate::client::env::CollectedEnvResult,
+) -> bool {
+    !classified.is_proc_macro_crate
+        && classified
+            .direct_externs
+            .iter()
+            .all(|ext| ext.crate_name == "libc")
+        && env_result.proves_crate_source_does_not_read_out_dir()
 }
 
 #[cfg(all(test, unix))]
@@ -30562,5 +30578,78 @@ exec "{real_rustc}" "$@"
                 "native=/ws/target/debug/build/jemalloc-abc/out/after_dd",
             ])
         );
+    }
+
+    #[test]
+    fn can_skip_unused_out_dir_rejects_non_libc_externs_and_proc_macro() {
+        use crate::client::classify::{CrateTimeKind, DirectExtern, RemoteLinkKind};
+        use crate::client::env::CollectedEnvResult;
+
+        let base_classified = ClassifiedRemote {
+            input_rs_abs: PathBuf::from("/pkg/src/lib.rs"),
+            input_rs_arg_idx: 0,
+            input_rs_is_relative: true,
+            client_out_dir: PathBuf::from("/target/debug/deps"),
+            derived_target_root: None,
+            cargo_target_dir: None,
+            target_triple: None,
+            crate_name: Some("tikv_jemalloc_sys".to_string()),
+            opt_level: "0".to_string(),
+            split_debuginfo: None,
+            is_metadata_only: false,
+            is_proc_macro_crate: false,
+            crate_time_kind: CrateTimeKind::Lib,
+            remote_link_kind: RemoteLinkKind::None,
+            json_artifacts_requested: false,
+            direct_externs: Vec::new(),
+            dep_search_dirs: Vec::new(),
+            native_search_dirs: Vec::new(),
+            verbatim_static_files: Vec::new(),
+            cli_native_libs: Vec::new(),
+            external_native_search_dirs: Vec::new(),
+            external_framework_search_dirs: Vec::new(),
+            requires_external_native_linking: false,
+            has_user_src_remap: false,
+            has_any_user_remap_prefix: false,
+            debuginfo_enabled: false,
+            linker_plugin_lto: false,
+            transparent_thinlto_eligible_args: false,
+            extra_filename: None,
+            normalized_args: vec!["src/lib.rs".to_string()],
+        };
+        let clean_env = CollectedEnvResult {
+            rs_scan_completed: true,
+            ..Default::default()
+        };
+
+        // 1. Empty direct_externs -> true.
+        assert!(can_skip_unused_out_dir(&base_classified, &clean_env));
+
+        // 2. libc-only direct_externs -> true.
+        let mut with_libc = base_classified.clone();
+        with_libc.direct_externs.push(DirectExtern {
+            arg_idx: 1,
+            attached_eq: false,
+            prefix_with_eq: "--extern".to_string(),
+            crate_name: "libc".to_string(),
+            path: PathBuf::from("/target/debug/deps/liblibc.rlib"),
+        });
+        assert!(can_skip_unused_out_dir(&with_libc, &clean_env));
+
+        // 3. Non-libc direct_extern (e.g. tonic) -> false.
+        let mut with_tonic = with_libc.clone();
+        with_tonic.direct_externs.push(DirectExtern {
+            arg_idx: 2,
+            attached_eq: false,
+            prefix_with_eq: "--extern".to_string(),
+            crate_name: "tonic".to_string(),
+            path: PathBuf::from("/target/debug/deps/libtonic.rlib"),
+        });
+        assert!(!can_skip_unused_out_dir(&with_tonic, &clean_env));
+
+        // 4. is_proc_macro_crate == true -> false.
+        let mut proc_macro = base_classified;
+        proc_macro.is_proc_macro_crate = true;
+        assert!(!can_skip_unused_out_dir(&proc_macro, &clean_env));
     }
 }
