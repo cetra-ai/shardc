@@ -37,11 +37,17 @@ pub const XLARGE_BITCODE_SPLIT_THRESHOLD_BYTES: u64 =
     crate::dtlto_validate::RLIB_SPLIT_XLARGE_MEMBER_BYTES;
 pub const MEGA_BITCODE_SPLIT_THRESHOLD_BYTES: u64 =
     crate::dtlto_validate::RLIB_SPLIT_MEGA_MEMBER_BYTES;
+pub const GIGA_BITCODE_SPLIT_THRESHOLD_BYTES: u64 =
+    crate::dtlto_validate::RLIB_SPLIT_GIGA_MEMBER_BYTES;
+pub const TERA_BITCODE_SPLIT_THRESHOLD_BYTES: u64 =
+    crate::dtlto_validate::RLIB_SPLIT_TERA_MEMBER_BYTES;
 pub const SMALL_BITCODE_SPLIT_WAYS: usize = crate::dtlto_validate::RLIB_SPLIT_WAYS_SMALL;
 pub const MEDIUM_BITCODE_SPLIT_WAYS: usize = crate::dtlto_validate::RLIB_SPLIT_WAYS_MEDIUM;
 pub const GIANT_BITCODE_SPLIT_WAYS: usize = crate::dtlto_validate::RLIB_SPLIT_WAYS_DEFAULT;
 pub const XLARGE_BITCODE_SPLIT_WAYS: usize = crate::dtlto_validate::RLIB_SPLIT_WAYS_XLARGE;
 pub const MEGA_BITCODE_SPLIT_WAYS: usize = crate::dtlto_validate::RLIB_SPLIT_WAYS_MEGA;
+pub const GIGA_BITCODE_SPLIT_WAYS: usize = crate::dtlto_validate::RLIB_SPLIT_WAYS_GIGA;
+pub const TERA_BITCODE_SPLIT_WAYS: usize = crate::dtlto_validate::RLIB_SPLIT_WAYS_TERA;
 /// Timeout per giant bitcode member split (covers `shardc-bc-split` or 3-tool fallback).
 /// A 1.5 GiB `codegen-units=1` member (e.g. `libdatabend_common_functions`) takes ~183s idle
 /// and ~260–350s under concurrent build contention, so 600s avoids spurious unsplit fallback.
@@ -57,8 +63,9 @@ const PROACTIVE_PREWARM_MAX_QUEUE: usize = 256;
 pub const INTERNAL_UNIQUIFY_BC_SUBCOMMAND: &str = "__internal-uniquify-bc";
 
 /// Selects the `llvm-split` partition count for an eligible giant bitcode member:
-/// `32` slices for monoliths `>= 384 MiB` (e.g. `databend_common_functions` 587 MiB cgu.00),
-/// `16` slices for `80..384 MiB`, `8` slices for `40..80 MiB`, `4` slices for `20..40 MiB`,
+/// `128` slices for monoliths `>= 640 MiB`, `64` slices for `320..640 MiB` (e.g.
+/// `databend_common_functions` 587 MiB cgu.00), `32` slices for `160..320 MiB`,
+/// `16` slices for `80..160 MiB`, `8` slices for `40..80 MiB`, `4` slices for `20..40 MiB`,
 /// and `2` slices for `10..20 MiB`.
 pub(crate) fn giant_bitcode_split_ways(member_bytes: u64) -> usize {
     crate::dtlto_validate::rlib_split_expected_ways(member_bytes)
@@ -1234,7 +1241,7 @@ pub enum CachedRlibMember {
 }
 
 pub const CACHED_RLIB_MANIFEST_VERSION_UNSPLIT: u32 = 4;
-pub const CACHED_RLIB_MANIFEST_VERSION_SPLIT: u32 = 9;
+pub const CACHED_RLIB_MANIFEST_VERSION_SPLIT: u32 = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CachedRlibSplitSlice {
@@ -1252,9 +1259,9 @@ pub struct CachedRlibSplitMember {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CachedRlibManifest {
-    /// `4` for unsplit entries (`split_llvm_major == 0`), `9` for split entries
-    /// (uniquified + `has_embedded_llvmbc` + adaptive 2/4/8/16/32-way split schema with `.dwo`
-    /// members skipped, invalidating pre-existing v1–v8 manifests).
+    /// `4` for unsplit entries (`split_llvm_major == 0`), `10` for split entries
+    /// (uniquified + `has_embedded_llvmbc` + adaptive 2/4/8/16/32/64/128-way split schema with
+    /// `.dwo` members skipped, invalidating pre-existing v1–v9 manifests).
     pub version: u32,
     pub pure_native: bool,
     #[serde(default)]
@@ -4475,19 +4482,6 @@ impl ProactiveRlibPrewarmer {
             let cancel = Arc::clone(&self.cancel);
             let name = format!("shardc-rlib-prewarm-{worker_idx}");
             match std::thread::Builder::new().name(name).spawn(move || {
-                #[cfg(target_os = "linux")]
-                {
-                    // On Linux NPTL, setpriority(PRIO_PROCESS, 0, 10) lowers only this background
-                    // prewarm thread's nice value (and any shardc-bc-split / llvm-split / opt
-                    // children it spawns), yielding to foreground 48-slot rustc jobs (~9:1 CFS
-                    // weight ratio) while avoiding extreme starvation if a foreground StageInputs
-                    // link leader coalesces onto an in-flight prewarm singleflight leader.
-                    // SAFETY: setpriority with PRIO_PROCESS and pid 0 is a safe Linux syscall
-                    // with no pointer arguments; failure is non-fatal (best-effort deprioritization).
-                    unsafe {
-                        let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 10);
-                    }
-                }
                 loop {
                     let job = {
                         let mut q = state.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -7359,8 +7353,24 @@ cat "$in" > "$out"
             MEGA_BITCODE_SPLIT_WAYS
         );
         assert_eq!(
-            giant_bitcode_split_ways(587 * 1024 * 1024),
+            giant_bitcode_split_ways(GIGA_BITCODE_SPLIT_THRESHOLD_BYTES - 1),
             MEGA_BITCODE_SPLIT_WAYS
+        );
+        assert_eq!(
+            giant_bitcode_split_ways(GIGA_BITCODE_SPLIT_THRESHOLD_BYTES),
+            GIGA_BITCODE_SPLIT_WAYS
+        );
+        assert_eq!(
+            giant_bitcode_split_ways(587 * 1024 * 1024),
+            GIGA_BITCODE_SPLIT_WAYS
+        );
+        assert_eq!(
+            giant_bitcode_split_ways(TERA_BITCODE_SPLIT_THRESHOLD_BYTES - 1),
+            GIGA_BITCODE_SPLIT_WAYS
+        );
+        assert_eq!(
+            giant_bitcode_split_ways(TERA_BITCODE_SPLIT_THRESHOLD_BYTES),
+            TERA_BITCODE_SPLIT_WAYS
         );
         // Cache reopen loads and validates the _e0_s23 manifest cleanly.
         let reopened = RlibUnpackCache::open(&cas_ok, 64 * 1024 * 1024).unwrap();
@@ -8945,6 +8955,11 @@ cat "$in" > "$out"
         stale_v8_split.version = 8;
         let dir_v8 = copy_entry("stale_v8", &stale_v8_split);
         assert!(RlibUnpackCache::load_and_validate_manifest(&dir_v8, true).is_none());
+
+        let mut stale_v9_split = manifest.clone();
+        stale_v9_split.version = 9;
+        let dir_v9 = copy_entry("stale_v9", &stale_v9_split);
+        assert!(RlibUnpackCache::load_and_validate_manifest(&dir_v9, true).is_none());
     }
 
     #[test]
@@ -10516,7 +10531,7 @@ cat "$in" > "$out"
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn proactive_prewarm_worker_runs_at_nice_10_without_lowering_caller_thread() {
+    fn proactive_prewarm_worker_inherits_caller_nice_without_deprioritizing() {
         use std::sync::atomic::AtomicI32;
 
         #[derive(Debug)]
@@ -10629,11 +10644,7 @@ cat "$in" > "$out"
         assert!(*finished.0, "prewarm publisher must complete within 10s");
 
         let recorded_worker_nice = worker_nice.load(Ordering::Acquire);
-        if caller_nice <= 10 {
-            assert_eq!(recorded_worker_nice, 10);
-        } else {
-            assert!(recorded_worker_nice >= 10);
-        }
+        assert_eq!(recorded_worker_nice, caller_nice);
         let caller_nice_after = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
         assert_eq!(caller_nice_after, caller_nice);
 
