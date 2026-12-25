@@ -59,8 +59,8 @@ const PROACTIVE_PREWARM_NICE: i32 = 5;
 pub const INTERNAL_UNIQUIFY_BC_SUBCOMMAND: &str = "__internal-uniquify-bc";
 
 /// Selects the bitcode split partition count for an eligible giant bitcode member:
-/// `32` slices for `>= 80 MiB` (e.g. `databend_query` 87.9 MiB / `databend_common_functions`),
-/// `16` slices for `56..80 MiB`, `8` slices for `32..56 MiB`, `4` slices for `20..32 MiB`,
+/// `32` slices for monoliths `>= 384 MiB` (e.g. `databend_common_functions` 587 MiB cgu.00),
+/// `16` slices for `80..384 MiB`, `8` slices for `40..80 MiB`, `4` slices for `20..40 MiB`,
 /// and `2` slices for `10..20 MiB`.
 pub(crate) fn giant_bitcode_split_ways(member_bytes: u64) -> usize {
     crate::dtlto_validate::rlib_split_expected_ways(member_bytes)
@@ -1279,7 +1279,7 @@ pub enum CachedRlibMember {
 }
 
 pub const CACHED_RLIB_MANIFEST_VERSION_UNSPLIT: u32 = 4;
-pub const CACHED_RLIB_MANIFEST_VERSION_SPLIT: u32 = 12;
+pub const CACHED_RLIB_MANIFEST_VERSION_SPLIT: u32 = 13;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CachedRlibSplitSlice {
@@ -1297,9 +1297,9 @@ pub struct CachedRlibSplitMember {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CachedRlibManifest {
-    /// `4` for unsplit entries (`split_llvm_major == 0`), `12` for split entries
+    /// `4` for unsplit entries (`split_llvm_major == 0`), `13` for split entries
     /// (uniquified + `has_embedded_llvmbc` + adaptive 2/4/8/16/32-way split schema at
-    /// 10/20/32/56/80 MiB with `.dwo` members skipped, invalidating pre-existing v1–v11 manifests).
+    /// 10/20/40/80/384 MiB with `.dwo` members skipped, invalidating pre-existing v1–v12 manifests).
     pub version: u32,
     pub pure_native: bool,
     #[serde(default)]
@@ -9625,6 +9625,11 @@ cat "$in" > "$out"
         stale_v11_split.version = 11;
         let dir_v11 = copy_entry("stale_v11", &stale_v11_split);
         assert!(RlibUnpackCache::load_and_validate_manifest(&dir_v11, true).is_none());
+
+        let mut stale_v12_split = manifest.clone();
+        stale_v12_split.version = 12;
+        let dir_v12 = copy_entry("stale_v12", &stale_v12_split);
+        assert!(RlibUnpackCache::load_and_validate_manifest(&dir_v12, true).is_none());
     }
 
     #[test]

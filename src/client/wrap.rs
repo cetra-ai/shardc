@@ -3622,9 +3622,15 @@ fn parse_stage1_speculative_eligibility(
         return None;
     }
     let real_out_dir = real_out_dir?;
-    let effective_target = target_triple
-        .as_deref()
-        .unwrap_or_else(|| crate::toolchain::native_host_default_target_triple().unwrap_or(""));
+    let effective_target = target_triple.as_deref().unwrap_or_else(|| {
+        crate::toolchain::native_host_default_target_triple().unwrap_or(
+            if cfg!(target_os = "linux") {
+                "linux"
+            } else {
+                ""
+            },
+        )
+    });
     let emit_remap_override = match split_debuginfo.as_deref() {
         Some("packed") => return None,
         Some("unpacked") => {
@@ -30971,6 +30977,92 @@ exec "{real_rustc}" "$@"
             ),
             None
         );
+    }
+
+    #[test]
+    fn stage1_tikv_jemalloc_sys_exact_args_classify_remote_eligible() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path();
+        let real_out_dir = cwd.join("target/release/build/tikv-jemalloc-sys/75a1a3c7a67716ec/out");
+        let bs_out_dir = cwd.join("target/release/build/tikv-jemalloc-sys/8e1248560920c151/out");
+        let libc_rmeta = cwd.join("target/release/build/libc/637236424f45e572/out/liblibc-637236424f45e572.rmeta");
+        let lib_rs = cwd.join("src/lib.rs");
+        std::fs::create_dir_all(&real_out_dir).unwrap();
+        std::fs::create_dir_all(libc_rmeta.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(lib_rs.parent().unwrap()).unwrap();
+        std::fs::write(&libc_rmeta, b"dummy").unwrap();
+        std::fs::write(&lib_rs, b"pub fn f() {}\n").unwrap();
+
+        let raw_args: Vec<String> = vec![
+            "--crate-name".into(), "tikv_jemalloc_sys".into(),
+            "--edition=2018".into(),
+            lib_rs.to_string_lossy().into_owned(),
+            "--error-format=json".into(),
+            "--json=diagnostic-rendered-ansi,artifacts,future-incompat,unused-externs-silent".into(),
+            "--crate-type".into(), "lib".into(),
+            "--emit=dep-info,metadata,link".into(),
+            "-Z".into(), "embed-metadata=no".into(),
+            "-C".into(), "opt-level=s".into(),
+            "-C".into(), "linker-plugin-lto".into(),
+            "-C".into(), "codegen-units=1".into(),
+            "-C".into(), "debuginfo=line-tables-only".into(),
+            "-C".into(), "split-debuginfo=unpacked".into(),
+            "-C".into(), "metadata=9f357fe5e1730a9b".into(),
+            "-C".into(), "extra-filename=-75a1a3c7a67716ec".into(),
+            "--out-dir".into(), real_out_dir.to_string_lossy().into_owned(),
+            "-C".into(), "linker=clang".into(),
+            "--extern".into(), format!("libc={}", libc_rmeta.display()),
+            "--cap-lints".into(), "warn".into(),
+            "-C".into(), "link-arg=-fuse-ld=mold".into(),
+            "--force-warn=unused_crate_dependencies".into(),
+            "-L".into(), format!("native={}/build/lib", bs_out_dir.display()),
+            "-l".into(), "static=jemalloc_pic".into(),
+            "-C".into(), "link-arg=-pthread".into(),
+            "--cfg".into(), "prefixed".into(),
+        ];
+
+        let elig = parse_stage1_speculative_eligibility(&raw_args, cwd)
+            .expect("tikv_jemalloc_sys exact args must be Stage 1 eligible");
+        assert!(elig.json_artifacts_requested);
+        assert_eq!(elig.static_lib_filenames, vec!["libjemalloc_pic.a"]);
+        assert!(elig.emit_remap_override.is_some());
+
+        let stage1_tmp = tempfile::Builder::new()
+            .prefix(".shardc-spec-s1-")
+            .tempdir_in(&elig.real_out_dir)
+            .unwrap();
+        let temp_out_dir = stage1_tmp.path().join("out");
+        let fake_native_dir = stage1_tmp.path().join("fake_native");
+        std::fs::create_dir_all(&temp_out_dir).unwrap();
+        std::fs::create_dir_all(&fake_native_dir).unwrap();
+        std::fs::write(fake_native_dir.join("libjemalloc_pic.a"), b"!<arch>\n").unwrap();
+
+        let staged = rewrite_args_for_staging_out_dir(&raw_args, cwd, &temp_out_dir).unwrap();
+        let meta_only = rewrite_stage1_emit_metadata_only(&staged).unwrap();
+        let stage1_args = rewrite_stage1_native_search_args(
+            &meta_only,
+            cwd,
+            &bs_out_dir,
+            &bs_out_dir,
+            &fake_native_dir,
+        );
+        let empty_out_dir = stage1_tmp.path().join("empty_out");
+        std::fs::create_dir_all(&empty_out_dir).unwrap();
+        let target_root = crate::client::classify::derive_target_root_from_out_dir(&elig.real_out_dir);
+        let cls = crate::client::classify::classify_rustc_args(
+            &stage1_args,
+            cwd,
+            Some(cwd),
+            Some(&empty_out_dir),
+            target_root.as_deref(),
+            &[],
+        );
+        match cls {
+            crate::client::classify::Classification::RemoteEligible(c) => {
+                assert!(c.is_metadata_only);
+            }
+            other => panic!("expected RemoteEligible for Stage 1 tikv_jemalloc_sys, got {other:?}"),
+        }
     }
 
     #[test]
