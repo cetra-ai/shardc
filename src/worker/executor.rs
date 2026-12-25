@@ -819,27 +819,37 @@ pub(crate) struct SlotReclaimTracker {
     stable_ticks: u32,
     stable_min_idle: u32,
     required_stable_ticks: u32,
+    arm_min_in_use: u32,
 }
 
 impl SlotReclaimTracker {
+    #[cfg(test)]
     pub(crate) fn new(required_stable_ticks: u32) -> Self {
+        Self::new_with_arm_threshold(required_stable_ticks, 2)
+    }
+
+    pub(crate) fn new_with_arm_threshold(
+        required_stable_ticks: u32,
+        arm_min_in_use: u32,
+    ) -> Self {
         Self {
             armed: false,
             stable_ticks: 0,
             stable_min_idle: 0,
             required_stable_ticks: required_stable_ticks.max(1),
+            arm_min_in_use: arm_min_in_use.max(2),
         }
     }
 
     /// Uses `in_use = current_capacity.saturating_sub(idle_tokens)` (safe against adversarial
     /// sandbox writes making `idle_tokens > current_capacity`).
-    /// Arms once `in_use >= 2`. Once armed, after `required_stable_ticks` consecutive ticks with
-    /// `idle_tokens > 0`, returns `stable_min_idle.min(current_capacity.saturating_sub(1))` and
-    /// resets the window.
+    /// Arms once `in_use >= self.arm_min_in_use`. Once armed, after `required_stable_ticks`
+    /// consecutive ticks with `idle_tokens > 0`, returns
+    /// `stable_min_idle.min(current_capacity.saturating_sub(1))` and resets the window.
     pub(crate) fn observe(&mut self, current_capacity: u32, idle_tokens: u32) -> u32 {
         let in_use = current_capacity.saturating_sub(idle_tokens);
         if !self.armed {
-            if in_use >= 2 {
+            if in_use >= self.arm_min_in_use {
                 self.armed = true;
             } else {
                 return 0;
@@ -866,6 +876,26 @@ impl SlotReclaimTracker {
         } else {
             0
         }
+    }
+}
+
+pub(crate) fn slot_reclaim_arm_min_in_use(
+    current_held_slots: u32,
+    parallel_frontend_threads: u32,
+    pipelined_rmeta_expected: bool,
+) -> u32 {
+    if parallel_frontend_threads >= 2 {
+        if current_held_slots > parallel_frontend_threads {
+            parallel_frontend_threads.saturating_add(1)
+        } else if pipelined_rmeta_expected {
+            2
+        } else {
+            // Cannot distinguish -Z threads=P frontend from codegen when slots <= P without .rmeta;
+            // keep threshold > current_held_slots so tracker never arms prematurely.
+            parallel_frontend_threads.saturating_add(1)
+        }
+    } else {
+        2
     }
 }
 
@@ -8267,6 +8297,8 @@ impl Executor for LocalProcessExecutor {
             drop(pipelined_tx_opt.take());
             None
         };
+        let pipelined_rmeta_expected = pipelined_tx.is_some();
+        let pipelined_rmeta_emitted = Arc::new(AtomicBool::new(false));
         let pipelined_uploaded_digests: Arc<std::sync::Mutex<HashSet<String>>> =
             Arc::new(std::sync::Mutex::new(HashSet::new()));
         let stderr_task = if let Some(pipelined_tx) = pipelined_tx {
@@ -8275,6 +8307,7 @@ impl Executor for LocalProcessExecutor {
             let sandbox_root = sandbox_root_str.to_string();
             let uploader_c = Arc::clone(&cas_uploader);
             let uploaded_digests_c = Arc::clone(&pipelined_uploaded_digests);
+            let rmeta_emitted_c = Arc::clone(&pipelined_rmeta_emitted);
             tokio::spawn(async move {
                 enum PipelinedReadResult {
                     Inline {
@@ -8331,6 +8364,7 @@ impl Executor for LocalProcessExecutor {
                         continue;
                     }
                     pipelined_events += 1;
+                    rmeta_emitted_c.store(true, Ordering::Release);
                     let emit_dir_c = emit_dir.clone();
                     let rel_buf_c = rel_buf.clone();
                     let job_dir_c = job_dir.clone();
@@ -8984,7 +9018,13 @@ impl Executor for LocalProcessExecutor {
             } else {
                 3
             };
-            let mut reclaim_tracker = SlotReclaimTracker::new(required_stable_ticks);
+            let arm_min_in_use = slot_reclaim_arm_min_in_use(
+                current_held_slots,
+                ctx.parallel_frontend_threads,
+                pipelined_rmeta_expected,
+            );
+            let mut reclaim_tracker =
+                SlotReclaimTracker::new_with_arm_threshold(required_stable_ticks, arm_min_in_use);
             let child_spawned_at = std::time::Instant::now();
             let mut stage_done_at: Option<std::time::Instant> = None;
             let mut dist_start_at: Option<std::time::Instant> = None;
@@ -9183,6 +9223,9 @@ impl Executor for LocalProcessExecutor {
                         }
                     }
                     _ = reclaim_interval.tick(), if reclaim_enabled && !lld_boost_handled && dtlto_conn_fut.is_none() => {
+                        if pipelined_rmeta_expected && !pipelined_rmeta_emitted.load(Ordering::Acquire) {
+                            continue;
+                        }
                         if let Some(ref fifo) = private_fifo {
                             let cap = fifo.current_capacity();
                             if cap > 1
@@ -9220,6 +9263,13 @@ impl Executor for LocalProcessExecutor {
                                             if cgroup_guard.is_some() {
                                                 last_cgroup_slots = new_slots;
                                             }
+                                            tracing::debug!(
+                                                job_id = %ctx.job_id,
+                                                drained,
+                                                new_slots,
+                                                elapsed_ms = child_spawned_at.elapsed().as_millis() as u64,
+                                                "reclaimed idle jobserver slots"
+                                            );
                                             if let Some(ref tx) = ctx.slot_control_tx {
                                                 let _ = tx.send(SlotControlMsg::Release(drained));
                                             }
@@ -15109,6 +15159,39 @@ rust-lld: error: unable to find library -l\"quoted\n\
     }
 
     #[test]
+    fn slot_reclaim_tracker_does_not_arm_during_parallel_frontend_and_reclaims_after_codegen() {
+        assert_eq!(slot_reclaim_arm_min_in_use(48, 16, true), 17);
+        assert_eq!(slot_reclaim_arm_min_in_use(48, 16, false), 17);
+        assert_eq!(slot_reclaim_arm_min_in_use(16, 16, true), 2);
+        assert_eq!(slot_reclaim_arm_min_in_use(16, 16, false), 17);
+        assert_eq!(slot_reclaim_arm_min_in_use(48, 1, false), 2);
+        assert_eq!(slot_reclaim_arm_min_in_use(48, 0, true), 2);
+
+        let mut tracker = SlotReclaimTracker::new_with_arm_threshold(8, 17);
+        // -Z threads=16 frontend (in_use = 16, idle = 32) for 20 ticks -> must never arm or reclaim.
+        for _ in 0..20 {
+            assert_eq!(tracker.observe(48, 32), 0);
+        }
+        // Serial monomorphization / .rmeta pause (in_use = 2, idle = 46) for 10 ticks -> still unarmed.
+        for _ in 0..10 {
+            assert_eq!(tracker.observe(48, 46), 0);
+        }
+        // LLVM codegen grabs 40 tokens (in_use = 40 >= 17, idle = 8) -> arms cleanly, tick 1.
+        assert_eq!(tracker.observe(48, 8), 0);
+        // All 48 busy -> resets stable window.
+        assert_eq!(tracker.observe(48, 0), 0);
+        // 8 consecutive ticks of tail taper (idle = 30..=40) -> reclaims 30 cleanly.
+        assert_eq!(tracker.observe(48, 30), 0);
+        assert_eq!(tracker.observe(48, 32), 0);
+        assert_eq!(tracker.observe(48, 34), 0);
+        assert_eq!(tracker.observe(48, 36), 0);
+        assert_eq!(tracker.observe(48, 38), 0);
+        assert_eq!(tracker.observe(48, 35), 0);
+        assert_eq!(tracker.observe(48, 40), 0);
+        assert_eq!(tracker.observe(48, 33), 30);
+    }
+
+    #[test]
     fn should_enable_slot_reclaim_disables_for_lto_and_allows_non_lto() {
         let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
 
@@ -15271,6 +15354,147 @@ sleep 1.5
                 )
                 .await
         });
+
+        let msg = tokio::time::timeout(Duration::from_secs(5), slot_rx.recv())
+            .await
+            .expect("timed out waiting for mid-job SlotControlMsg::Release")
+            .expect("slot_control channel closed before releasing");
+        match msg {
+            SlotControlMsg::Release(n) => assert_eq!(n, 2),
+            other => panic!("expected SlotControlMsg::Release(2), got {other:?}"),
+        }
+        assert!(
+            !exec_task.is_finished(),
+            "SlotControlMsg::Release(2) must arrive mid-job BEFORE rustc exits"
+        );
+
+        let outcome = exec_task.await.unwrap();
+        match outcome {
+            ExecutionOutcome::Completed { result, .. } => {
+                assert_eq!(
+                    result.exit_code,
+                    0,
+                    "fake rustc failed: {}",
+                    String::from_utf8_lossy(&result.stderr)
+                );
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn live_reclamation_waits_for_pipelined_rmeta_before_reclaiming_in_bwrap() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let bwrap_bin = crate::worker::bwrap::probe_bwrap_sandbox(None)
+            .expect("probe_bwrap_sandbox(None) must succeed on Linux");
+        let cgroup_cpu = crate::worker::cgroup::CgroupCpuController::probe("auto", None)
+            .expect("CgroupCpuController::probe(auto, None)");
+
+        let dir = TempDir::new().unwrap();
+        let mgr = SandboxManager::new(
+            dir.path().join("cas"),
+            dir.path().join("work"),
+            10 * 1024 * 1024,
+            true,
+        )
+        .unwrap();
+        let src_digest = mgr
+            .cas
+            .put_bytes(None, false, b"pub fn x() {}\n", Duration::from_secs(30))
+            .unwrap();
+        let sb = mgr
+            .materialize(
+                "live_reclaim_rmeta_bwrap",
+                &[InputFile {
+                    canonical_path: "src/lib.rs".to_string(),
+                    kind: InputKind::Regular as i32,
+                    is_executable: false,
+                    digest: src_digest,
+                    symlink_target: String::new(),
+                }],
+            )
+            .unwrap();
+
+        let fake_rustc = dir.path().join("fake_rustc.sh");
+        std::fs::write(
+            &fake_rustc,
+            r#"#!/bin/sh
+set -eu
+FIFO=/__shardc__/ctl/jobserver.fifo
+dd if="$FIFO" bs=1 count=1 of=/dev/null 2>/dev/null
+sleep 1.2
+printf 'fake-rmeta\n' > /__shardc__/emit/libdemo.rmeta
+printf '{"$message_type":"artifact","artifact":"/__shardc__/emit/libdemo.rmeta","emit":"metadata"}\n' >&2
+dd if="$FIFO" bs=1 count=2 of=/dev/null 2>/dev/null
+sleep 0.4
+printf '++' > "$FIFO"
+sleep 1.5
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_rustc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let executor = LocalProcessExecutor::with_sandbox_mode(WorkerSandboxMode::LinuxNs {
+            bwrap_bin,
+            max_job_fsize_bytes: 0,
+            helper_exe: None,
+            cgroup_cpu,
+            seccomp_mode: crate::worker::seccomp::SeccompMode::Enforce,
+        });
+        let (slot_tx, mut slot_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (pm_tx, mut pm_rx) = tokio::sync::mpsc::channel(4);
+        let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        let uploader = Arc::new(MockUploader::default());
+        let exec_task = tokio::spawn(async move {
+            executor
+                .execute(
+                    ExecutionContext {
+                        job_id: "live_reclaim_rmeta_bwrap".to_string(),
+                        rustc_bin: fake_rustc,
+                        sandbox: sb,
+                        normalized_args: vec![
+                            "--crate-name".to_string(),
+                            "demo".to_string(),
+                            "--crate-type".to_string(),
+                            "rlib".to_string(),
+                            "--emit=metadata,link".to_string(),
+                            "--json=artifacts".to_string(),
+                        ],
+                        normalized_env: Vec::new(),
+                        timeout: Duration::from_secs(15),
+                        jobserver_fifo: None,
+                        pipelined_tx: Some(pm_tx),
+                        shard_execution: None,
+                        link_mode: LinkMode::None,
+                        worker_glibc: None,
+                        sysroot_lld: None,
+                        bitcode_shard: None,
+                        parallel_frontend_threads: 0,
+                        cpu_slots: 4,
+                        min_memory_bytes: 0,
+                        dtlto_config: None,
+                        real_ws_manifest_root: None,
+                        post_link_bg_tx: None,
+                        slot_control_tx: Some(slot_tx),
+                        rustdoc_test: None,
+                    },
+                    cancel_rx,
+                    uploader,
+                )
+                .await
+        });
+
+        let pm = tokio::time::timeout(Duration::from_secs(5), pm_rx.recv())
+            .await
+            .expect("timed out waiting for pipelined .rmeta event")
+            .expect("pipelined channel closed before emitting .rmeta");
+        assert!(pm.metadata.rel_path.ends_with(".rmeta"));
+        assert!(
+            slot_rx.try_recv().is_err(),
+            "must not emit SlotControlMsg::Release before pipelined .rmeta"
+        );
 
         let msg = tokio::time::timeout(Duration::from_secs(5), slot_rx.recv())
             .await
