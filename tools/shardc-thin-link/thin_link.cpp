@@ -73,7 +73,7 @@ int run_thin_link_and_emit(const ThinLinkManifest &manifest,
   const unsigned workers = std::min<unsigned>(
       std::max(1u, num_threads), static_cast<unsigned>(num_modules));
 
-  // Stage 1: Sequential summary loading into ModuleSummaryIndex.
+  // Stage 1: Parallel cached summary construction & deterministic index merge.
   // MemoryBuffers were already read in parallel in Stage 1 of resolve_link_inputs.
   const Clock::time_point t_summary_start = Clock::now();
   auto CombinedIndexPtr =
@@ -83,27 +83,148 @@ int run_thin_link_and_emit(const ThinLinkManifest &manifest,
       llvm::DenseMap<llvm::StringRef, llvm::GVSummaryMapTy>>();
   auto &ModuleToDefinedGVSummaries = *ModuleToDefinedPtr;
   ModuleToDefinedGVSummaries.reserve(num_modules);
-  bool any_uncached_fallback = false;
   std::vector<const char *> mod_interned_ptrs(num_modules, nullptr);
   std::vector<llvm::StringRef> mod_interned_refs(num_modules);
 
+  std::vector<size_t> cached_mod_indices;
+  std::vector<int64_t> mod_to_cached_pos(num_modules, -1);
+  cached_mod_indices.reserve(num_modules);
   for (size_t mod_idx = 0; mod_idx < num_modules; ++mod_idx) {
     ResolvedBitcodeModule &mod = resolved.bitcode_modules[mod_idx];
     if (mod.cached_summary.has_value()) {
-      llvm::GVSummaryMapTy defined_map;
-      if (apply_cached_summary_module(*mod.cached_summary, mod.canonical_path,
-                                      CombinedIndex, &defined_map)) {
-        auto it = CombinedIndex.modulePaths().find(mod.canonical_path);
-        if (it != CombinedIndex.modulePaths().end()) {
-          mod_interned_refs[mod_idx] = it->first();
-          mod_interned_ptrs[mod_idx] = it->first().data();
-          ModuleToDefinedGVSummaries[it->first()] = std::move(defined_map);
-        } else {
-          mod_interned_refs[mod_idx] = mod.canonical_path;
-        }
-        continue;
+      if (validate_cached_summary_module(*mod.cached_summary)) {
+        mod_to_cached_pos[mod_idx] =
+            static_cast<int64_t>(cached_mod_indices.size());
+        cached_mod_indices.push_back(mod_idx);
+      } else {
+        mod.cached_summary.reset();
       }
-      mod.cached_summary.reset();
+    }
+  }
+
+  std::vector<BuiltCachedSummaryModule> built_mods(cached_mod_indices.size());
+  std::vector<uint8_t> build_ok(cached_mod_indices.size(), 0);
+
+  if (!cached_mod_indices.empty()) {
+    const unsigned sum_workers = std::min<unsigned>(
+        workers, static_cast<unsigned>(cached_mod_indices.size()));
+
+    // Pass 1a: Collect & deduplicate GUIDs per cached module in parallel.
+    std::vector<std::vector<llvm::GlobalValue::GUID>> per_mod_guids(
+        cached_mod_indices.size());
+    {
+      std::atomic<size_t> next_pos{0};
+      auto collect_worker = [&]() {
+        while (true) {
+          const size_t pos =
+              next_pos.fetch_add(1, std::memory_order_relaxed);
+          if (pos >= cached_mod_indices.size()) {
+            break;
+          }
+          const CachedSummaryModule &cached =
+              *resolved.bitcode_modules[cached_mod_indices[pos]].cached_summary;
+          auto &guids = per_mod_guids[pos];
+          collect_cached_summary_guids(cached, guids);
+          std::sort(guids.begin(), guids.end());
+          guids.erase(std::unique(guids.begin(), guids.end()), guids.end());
+        }
+      };
+      if (sum_workers <= 1) {
+        collect_worker();
+      } else {
+        std::vector<std::thread> threads;
+        threads.reserve(sum_workers);
+        for (unsigned t = 0; t < sum_workers; ++t) {
+          threads.emplace_back(collect_worker);
+        }
+        for (std::thread &th : threads) {
+          th.join();
+        }
+      }
+    }
+
+    // Pass 1b: Pre-register all unique GUIDs into CombinedIndex once (read-only during Pass 2).
+    size_t total_guids = 0;
+    for (const auto &guids : per_mod_guids) {
+      total_guids += guids.size();
+    }
+    llvm::DenseMap<llvm::GlobalValue::GUID, llvm::ValueInfo> shared_vi_map;
+    shared_vi_map.reserve(std::min<size_t>(total_guids, size_t{1} << 22));
+    for (size_t pos = 0; pos < cached_mod_indices.size(); ++pos) {
+      for (llvm::GlobalValue::GUID g : per_mod_guids[pos]) {
+        auto [it, inserted] = shared_vi_map.try_emplace(g);
+        if (inserted) {
+          it->second = CombinedIndex.getOrInsertValueInfo(g);
+        }
+      }
+    }
+    std::vector<std::vector<llvm::GlobalValue::GUID>>().swap(per_mod_guids);
+
+    // Pass 2: Build GlobalValueSummary objects in parallel using shared_vi_map.
+    {
+      std::atomic<size_t> next_pos{0};
+      auto build_worker = [&]() {
+        while (true) {
+          const size_t pos =
+              next_pos.fetch_add(1, std::memory_order_relaxed);
+          if (pos >= cached_mod_indices.size()) {
+            break;
+          }
+          const CachedSummaryModule &cached =
+              *resolved.bitcode_modules[cached_mod_indices[pos]].cached_summary;
+          build_ok[pos] = build_cached_summary_module_parallel(
+                              cached, shared_vi_map, built_mods[pos])
+                              ? 1
+                              : 0;
+        }
+      };
+      if (sum_workers <= 1) {
+        build_worker();
+      } else {
+        std::vector<std::thread> threads;
+        threads.reserve(sum_workers);
+        for (unsigned t = 0; t < sum_workers; ++t) {
+          threads.emplace_back(build_worker);
+        }
+        for (std::thread &th : threads) {
+          th.join();
+        }
+      }
+    }
+  }
+
+  bool any_uncached_fallback = cached_mod_indices.size() < num_modules;
+  if (!any_uncached_fallback) {
+    for (uint8_t ok : build_ok) {
+      if (ok == 0) {
+        any_uncached_fallback = true;
+        break;
+      }
+    }
+  }
+
+  // Pass 3: Commit pre-built cached modules and read uncached/fallback .bc in module order.
+  for (size_t mod_idx = 0; mod_idx < num_modules; ++mod_idx) {
+    ResolvedBitcodeModule &mod = resolved.bitcode_modules[mod_idx];
+    const int64_t pos = mod_to_cached_pos[mod_idx];
+    if (pos >= 0 && build_ok[static_cast<size_t>(pos)] != 0) {
+      auto *mod_info = CombinedIndex.addModule(mod.canonical_path);
+      mod_info->second = mod.cached_summary->module_hash;
+      CombinedIndex.setFlags(mod.cached_summary->index_flags);
+      mod_interned_refs[mod_idx] = mod_info->first();
+      mod_interned_ptrs[mod_idx] = mod_info->first().data();
+      llvm::GVSummaryMapTy *defined_dst =
+          any_uncached_fallback
+              ? nullptr
+              : &ModuleToDefinedGVSummaries[mod_interned_refs[mod_idx]];
+      commit_built_cached_summary_module(built_mods[static_cast<size_t>(pos)],
+                                         mod_interned_refs[mod_idx],
+                                         CombinedIndex, defined_dst);
+      continue;
+    }
+
+    mod.cached_summary.reset();
+    if (!mod.buffer) {
       auto buf_or_err = llvm::MemoryBuffer::getFile(mod.path);
       if (std::error_code buf_ec = buf_or_err.getError()) {
         err = "failed to read bitcode '" + mod.path +

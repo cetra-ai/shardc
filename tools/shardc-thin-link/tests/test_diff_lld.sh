@@ -121,6 +121,8 @@ int startlib_used_fn(int x) {
   cross_cgu_counter += 1;
   return hot_add(x, 100) + cross_cgu_noinline(x);
 }
+
+int startlib_used_fn_alias(int x) __attribute__((alias("startlib_used_fn")));
 EOF
 
 cat >"$WORKDIR/src/lib_unused.c" <<'EOF'
@@ -842,7 +844,7 @@ EOF
 "$CLANG" -O2 -fPIC -flto=thin -c "$WORKDIR/src/hot_math.c" -o "$WORKDIR/bc/hot_math.bc"
 
 write_cache_manifest "emit_warm" "$WORKDIR/cache_test/manifest_warm.json"
-"$SHARDC_THIN_LINK" -j 4 --stats \
+"$SHARDC_THIN_LINK" -j 4 --stats --verify-parallel-import \
   --summary-cache-dir "$WORKDIR/cache_test/cache" \
   --manifest "$WORKDIR/cache_test/manifest_warm.json" \
   2>"$WORKDIR/cache_test/warm.stderr"
@@ -856,7 +858,15 @@ compile_and_link_cache_dist \
   "$WORKDIR/cache_test/emit_warm/dist-file.json" \
   "$WORKDIR/cache_test/out_warm_lld" \
   "$WORKDIR/cache_test/out_warm_mold"
-echo "  PASS (7b warm 1-edit): cache_hits=5 cache_misses=1, lld & mold outputs match baseline"
+"$SHARDC_THIN_LINK" -j 4 --stats --verify-parallel-import \
+  --summary-cache-dir "$WORKDIR/cache_test/cache" \
+  --manifest "$WORKDIR/cache_test/manifest_warm.json" \
+  2>"$WORKDIR/cache_test/warm_all_cached.stderr"
+if ! grep -q "cache_hits=6 cache_misses=0" "$WORKDIR/cache_test/warm_all_cached.stderr"; then
+  echo "error: warm all-cached run expected cache_hits=6 cache_misses=0" >&2
+  exit 1
+fi
+echo "  PASS (7b warm 1-edit): cache_hits=5 cache_misses=1 (+ 6/6 all-cached --verify-parallel-import), lld & mold outputs match baseline"
 
 # 7c: Corrupt cache fail-open test
 MAIN_DIGEST="$(sha256sum "$WORKDIR/bc/main.bc" | awk '{print $1}')"

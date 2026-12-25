@@ -1,10 +1,13 @@
 #pragma once
 
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/StringRef.h"
 #include "llvm/IR/GlobalValue.h"
 #include "llvm/IR/ModuleSummaryIndex.h"
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -82,13 +85,42 @@ bool extract_cached_summary_module(const llvm::ModuleSummaryIndex &single_idx,
                                    const std::string &canonical_path,
                                    CachedSummaryModule &out);
 
-// Reconstructs the module's ModuleInfo + FunctionSummary/GlobalVarSummary/AliasSummary
-// entries directly into CombinedIndex. Returns false if an AliasSummary's aliasee
-// cannot be located in this module.
-bool apply_cached_summary_module(const CachedSummaryModule &cached,
-                                 const std::string &canonical_path,
-                                 llvm::ModuleSummaryIndex &combined_index,
-                                 llvm::GVSummaryMapTy *out_defined_summaries = nullptr);
+struct BuiltCachedSummaryEntry {
+  llvm::ValueInfo vi;
+  std::unique_ptr<llvm::GlobalValueSummary> summary;
+};
+
+struct BuiltCachedSummaryModule {
+  std::vector<BuiltCachedSummaryEntry> entries;
+  llvm::GVSummaryMapTy defined_summaries;
+};
+
+// Pre-validates that every entry has a valid kind (<= GlobalVar) and every
+// AliasSummary in `cached` references an existing non-alias entry in the same module.
+bool validate_cached_summary_module(const CachedSummaryModule &cached);
+
+// Collects all GUIDs referenced or defined by `cached` (entry.guid, refs, calls,
+// aliasee_guid) into `out_guids`. Safe to run concurrently on disjoint vectors.
+void collect_cached_summary_guids(
+    const CachedSummaryModule &cached,
+    std::vector<llvm::GlobalValue::GUID> &out_guids);
+
+// Builds all FunctionSummary, GlobalVarSummary, and AliasSummary objects for
+// one validated CachedSummaryModule using a read-only pre-populated
+// `shared_vi_map` (leaving modulePath to be stamped during commit).
+// Completely thread-safe; clears `out` and returns false on any inconsistency.
+bool build_cached_summary_module_parallel(
+    const CachedSummaryModule &cached,
+    const llvm::DenseMap<llvm::GlobalValue::GUID, llvm::ValueInfo> &shared_vi_map,
+    BuiltCachedSummaryModule &out);
+
+// Commits a pre-built module into `combined_index` in deterministic module order,
+// stamping interned `mod_path` on every summary (zero map lookups; infallible).
+void commit_built_cached_summary_module(
+    BuiltCachedSummaryModule &built,
+    llvm::StringRef mod_path,
+    llvm::ModuleSummaryIndex &combined_index,
+    llvm::GVSummaryMapTy *out_defined_summaries = nullptr);
 
 // Returns true iff digest is exactly 64 lowercase ASCII hex characters [0-9a-f].
 bool is_valid_blake3_hex(const std::string &digest);
