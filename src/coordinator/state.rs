@@ -1777,6 +1777,9 @@ impl BinaryDeltaBaseLru {
     }
 }
 
+const PREWARM_RECENT_GIANT_MIN_BYTES: u64 = 32 * 1024 * 1024; // 32 MiB
+const PREWARM_RECENT_GIANT_WEIGHT_MULT: u64 = 3;
+
 #[derive(Debug, Clone)]
 struct PrewarmedRlibEntry {
     worker_id: String,
@@ -1884,6 +1887,7 @@ impl PrewarmedRlibAffinityLru {
         let ns_map = self.entries.get(ns)?;
         let mut seen_hits: HashSet<&str> = HashSet::new();
         let mut totals: HashMap<&'a str, (u64, u64)> = HashMap::new();
+        let mut most_recent_giant: Option<(&'a str, u64, u64)> = None;
         for digest in digests {
             let Some(entry) = ns_map.get(digest.as_str()) else {
                 continue;
@@ -1898,6 +1902,29 @@ impl PrewarmedRlibAffinityLru {
                 let slot = totals.entry(entry.worker_id.as_str()).or_insert((0, 0));
                 slot.0 = slot.0.saturating_add(entry.size_bytes);
                 slot.1 = slot.1.max(entry.seq);
+                if entry.size_bytes >= PREWARM_RECENT_GIANT_MIN_BYTES {
+                    let replace = match most_recent_giant {
+                        None => true,
+                        Some((best_wid, best_seq, best_size)) => {
+                            (
+                                entry.seq,
+                                entry.size_bytes,
+                                std::cmp::Reverse(entry.worker_id.as_str()),
+                            ) > (best_seq, best_size, std::cmp::Reverse(best_wid))
+                        }
+                    };
+                    if replace {
+                        most_recent_giant =
+                            Some((entry.worker_id.as_str(), entry.seq, entry.size_bytes));
+                    }
+                }
+            }
+        }
+        if let Some((recent_wid, _, recent_size)) = most_recent_giant {
+            if let Some(slot) = totals.get_mut(recent_wid) {
+                slot.0 = slot
+                    .0
+                    .saturating_add(recent_size.saturating_mul(PREWARM_RECENT_GIANT_WEIGHT_MULT - 1));
             }
         }
         totals
@@ -35858,11 +35885,20 @@ mod tests {
         assert!(lru.get("acme", &d1).is_some());
         assert!(lru.get("acme", &d3).is_some());
 
-        // 2. Duplicate input digests in query are not double-counted (150M * 3 would beat 300M if not deduped).
+        // 2. Duplicate input digests in query are not double-counted (150M * 7 = 1050M would beat d3's 300M * 3 = 900M if not deduped).
         assert_eq!(
             lru.best_candidate_worker(
                 "acme",
-                &[d1.clone(), d1.clone(), d1.clone(), d3.clone()],
+                &[
+                    d1.clone(),
+                    d1.clone(),
+                    d1.clone(),
+                    d1.clone(),
+                    d1.clone(),
+                    d1.clone(),
+                    d1.clone(),
+                    d3.clone(),
+                ],
                 &candidates,
             ),
             Some("w-c")
@@ -35916,6 +35952,101 @@ mod tests {
         assert_eq!(
             tie_lru.best_candidate_worker("tie_ns", &[dz, da], &[w_z, w_a]),
             Some("w-a")
+        );
+    }
+
+    #[test]
+    fn prewarmed_rlib_affinity_prefers_most_recent_giant_rlib_over_older_cumulative_bytes() {
+        let (_dir, state) = test_state();
+        let reg = |id: &str| {
+            let sid = state.alloc_session_id();
+            let (tx, _rx) = mpsc::channel(8);
+            let (sd_tx, _sd_rx) = oneshot::channel();
+            state
+                .register_worker_for_principal(
+                    &AuthPrincipal::Legacy,
+                    sid,
+                    WorkerRegister {
+                        worker_id: id.to_string(),
+                        cpu_cores: 4,
+                        max_concurrent_jobs: 4,
+                        sandbox_mode: SANDBOX_MODE_LINUX_NS.to_string(),
+                        ..Default::default()
+                    },
+                    tx,
+                    sd_tx,
+                )
+                .unwrap();
+        };
+        reg("w-old");
+        reg("w-new");
+        reg("w-a");
+        reg("w-b");
+
+        let inner = state.inner.lock().unwrap();
+        let w_old = &inner.workers["w-old"];
+        let w_new = &inner.workers["w-new"];
+        let w_a = &inner.workers["w-a"];
+        let w_b = &inner.workers["w-b"];
+        let candidates = [w_old, w_new];
+
+        let mib = 1024 * 1024u64;
+
+        // 1-2. Newer 120 MiB giant rlib (3x weighted = 360 MiB) beats two older 100 MiB rlibs (200 MiB).
+        let mut lru = PrewarmedRlibAffinityLru::with_capacity(8);
+        let d_old1 = blake3::hash(b"recent-old-1").to_hex().to_string();
+        let d_old2 = blake3::hash(b"recent-old-2").to_hex().to_string();
+        let d_new = blake3::hash(b"recent-new-120m").to_hex().to_string();
+        lru.record("acme", &d_old1, 100 * mib, "w-old".to_string());
+        lru.record("acme", &d_old2, 100 * mib, "w-old".to_string());
+        lru.record("acme", &d_new, 120 * mib, "w-new".to_string());
+        assert_eq!(
+            lru.best_candidate_worker(
+                "acme",
+                &[d_old1.clone(), d_old2.clone(), d_new.clone()],
+                &candidates,
+            ),
+            Some("w-new")
+        );
+        assert_eq!(
+            lru.best_candidate_worker("acme", &[d_new, d_old1, d_old2], &candidates),
+            Some("w-new")
+        );
+
+        // 3. Overwhelming older locality (500 MiB > 120 MiB * 3 = 360 MiB) still wins.
+        let mut lru_heavy = PrewarmedRlibAffinityLru::with_capacity(8);
+        let d_heavy1 = blake3::hash(b"heavy-old-1").to_hex().to_string();
+        let d_heavy2 = blake3::hash(b"heavy-old-2").to_hex().to_string();
+        let d_new_heavy = blake3::hash(b"heavy-new-120m").to_hex().to_string();
+        lru_heavy.record("acme", &d_heavy1, 250 * mib, "w-old".to_string());
+        lru_heavy.record("acme", &d_heavy2, 250 * mib, "w-old".to_string());
+        lru_heavy.record("acme", &d_new_heavy, 120 * mib, "w-new".to_string());
+        assert_eq!(
+            lru_heavy.best_candidate_worker("acme", &[d_heavy1, d_heavy2, d_new_heavy], &candidates),
+            Some("w-old")
+        );
+
+        // 4. < 32 MiB entries receive no recency multiplier and equal-byte < 32 MiB entries still tie-break by max_seq.
+        let mut lru_small = PrewarmedRlibAffinityLru::with_capacity(8);
+        let d_s_old1 = blake3::hash(b"small-old-1").to_hex().to_string();
+        let d_s_old2 = blake3::hash(b"small-old-2").to_hex().to_string();
+        let d_s_new = blake3::hash(b"small-new-25m").to_hex().to_string();
+        lru_small.record("acme", &d_s_old1, 20 * mib, "w-old".to_string());
+        lru_small.record("acme", &d_s_old2, 20 * mib, "w-old".to_string());
+        lru_small.record("acme", &d_s_new, 25 * mib, "w-new".to_string());
+        assert_eq!(
+            lru_small.best_candidate_worker("acme", &[d_s_old1, d_s_old2, d_s_new], &candidates),
+            Some("w-old")
+        );
+
+        let mut lru_small_tie = PrewarmedRlibAffinityLru::with_capacity(8);
+        let d_eq_a = blake3::hash(b"small-eq-a").to_hex().to_string();
+        let d_eq_b = blake3::hash(b"small-eq-b").to_hex().to_string();
+        lru_small_tie.record("acme", &d_eq_a, 20 * mib, "w-a".to_string());
+        lru_small_tie.record("acme", &d_eq_b, 20 * mib, "w-b".to_string());
+        assert_eq!(
+            lru_small_tie.best_candidate_worker("acme", &[d_eq_a, d_eq_b], &[w_a, w_b]),
+            Some("w-b")
         );
     }
 
@@ -36049,11 +36180,11 @@ mod tests {
         }
         state.unregister_worker_session("w-kvm", sid_kvm);
 
-        // 2. Record 1.8 GiB on w-a and 700 + 600 MiB = 1.3 GiB on w-b.
+        // 2. Record 700 + 600 MiB = 1.3 GiB on w-b first, then 1.8 GiB on w-a (so w-a is both heaviest and newest).
         let mib = 1024 * 1024u64;
-        state.record_prewarmed_rlib(&acme_access.namespace, &d_a1, 1_800 * mib, "w-a");
         state.record_prewarmed_rlib(&acme_access.namespace, &d_b1, 700 * mib, "w-b");
         state.record_prewarmed_rlib(&acme_access.namespace, &d_b2, 600 * mib, "w-b");
+        state.record_prewarmed_rlib(&acme_access.namespace, &d_a1, 1_800 * mib, "w-a");
 
         let make_inputs = |digests: &[&str]| -> Vec<crate::proto::InputFile> {
             digests
@@ -36162,7 +36293,7 @@ mod tests {
         );
         assert_eq!(assign_and_abort(&cold_scoped_b3, None), "w-b");
 
-        // 7. Equal-byte tie-breaking picks higher max_seq (200 MiB on w-a -> 2.0 GiB, newer seq).
+        // 7. Equal raw bytes (2.0 GiB each): 200 MiB on w-a wins via 3x recent-giant bonus as well as higher max_seq.
         state.record_prewarmed_rlib(&acme_access.namespace, &d_a2, 200 * mib, "w-a");
         let cold_tie_req = make_link_req(
             "cold_waiter_bin",
