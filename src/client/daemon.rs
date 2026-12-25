@@ -992,6 +992,10 @@ pub enum DaemonRequest {
         #[serde(default)]
         meta: Option<BuildScriptEventMeta>,
     },
+    RecordBuildScriptHint {
+        hint_key: String,
+        hint: crate::client::build_script_hints::BuildScriptHintRecord,
+    },
     GetInfo,
     Shutdown,
 }
@@ -9423,6 +9427,25 @@ async fn handle_connection_with_guard(
                     .lock()
                     .await
                     .record_build_script_event(bid, &event, meta);
+            }
+            write_json_frame(&mut write_half, &DaemonResponse::Ack).await?;
+        }
+
+        DaemonRequest::RecordBuildScriptHint { hint_key, hint } => {
+            if let Some(local_ac) = state.local_ac.clone() {
+                match tokio::task::spawn_blocking(move || {
+                    local_ac.put_build_script_hint(&hint_key, &hint)
+                })
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        tracing::debug!(error = %err, "put_build_script_hint failed");
+                    }
+                    Err(err) => {
+                        tracing::debug!(error = %err, "put_build_script_hint task failed");
+                    }
+                }
             }
             write_json_frame(&mut write_half, &DaemonResponse::Ack).await?;
         }
@@ -20760,6 +20783,21 @@ impl DaemonClient {
         event: BuildScriptTelemetryEvent,
     ) -> anyhow::Result<()> {
         self.record_build_script_event_with_meta(event, None).await
+    }
+
+    pub async fn record_build_script_hint(
+        &self,
+        hint_key: String,
+        hint: crate::client::build_script_hints::BuildScriptHintRecord,
+    ) -> anyhow::Result<()> {
+        match self
+            .send_local_bs_request(&DaemonRequest::RecordBuildScriptHint { hint_key, hint })
+            .await?
+        {
+            DaemonResponse::Ack => Ok(()),
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
     }
 
     pub async fn hydrate_stubs_direct(
@@ -55390,6 +55428,51 @@ esac
         assert_eq!(m4.metadata.ext_dirs, vec!["ext/0".to_string()]);
 
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn daemon_record_build_script_hint_persists_in_local_ac() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = make_daemon_state_for_test(dir.path());
+        let local_ac = state.local_ac.clone().expect("local_ac should be open");
+        let sock_path = dir.path().join("daemon.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let srv = Arc::clone(&state);
+        let uds_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let s = Arc::clone(&srv);
+                tokio::spawn(async move {
+                    let _ = handle_connection_with_guard(s, stream, None).await;
+                });
+            }
+        });
+
+        let client = DaemonClient::for_socket(&sock_path);
+        let hint_key = "test-hint-key-01".to_string();
+        let hint = crate::client::build_script_hints::BuildScriptHintRecord {
+            canonical_directives: vec![
+                "cargo:rustc-cfg=prefixed".to_string(),
+                "cargo:rustc-link-search=native=/__shardc__/out/lib".to_string(),
+            ],
+            observed_duration_ms: 3_456,
+            has_rs_files_in_out_dir: false,
+            poisoned: false,
+        };
+        client
+            .record_build_script_hint(hint_key.clone(), hint.clone())
+            .await
+            .unwrap();
+
+        let stored = local_ac
+            .get_build_script_hint(&hint_key)
+            .unwrap()
+            .expect("hint must be persisted in local_ac");
+        assert_eq!(stored, hint);
+
+        uds_task.abort();
     }
 }
 

@@ -309,6 +309,13 @@ pub trait BuildScriptCacheBackend: Send + Sync {
         self.record_event(event).await;
     }
 
+    async fn record_hint(
+        &self,
+        _hint_key: String,
+        _hint: crate::client::build_script_hints::BuildScriptHintRecord,
+    ) {
+    }
+
     async fn hash_files(&self, paths: &[PathBuf]) -> anyhow::Result<Vec<Option<String>>>;
 
     async fn get_host_glibc(&self) -> anyhow::Result<Option<(u32, u32)>>;
@@ -4842,6 +4849,35 @@ pub async fn run_build_script_trampoline_with_backend(
 
     write_and_flush_stdio(&run.stdout, &run.stderr)?;
 
+    if run.exit_code == 0 {
+        if let crate::client::build_script_hints::DirectiveParseOutcome::Ok(directives) =
+            crate::client::build_script_hints::parse_cargo_directives(&run.stdout)
+        {
+            let canonical_directives =
+                crate::client::build_script_hints::canonicalize_cargo_directives(
+                    &directives,
+                    out_dir,
+                    manifest_dir,
+                    env,
+                );
+            let hint_key = crate::client::build_script_hints::compute_hint_key(meta, env);
+            let observed_duration_ms = started_at.elapsed().as_millis() as u64;
+            let has_rs_files_in_out_dir =
+                crate::client::build_script_hints::out_dir_contains_rs_files(out_dir);
+            backend
+                .record_hint(
+                    hint_key,
+                    crate::client::build_script_hints::BuildScriptHintRecord {
+                        canonical_directives,
+                        observed_duration_ms,
+                        has_rs_files_in_out_dir,
+                        poisoned: false,
+                    },
+                )
+                .await;
+        }
+    }
+
     match &run.outcome {
         ObservedOutcome::Disqualified(reason) => {
             let code = observer_disqualification_code(reason);
@@ -5273,6 +5309,16 @@ impl BuildScriptCacheBackend for DaemonBuildScriptBackend<'_> {
         meta: Option<crate::client::daemon::BuildScriptEventMeta>,
     ) {
         let _ = self.dc.record_build_script_event_with_meta(event, meta).await;
+    }
+
+    async fn record_hint(
+        &self,
+        hint_key: String,
+        hint: crate::client::build_script_hints::BuildScriptHintRecord,
+    ) {
+        if let Err(err) = self.dc.record_build_script_hint(hint_key, hint).await {
+            tracing::debug!(error = %err, "record_build_script_hint failed");
+        }
     }
 
     async fn hash_files(&self, paths: &[PathBuf]) -> anyhow::Result<Vec<Option<String>>> {
@@ -11701,5 +11747,271 @@ fn main() {
             assert_eq!(decompressed.len(), input.len());
             assert!(decompressed == *input, "roundtrip mismatch for case {idx}");
         }
+    }
+
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[tokio::test]
+    async fn trampoline_records_passive_build_script_hint_on_observed_exit_zero() {
+        use std::sync::Mutex;
+
+        use crate::client::build_script_hints::{BuildScriptHintRecord, compute_hint_key};
+        use crate::client::daemon::{BuildScriptHitSource, BuildScriptTelemetryEvent};
+
+        #[derive(Default)]
+        struct HintMockBackend {
+            recorded_hints: Mutex<Vec<(String, BuildScriptHintRecord)>>,
+        }
+
+        #[async_trait::async_trait]
+        impl BuildScriptCacheBackend for HintMockBackend {
+            async fn lookup_manifest(
+                &self,
+                _tier1_manifest_key: Option<&str>,
+                _tier2_manifest_key: Option<&str>,
+            ) -> anyhow::Result<ManifestLookupResult> {
+                Ok(ManifestLookupResult {
+                    tier1_variants_zstd: Vec::new(),
+                    tier2_variants_zstd: Vec::new(),
+                    cache_epoch: String::new(),
+                    inline_fast_path: None,
+                })
+            }
+
+            async fn fetch_result(
+                &self,
+                _cache_epoch: &str,
+                _concrete_key: &str,
+            ) -> anyhow::Result<
+                Option<(
+                    crate::proto::BuildScriptResult,
+                    Vec<u8>,
+                    BuildScriptHitSource,
+                )>,
+            > {
+                Ok(None)
+            }
+
+            async fn publish(
+                &self,
+                _cache_epoch: &str,
+                _manifest_key: &str,
+                _variant_zstd: Vec<u8>,
+                _concrete_key: &str,
+                _result: crate::proto::BuildScriptResult,
+                _zstd_tree_bytes: Vec<u8>,
+            ) -> anyhow::Result<(bool, bool)> {
+                Ok((false, false))
+            }
+
+            async fn record_event(&self, _event: BuildScriptTelemetryEvent) {}
+
+            async fn record_hint(&self, hint_key: String, hint: BuildScriptHintRecord) {
+                self.recorded_hints.lock().unwrap().push((hint_key, hint));
+            }
+
+            async fn hash_files(&self, paths: &[PathBuf]) -> anyhow::Result<Vec<Option<String>>> {
+                Ok(vec![None; paths.len()])
+            }
+
+            async fn get_host_glibc(&self) -> anyhow::Result<Option<(u32, u32)>> {
+                Ok(None)
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let manifest_dir = tmp.path().join("crate");
+        let priv_dir = tmp.path().join("priv");
+        let out_ok = tmp.path().join("out_ok");
+        let out_nonzero = tmp.path().join("out_nonzero");
+        let out_err = tmp.path().join("out_err");
+        for d in [&manifest_dir, &priv_dir, &out_ok, &out_nonzero, &out_err] {
+            fs::create_dir_all(d).unwrap();
+        }
+
+        let probe_rs = tmp.path().join("hint_probe.rs");
+        let probe_exe = tmp.path().join("hint_probe");
+        fs::write(
+            &probe_rs,
+            r#"
+use std::{fs, path::PathBuf, thread, time::Duration};
+fn main() {
+    match std::env::var("TEST_MODE").as_deref() {
+        Ok("exit_zero") => {
+            thread::sleep(Duration::from_millis(5));
+            let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+            let manifest = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
+            fs::write(out.join("libfoo.a"), b"archive").unwrap();
+            println!("cargo:rustc-cfg=demo_cfg");
+            println!("cargo:rustc-link-search=native={}/lib", out.display());
+            println!("cargo:include={}/include", manifest.display());
+            println!("cargo:warning=ignored warning");
+            println!("cargo:rerun-if-changed=build.rs");
+        }
+        Ok("exit_nonzero") => {
+            println!("cargo:rustc-cfg=should_not_record");
+            std::process::exit(1);
+        }
+        Ok("cargo_error") => {
+            println!("cargo::rustc-cfg=before_err");
+            println!("cargo::error=synthetic failure");
+        }
+        _ => panic!("unknown TEST_MODE"),
+    }
+}
+"#,
+        )
+        .unwrap();
+        let rustc_out = std::process::Command::new("rustc")
+            .arg(&probe_rs)
+            .arg("-o")
+            .arg(&probe_exe)
+            .output()
+            .unwrap();
+        assert!(
+            rustc_out.status.success(),
+            "failed to compile hint_probe: {}",
+            String::from_utf8_lossy(&rustc_out.stderr)
+        );
+
+        let self_exe = tmp.path().join("shardc");
+        let data_dir = tmp.path().join("data");
+        let client_bin_dir = data_dir.join("client").join("bin");
+        let meta = sample_stub_meta("demo_hint_crate", &"44".repeat(32));
+        let backend = HintMockBackend::default();
+
+        let make_obs_cfg = |out_dir: &Path| crate::client::build_script_observer::ObserverConfig {
+            manifest_dir: manifest_dir.clone(),
+            out_dir: out_dir.to_path_buf(),
+            private_tmp_parent: priv_dir.clone(),
+            real_binary_path: probe_exe.clone(),
+            rustc_sysroot: None,
+            cargo_host_target_lib_dirs: Vec::new(),
+            relocatable_dep_roots: Vec::new(),
+            shardc_readonly_paths: Vec::new(),
+            shardc_rw_dirs: Vec::new(),
+            shardc_staging_dir: None,
+            daemon_socket_path: None,
+            daemon_socket_parent_dir: None,
+            outer_path_entries: Vec::new(),
+            allow_tier2: false,
+            private_jobserver_tokens: None,
+        };
+
+        // 1. Exit 0 records canonicalized directives, non-zero duration, and has_rs_files_in_out_dir == false.
+        let mut env_ok = HashMap::new();
+        env_ok.insert("TEST_MODE".to_string(), "exit_zero".to_string());
+        env_ok.insert(
+            "OUT_DIR".to_string(),
+            out_ok.to_string_lossy().into_owned(),
+        );
+        env_ok.insert(
+            "CARGO_MANIFEST_DIR".to_string(),
+            manifest_dir.to_string_lossy().into_owned(),
+        );
+        let raw_ok = vec![
+            (OsString::from("TEST_MODE"), OsString::from("exit_zero")),
+            (OsString::from("OUT_DIR"), out_ok.as_os_str().to_os_string()),
+            (
+                OsString::from("CARGO_MANIFEST_DIR"),
+                manifest_dir.as_os_str().to_os_string(),
+            ),
+        ];
+        let code_ok = run_build_script_trampoline_with_backend(
+            &backend,
+            &meta,
+            &probe_exe,
+            &probe_exe,
+            &[],
+            &manifest_dir,
+            &out_ok,
+            &manifest_dir,
+            &env_ok,
+            &raw_ok,
+            &self_exe,
+            &data_dir,
+            &[],
+            make_obs_cfg(&out_ok),
+            None,
+            &client_bin_dir,
+        )
+        .await
+        .unwrap();
+        assert_eq!(code_ok, 0);
+        {
+            let hints = backend.recorded_hints.lock().unwrap();
+            assert_eq!(hints.len(), 1);
+            let (recorded_key, hint) = &hints[0];
+            assert_eq!(recorded_key, &compute_hint_key(&meta, &env_ok));
+            assert_eq!(
+                hint.canonical_directives,
+                vec![
+                    "cargo:rustc-cfg=demo_cfg".to_string(),
+                    "cargo:rustc-link-search=native=/__shardc__/out/lib".to_string(),
+                    "cargo:include=/__shardc__/src/include".to_string(),
+                ]
+            );
+            assert!(!hint.has_rs_files_in_out_dir);
+            assert!(!hint.poisoned);
+            assert!(
+                hint.observed_duration_ms > 0,
+                "expected non-zero observed_duration_ms, got {}",
+                hint.observed_duration_ms
+            );
+        }
+
+        // 2. Non-zero exit does not record a hint.
+        backend.recorded_hints.lock().unwrap().clear();
+        let mut env_nz = HashMap::new();
+        env_nz.insert("TEST_MODE".to_string(), "exit_nonzero".to_string());
+        let raw_nz = vec![(OsString::from("TEST_MODE"), OsString::from("exit_nonzero"))];
+        let code_nz = run_build_script_trampoline_with_backend(
+            &backend,
+            &meta,
+            &probe_exe,
+            &probe_exe,
+            &[],
+            &manifest_dir,
+            &out_nonzero,
+            &manifest_dir,
+            &env_nz,
+            &raw_nz,
+            &self_exe,
+            &data_dir,
+            &[],
+            make_obs_cfg(&out_nonzero),
+            None,
+            &client_bin_dir,
+        )
+        .await
+        .unwrap();
+        assert_eq!(code_nz, 1);
+        assert!(backend.recorded_hints.lock().unwrap().is_empty());
+
+        // 3. cargo::error= directive does not record a hint even on exit 0.
+        let mut env_err = HashMap::new();
+        env_err.insert("TEST_MODE".to_string(), "cargo_error".to_string());
+        let raw_err = vec![(OsString::from("TEST_MODE"), OsString::from("cargo_error"))];
+        let code_err = run_build_script_trampoline_with_backend(
+            &backend,
+            &meta,
+            &probe_exe,
+            &probe_exe,
+            &[],
+            &manifest_dir,
+            &out_err,
+            &manifest_dir,
+            &env_err,
+            &raw_err,
+            &self_exe,
+            &data_dir,
+            &[],
+            make_obs_cfg(&out_err),
+            None,
+            &client_bin_dir,
+        )
+        .await
+        .unwrap();
+        assert_eq!(code_err, 0);
+        assert!(backend.recorded_hints.lock().unwrap().is_empty());
     }
 }
