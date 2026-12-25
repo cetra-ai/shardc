@@ -56,8 +56,6 @@ struct ResolutionResult {
   llvm::DenseMap<llvm::GlobalValue::GUID, size_t> prevailing_module_by_guid{};
   // Overflow list populated only if two distinct symbol names collide to the same GUID.
   std::vector<std::pair<llvm::GlobalValue::GUID, size_t>> prevailing_guid_collisions;
-  // Global set of prevailing GUIDs (any bitcode module is prevailing)
-  llvm::DenseSet<llvm::GlobalValue::GUID> all_prevailing_bitcode_guids;
   // All non-zero global GUIDs seen in IRSymtab across participating bitcode modules
   // (distinguishes non-prevailing global symbols from internal/local symbols in PrevailingType)
   llvm::DenseSet<llvm::GlobalValue::GUID> all_seen_bitcode_guids;

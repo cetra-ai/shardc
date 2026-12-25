@@ -22,6 +22,7 @@
 #include <memory>
 #include <system_error>
 #include <unistd.h>
+#include <utility>
 
 namespace shardc {
 
@@ -401,81 +402,129 @@ bool extract_cached_summary_module(const llvm::ModuleSummaryIndex &single_idx,
   return true;
 }
 
-bool apply_cached_summary_module(const CachedSummaryModule &cached,
-                                 const std::string &canonical_path,
-                                 llvm::ModuleSummaryIndex &combined_index,
-                                 llvm::GVSummaryMapTy *out_defined_summaries) {
+bool validate_cached_summary_module(const CachedSummaryModule &cached) {
   bool has_alias = false;
   for (const CachedSummaryEntry &entry : cached.entries) {
+    if (entry.kind != kSummaryKindAlias &&
+        entry.kind != kSummaryKindFunction &&
+        entry.kind != kSummaryKindGlobalVar) {
+      return false;
+    }
     if (entry.kind == kSummaryKindAlias) {
       has_alias = true;
-      break;
     }
   }
-  if (has_alias) {
-    llvm::DenseSet<llvm::GlobalValue::GUID> non_alias_guids;
-    for (const CachedSummaryEntry &entry : cached.entries) {
-      if (entry.kind == kSummaryKindFunction ||
-          entry.kind == kSummaryKindGlobalVar) {
-        non_alias_guids.insert(entry.guid);
-      }
-    }
-    for (const CachedSummaryEntry &entry : cached.entries) {
-      if (entry.kind == kSummaryKindAlias &&
-          !non_alias_guids.count(entry.aliasee_guid)) {
-        return false;
-      }
+  if (!has_alias) {
+    return true;
+  }
+  llvm::DenseSet<llvm::GlobalValue::GUID> non_alias_guids;
+  non_alias_guids.reserve(cached.entries.size());
+  for (const CachedSummaryEntry &entry : cached.entries) {
+    if (entry.kind == kSummaryKindFunction ||
+        entry.kind == kSummaryKindGlobalVar) {
+      non_alias_guids.insert(entry.guid);
     }
   }
+  for (const CachedSummaryEntry &entry : cached.entries) {
+    if (entry.kind == kSummaryKindAlias &&
+        non_alias_guids.count(entry.aliasee_guid) == 0) {
+      return false;
+    }
+  }
+  return true;
+}
 
-  auto *mod_info = combined_index.addModule(canonical_path);
-  mod_info->second = cached.module_hash;
-  combined_index.setFlags(cached.index_flags);
-  llvm::StringRef mod_path = mod_info->first();
-  if (out_defined_summaries) {
-    out_defined_summaries->reserve(cached.entries.size());
-  }
-
-  llvm::DenseMap<llvm::GlobalValue::GUID, llvm::ValueInfo> vi_memo;
-  vi_memo.reserve(
-      std::min<size_t>(cached.entries.size() * 2 + 16, size_t{1} << 20));
-  auto get_or_insert_vi = [&](llvm::GlobalValue::GUID g) -> llvm::ValueInfo {
-    auto [it, inserted] = vi_memo.try_emplace(g);
-    if (inserted) {
-      it->second = combined_index.getOrInsertValueInfo(g);
+void collect_cached_summary_guids(
+    const CachedSummaryModule &cached,
+    std::vector<llvm::GlobalValue::GUID> &out_guids) {
+  out_guids.reserve(out_guids.size() + cached.entries.size() * 2 + 16);
+  for (const CachedSummaryEntry &entry : cached.entries) {
+    out_guids.push_back(entry.guid);
+    for (const CachedRefEdge &re : entry.refs) {
+      out_guids.push_back(re.guid);
     }
-    return it->second;
+    for (const CachedCallEdge &ce : entry.calls) {
+      out_guids.push_back(ce.callee_guid);
+    }
+    if (entry.kind == kSummaryKindAlias) {
+      out_guids.push_back(entry.aliasee_guid);
+    }
+  }
+}
+
+bool build_cached_summary_module_parallel(
+    const CachedSummaryModule &cached,
+    const llvm::DenseMap<llvm::GlobalValue::GUID, llvm::ValueInfo> &shared_vi_map,
+    BuiltCachedSummaryModule &out) {
+  out.entries.clear();
+  out.defined_summaries.clear();
+  out.entries.reserve(cached.entries.size());
+  out.defined_summaries.reserve(cached.entries.size());
+
+  auto fail = [&]() {
+    out.entries.clear();
+    out.defined_summaries.clear();
+    return false;
   };
 
-  auto build_refs = [&](const std::vector<CachedRefEdge> &cached_refs) {
-    llvm::SmallVector<llvm::ValueInfo, 0> refs;
-    refs.reserve(cached_refs.size());
+  auto lookup_vi = [&](llvm::GlobalValue::GUID g, llvm::ValueInfo &vi_out) {
+    auto it = shared_vi_map.find(g);
+    if (it == shared_vi_map.end()) {
+      return false;
+    }
+    vi_out = it->second;
+    return true;
+  };
+
+  auto build_refs = [&](const std::vector<CachedRefEdge> &cached_refs,
+                        llvm::SmallVector<llvm::ValueInfo, 0> &out_refs) {
+    out_refs.clear();
+    out_refs.reserve(cached_refs.size());
     for (const CachedRefEdge &re : cached_refs) {
-      llvm::ValueInfo rvi = get_or_insert_vi(re.guid);
+      llvm::ValueInfo rvi;
+      if (!lookup_vi(re.guid, rvi)) {
+        return false;
+      }
       if (re.access_specifier == 1) {
         rvi.setReadOnly();
       } else if (re.access_specifier == 2) {
         rvi.setWriteOnly();
       }
-      refs.push_back(rvi);
+      out_refs.push_back(rvi);
     }
-    return refs;
+    return true;
   };
 
+  bool has_alias = false;
   for (const CachedSummaryEntry &entry : cached.entries) {
     if (entry.kind == kSummaryKindAlias) {
+      has_alias = true;
       continue;
     }
-    llvm::ValueInfo vi = get_or_insert_vi(entry.guid);
+    if (entry.kind != kSummaryKindFunction &&
+        entry.kind != kSummaryKindGlobalVar) {
+      return fail();
+    }
+
+    llvm::ValueInfo vi;
+    if (!lookup_vi(entry.guid, vi)) {
+      return fail();
+    }
     llvm::GlobalValueSummary::GVFlags gv_flags = make_gv_flags(entry);
 
     std::unique_ptr<llvm::GlobalValueSummary> summary;
     if (entry.kind == kSummaryKindFunction) {
-      llvm::SmallVector<llvm::ValueInfo, 0> refs = build_refs(entry.refs);
+      llvm::SmallVector<llvm::ValueInfo, 0> refs;
+      if (!build_refs(entry.refs, refs)) {
+        return fail();
+      }
       llvm::SmallVector<llvm::FunctionSummary::EdgeTy, 0> edges;
       edges.reserve(entry.calls.size());
       for (const CachedCallEdge &ce : entry.calls) {
-        llvm::ValueInfo cvi = get_or_insert_vi(ce.callee_guid);
+        llvm::ValueInfo cvi;
+        if (!lookup_vi(ce.callee_guid, cvi)) {
+          return fail();
+        }
         llvm::CalleeInfo ci(
             static_cast<llvm::CalleeInfo::HotnessType>(ce.hotness),
             ce.has_tail_call);
@@ -492,64 +541,71 @@ bool apply_cached_summary_module(const CachedSummaryModule &cached,
           std::vector<llvm::FunctionSummary::ConstVCall>(),
           std::vector<llvm::FunctionSummary::ParamAccess>(),
           std::vector<llvm::CallsiteInfo>(), std::vector<llvm::AllocInfo>());
-    } else if (entry.kind == kSummaryKindGlobalVar) {
+    } else {
       llvm::GlobalVarSummary::GVarFlags gvf(
           (entry.gvar_flags & (1u << 0)) != 0,
           (entry.gvar_flags & (1u << 1)) != 0,
           (entry.gvar_flags & (1u << 2)) != 0,
           static_cast<llvm::GlobalObject::VCallVisibility>(
               (entry.gvar_flags >> 3) & 0x3u));
-      llvm::SmallVector<llvm::ValueInfo, 0> refs = build_refs(entry.refs);
+      llvm::SmallVector<llvm::ValueInfo, 0> refs;
+      if (!build_refs(entry.refs, refs)) {
+        return fail();
+      }
       summary = std::make_unique<llvm::GlobalVarSummary>(
           gv_flags, gvf, std::move(refs));
     }
 
-    if (summary) {
-      summary->setModulePath(mod_path);
-      summary->setOriginalName(entry.original_name);
-      llvm::GlobalValueSummary *raw_ptr = summary.get();
-      combined_index.addGlobalValueSummary(vi, std::move(summary));
-      if (out_defined_summaries) {
-        (*out_defined_summaries)[entry.guid] = raw_ptr;
-      }
-    }
+    summary->setOriginalName(entry.original_name);
+    out.defined_summaries[entry.guid] = summary.get();
+    out.entries.push_back({vi, std::move(summary)});
   }
 
   if (has_alias) {
+    std::vector<std::pair<llvm::GlobalValue::GUID, llvm::GlobalValueSummary *>>
+        alias_defined;
     for (const CachedSummaryEntry &entry : cached.entries) {
       if (entry.kind != kSummaryKindAlias) {
         continue;
       }
-      llvm::ValueInfo aliasee_vi =
-          combined_index.getValueInfo(entry.aliasee_guid);
-      if (!aliasee_vi) {
-        if (out_defined_summaries) {
-          out_defined_summaries->clear();
-        }
-        return false;
+      llvm::ValueInfo aliasee_vi;
+      if (!lookup_vi(entry.aliasee_guid, aliasee_vi)) {
+        return fail();
       }
-      llvm::GlobalValueSummary *aliasee_ptr =
-          combined_index.findSummaryInModule(aliasee_vi, mod_path);
-      if (!aliasee_ptr) {
-        if (out_defined_summaries) {
-          out_defined_summaries->clear();
-        }
-        return false;
+      auto aliasee_it = out.defined_summaries.find(entry.aliasee_guid);
+      if (aliasee_it == out.defined_summaries.end()) {
+        return fail();
       }
-      llvm::ValueInfo vi = get_or_insert_vi(entry.guid);
+      llvm::ValueInfo vi;
+      if (!lookup_vi(entry.guid, vi)) {
+        return fail();
+      }
       auto as = std::make_unique<llvm::AliasSummary>(make_gv_flags(entry));
-      as->setAliasee(aliasee_vi, aliasee_ptr);
-      as->setModulePath(mod_path);
+      as->setAliasee(aliasee_vi, aliasee_it->second);
       as->setOriginalName(entry.original_name);
-      llvm::GlobalValueSummary *raw_ptr = as.get();
-      combined_index.addGlobalValueSummary(vi, std::move(as));
-      if (out_defined_summaries) {
-        (*out_defined_summaries)[entry.guid] = raw_ptr;
-      }
+      alias_defined.emplace_back(entry.guid, as.get());
+      out.entries.push_back({vi, std::move(as)});
+    }
+    for (const auto &kv : alias_defined) {
+      out.defined_summaries[kv.first] = kv.second;
     }
   }
 
   return true;
+}
+
+void commit_built_cached_summary_module(
+    BuiltCachedSummaryModule &built,
+    llvm::StringRef mod_path,
+    llvm::ModuleSummaryIndex &combined_index,
+    llvm::GVSummaryMapTy *out_defined_summaries) {
+  for (BuiltCachedSummaryEntry &item : built.entries) {
+    item.summary->setModulePath(mod_path);
+    combined_index.addGlobalValueSummary(item.vi, std::move(item.summary));
+  }
+  if (out_defined_summaries) {
+    *out_defined_summaries = std::move(built.defined_summaries);
+  }
 }
 
 bool is_valid_blake3_hex(const std::string &digest) {

@@ -1785,6 +1785,18 @@ private:
         symtab_.try_emplace(key, static_cast<uint32_t>(sym_states_.size()));
     if (inserted) {
       sym_states_.emplace_back();
+      llvm::StringRef name = key.str_ref();
+      if (name.starts_with("__start_")) {
+        llvm::StringRef sec = name.drop_front(sizeof("__start_") - 1);
+        if (!sec.empty()) {
+          used_start_stop_.insert(sec);
+        }
+      } else if (name.starts_with("__stop_")) {
+        llvm::StringRef sec = name.drop_front(sizeof("__stop_") - 1);
+        if (!sec.empty()) {
+          used_start_stop_.insert(sec);
+        }
+      }
     }
     return it->second;
   }
@@ -2107,24 +2119,6 @@ private:
     out = ResolutionResult{};
     llvm::StringSet<> seen_canonical_paths;
 
-    // Collect __start_<sec> / __stop_<sec> section names referenced/defined in
-    // symtab_ so symbols in matching custom sections are preserved.
-    llvm::StringSet<> used_start_stop;
-    for (const auto &kv : symtab_) {
-      llvm::StringRef name = kv.first.str_ref();
-      if (name.starts_with("__start_")) {
-        llvm::StringRef sec = name.drop_front(sizeof("__start_") - 1);
-        if (!sec.empty()) {
-          used_start_stop.insert(sec);
-        }
-      } else if (name.starts_with("__stop_")) {
-        llvm::StringRef sec = name.drop_front(sizeof("__stop_") - 1);
-        if (!sec.empty()) {
-          used_start_stop.insert(sec);
-        }
-      }
-    }
-
     std::vector<size_t> part_indices;
     for (size_t idx = 0; idx < manifest_.inputs.size(); ++idx) {
       if (!participating_bitcode_[idx]) {
@@ -2224,7 +2218,7 @@ private:
                 referenced_by_native || visible_outside_summary ||
                 is_exported_dyn || sym.is_used || sym.is_libcall ||
                 (!sym.section_name.empty() &&
-                 used_start_stop.count(sym.section_name)) ||
+                 used_start_stop_.count(sym.section_name)) ||
                 (!manifest_.entry_symbol.empty() &&
                  sym.name == manifest_.entry_symbol) ||
                 in_undefined_roots;
@@ -2286,7 +2280,6 @@ private:
       total_exported += g.exported.size();
     }
     out.all_seen_bitcode_guids.reserve(total_seen);
-    out.all_prevailing_bitcode_guids.reserve(total_prevailing);
     out.preserved_guids.reserve(total_preserved);
     out.exported_guids.reserve(total_exported);
     out.prevailing_module_by_guid.reserve(total_prevailing);
@@ -2294,8 +2287,6 @@ private:
     for (size_t pos = 0; pos < part_indices.size(); ++pos) {
       const PerModGuids &g = per_mod_guids[pos];
       out.all_seen_bitcode_guids.insert(g.seen.begin(), g.seen.end());
-      out.all_prevailing_bitcode_guids.insert(g.prevailing.begin(),
-                                              g.prevailing.end());
       out.preserved_guids.insert(g.preserved.begin(), g.preserved.end());
       out.exported_guids.insert(g.exported.begin(), g.exported.end());
 
@@ -2321,6 +2312,7 @@ private:
   std::deque<ScannedArchiveMember> extracted_archive_storage_;
   llvm::DenseSet<HashedStrRef, HashedStrRefInfo> seen_comdats_;
   llvm::DenseMap<HashedStrRef, uint32_t, HashedStrRefInfo> symtab_;
+  llvm::StringSet<> used_start_stop_;
   std::vector<SymState> sym_states_;
   llvm::DenseMap<HashedStrRef, LazyProvider, HashedStrRefInfo> lazy_providers_;
   std::vector<WorklistItem> worklist_;
