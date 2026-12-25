@@ -10056,9 +10056,21 @@ impl CoordinatorState {
                             mem_ord
                                 .then_with(|| {
                                     if is_giant {
-                                        a.active_giant_dtlto_tasks
-                                            .len()
-                                            .cmp(&b.active_giant_dtlto_tasks.len())
+                                        let eff_slots = |w: &WorkerSessionEntry| -> u128 {
+                                            let cap = if w.cpu_cores > 0 {
+                                                w.max_concurrent_jobs.min(w.cpu_cores)
+                                            } else {
+                                                w.max_concurrent_jobs
+                                            };
+                                            cap.max(1) as u128
+                                        };
+                                        let a_slots = eff_slots(a);
+                                        let b_slots = eff_slots(b);
+                                        let a_density =
+                                            (a.active_giant_dtlto_tasks.len() as u128 + 1) * b_slots;
+                                        let b_density =
+                                            (b.active_giant_dtlto_tasks.len() as u128 + 1) * a_slots;
+                                        a_density.cmp(&b_density)
                                     } else {
                                         std::cmp::Ordering::Equal
                                     }
@@ -39545,6 +39557,197 @@ mod tests {
         assert!(got_b.is_some(), "expected w-peer-b to receive 1 giant task");
         assert!(rx_a.try_recv().is_err(), "w-peer-a must not receive 2 giant tasks");
         assert!(rx_b.try_recv().is_err(), "w-peer-b must not receive 2 giant tasks");
+    }
+
+    #[test]
+    fn dtlto_giant_tasks_avoid_small_base_worker_when_large_workers_have_slots() {
+        use crate::proto::{DtltoClangBackend, ThinLtoBatchSubmit, ThinLtoJobSpec};
+        let dir = TempDir::new().unwrap();
+        let cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            coordinator: CoordinatorConfig {
+                dtlto_transient_cas_max_bytes: 16 * 1024 * 1024,
+                dtlto_max_parked_leaders_per_worker: 4,
+                ..CoordinatorConfig::default()
+            },
+            ..Config::default()
+        };
+        let state = CoordinatorState::open(&cfg).unwrap();
+
+        let reg_worker = |id: &str, cpu_cores: u32, max_concurrent_jobs: u32, has_clang: bool| {
+            let sid = state.alloc_session_id();
+            let (tx, rx) = mpsc::channel(64);
+            let (sd_tx, _sd_rx) = oneshot::channel();
+            let backends = if has_clang {
+                vec![DtltoClangBackend {
+                    llvm_major: 23,
+                    supported_targets: vec!["x86_64-unknown-linux-gnu".to_string()],
+                }]
+            } else {
+                Vec::new()
+            };
+            let mut tc = sharding_toolchain(true);
+            tc.supports_bundled_rust_lld = true;
+            tc.supports_sysroot_lld_linking = true;
+            tc.supports_dtlto_leader = true;
+            state.register_worker(
+                sid,
+                WorkerRegister {
+                    worker_id: id.to_string(),
+                    sandbox_mode: crate::config::SANDBOX_MODE_LINUX_NS.to_string(),
+                    cpu_cores,
+                    max_concurrent_jobs,
+                    toolchains: vec![tc],
+                    dtlto_clang_backends: backends,
+                    ..Default::default()
+                },
+                tx,
+                sd_tx,
+            );
+            (sid, rx)
+        };
+
+        let (sid_l, _rx_l) = reg_worker("w-leader", 8, 8, false);
+        let mut req_job = sharding_request();
+        req_job.allow_cgu_sharding = false;
+        let leader_job = match state.try_assign_job_for_waiter(&req_job, None, None, false) {
+            AssignDecision::Assigned(j) => j,
+            other => panic!("expected Assigned, got {other:?}"),
+        };
+        state
+            .park_dtlto_leader_job("w-leader", sid_l, &leader_job.job_id)
+            .unwrap();
+
+        let (_sid_big_a, mut rx_big_a) = reg_worker("w-big-a", 48, 48, true);
+        let (_sid_big_b, mut rx_big_b) = reg_worker("w-big-b", 48, 48, true);
+        let (_sid_small, mut rx_small) = reg_worker("w-small", 4, 4, true);
+
+        let shared_cluster = blake3::hash(b"same-giant-cluster-cap").to_hex().to_string();
+        let make_task_and_blobs = |idx: u32, prefix: &str| {
+            let bc = format!("{prefix}-bc-{idx}").into_bytes();
+            let idx_bytes = format!("{prefix}-idx-{idx}").into_bytes();
+            let d_bc = blake3::hash(&bc).to_hex().to_string();
+            let d_idx = blake3::hash(&idx_bytes).to_hex().to_string();
+            let spec = ThinLtoJobSpec {
+                job_index: idx,
+                primary_bc_name: format!("{prefix}{idx}.bc"),
+                primary_bc_digest: d_bc.clone(),
+                index_bc_name: format!("{prefix}{idx}.thinlto.bc"),
+                index_bc_digest: d_idx.clone(),
+                imports: Vec::new(),
+                primary_bc_raw_size: DTLTO_GIANT_TASK_BYTES,
+                cluster_affinity_digest: shared_cluster.clone(),
+                dwo_file_name: String::new(),
+                canonical_index_digest: String::new(),
+            };
+            (spec, (d_bc, bc), (d_idx, idx_bytes))
+        };
+
+        let mut specs = Vec::with_capacity(4);
+        let mut blobs = Vec::with_capacity(8);
+        for i in 0..4u32 {
+            let (spec, b1, b2) = make_task_and_blobs(i, "cap");
+            specs.push(spec);
+            blobs.push(b1);
+            blobs.push(b2);
+        }
+
+        let (req, hits) = state.submit_dtlto_batch(
+            "w-leader",
+            sid_l,
+            None,
+            ThinLtoBatchSubmit {
+                batch_id: "b-giant-cap".to_string(),
+                parent_job_id: leader_job.job_id.clone(),
+                llvm_major: 23,
+                target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                common_backend_args: vec!["-O3".to_string()],
+                jobs: specs,
+                input_sizes: Vec::new(),
+            },
+        );
+        assert!(req.rejected_reason.is_empty());
+        assert!(hits.is_empty());
+
+        for (d, payload) in &blobs {
+            let guard = state
+                .dtlto_transient
+                .reserve_upload_bytes(payload.len() as u64)
+                .unwrap();
+            let mut writer = state.dtlto_transient.begin_write(d).unwrap();
+            writer.write_chunk(payload).unwrap();
+            let pin = state
+                .dtlto_transient
+                .commit_and_pin(writer, guard, d, "", "")
+                .unwrap();
+            state
+                .record_dtlto_transient_blob_pinned("b-giant-cap", d, pin)
+                .unwrap();
+        }
+        state
+            .mark_dtlto_batch_inputs_ready("w-leader", sid_l, "b-giant-cap", &leader_job.job_id)
+            .unwrap();
+
+        assert!(rx_big_a.try_recv().is_ok(), "expected w-big-a giant #1");
+        assert!(rx_big_a.try_recv().is_ok(), "expected w-big-a giant #2");
+        assert!(rx_big_a.try_recv().is_err(), "w-big-a must receive only 2 giant tasks");
+        assert!(rx_big_b.try_recv().is_ok(), "expected w-big-b giant #1");
+        assert!(rx_big_b.try_recv().is_ok(), "expected w-big-b giant #2");
+        assert!(rx_big_b.try_recv().is_err(), "w-big-b must receive only 2 giant tasks");
+        assert!(rx_small.try_recv().is_err(), "w-small must receive 0 giant tasks while large workers have slots");
+
+        // When no large worker has free slots, w-small must still receive the giant task.
+        {
+            let mut inner = state.inner.lock().unwrap();
+            inner.workers.get_mut("w-big-a").unwrap().draining = true;
+            inner.workers.get_mut("w-big-b").unwrap().draining = true;
+        }
+        let (fb_spec, fb_b1, fb_b2) = make_task_and_blobs(0, "fb");
+        let (fb_req, fb_hits) = state.submit_dtlto_batch(
+            "w-leader",
+            sid_l,
+            None,
+            ThinLtoBatchSubmit {
+                batch_id: "b-giant-fallback".to_string(),
+                parent_job_id: leader_job.job_id.clone(),
+                llvm_major: 23,
+                target_triple: "x86_64-unknown-linux-gnu".to_string(),
+                common_backend_args: vec!["-O3".to_string()],
+                jobs: vec![fb_spec],
+                input_sizes: Vec::new(),
+            },
+        );
+        assert!(fb_req.rejected_reason.is_empty());
+        assert!(fb_hits.is_empty());
+        for (d, payload) in [&fb_b1, &fb_b2] {
+            let guard = state
+                .dtlto_transient
+                .reserve_upload_bytes(payload.len() as u64)
+                .unwrap();
+            let mut writer = state.dtlto_transient.begin_write(d).unwrap();
+            writer.write_chunk(payload).unwrap();
+            let pin = state
+                .dtlto_transient
+                .commit_and_pin(writer, guard, d, "", "")
+                .unwrap();
+            state
+                .record_dtlto_transient_blob_pinned("b-giant-fallback", d, pin)
+                .unwrap();
+        }
+        state
+            .mark_dtlto_batch_inputs_ready(
+                "w-leader",
+                sid_l,
+                "b-giant-fallback",
+                &leader_job.job_id,
+            )
+            .unwrap();
+
+        assert!(
+            rx_small.try_recv().is_ok(),
+            "w-small must receive giant task when no large worker has free slots"
+        );
+        assert!(rx_small.try_recv().is_err());
     }
 
     #[test]
