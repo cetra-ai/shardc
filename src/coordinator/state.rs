@@ -8224,6 +8224,7 @@ impl CoordinatorState {
                     HashMap::new()
                 }
             };
+            let mut pending_s3_pins: Vec<String> = Vec::new();
             for (job, key_opt) in jobs.into_iter().zip(job_cache_keys) {
                 let hit_obj = key_opt
                     .as_ref()
@@ -8257,7 +8258,6 @@ impl CoordinatorState {
                                 && dwo_actual_size == cached_obj.dwo_raw_size
                             {
                                 let dwo_s3_pin = if maybe_dwo_pin.is_none() {
-                                    self.add_dtlto_s3_pins(std::slice::from_ref(dwo_digest));
                                     Some(dwo_digest.clone())
                                 } else {
                                     None
@@ -8277,9 +8277,7 @@ impl CoordinatorState {
                             if let Some(pin) = maybe_local_pin {
                                 hit_local_pins.push(pin);
                             } else {
-                                self.add_dtlto_s3_pins(std::slice::from_ref(
-                                    &cached_obj.obj_digest,
-                                ));
+                                pending_s3_pins.push(cached_obj.obj_digest.clone());
                                 hit_s3_pins.push(cached_obj.obj_digest.clone());
                             }
                             hit_digests.push(cached_obj.obj_digest.clone());
@@ -8288,6 +8286,9 @@ impl CoordinatorState {
                             }
                             let (dwo_digest, dwo_raw_size) =
                                 if let Some((dwo_d, dwo_sz, dwo_lpin, dwo_spin)) = verified_dwo {
+                                    if let Some(ref dwo_s3_pin) = dwo_spin {
+                                        pending_s3_pins.push(dwo_s3_pin.clone());
+                                    }
                                     hit_digests.push(dwo_d.clone());
                                     hit_dwo_entries.push((dwo_d.clone(), dwo_sz, dwo_lpin, dwo_spin));
                                     (dwo_d, dwo_sz)
@@ -8316,6 +8317,7 @@ impl CoordinatorState {
                 }
                 miss_jobs.push((job, key_opt));
             }
+            self.add_dtlto_s3_pins(&pending_s3_pins);
             drop(gate);
         } else {
             miss_jobs = jobs.into_iter().map(|j| (j, None)).collect();
@@ -8333,14 +8335,27 @@ impl CoordinatorState {
             );
         }
         if !hit_digests.is_empty() {
-            if let Some(ref vis) = self.cas_visibility
-                && let Err(err) = vis.touch_dtlto_blobs(cache_ns, &hit_digests)
-            {
-                tracing::warn!(
-                    namespace = cache_ns,
-                    error = %err,
-                    "failed to touch dtlto_cas_visibility hit blobs"
-                );
+            if let Some(ref vis) = self.cas_visibility {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let vis_bg = Arc::clone(vis);
+                    let ns_bg = cache_ns.to_string();
+                    let digests_bg = hit_digests;
+                    handle.spawn_blocking(move || {
+                        if let Err(err) = vis_bg.touch_dtlto_blobs(&ns_bg, &digests_bg) {
+                            tracing::warn!(
+                                namespace = %ns_bg,
+                                error = %err,
+                                "failed to touch dtlto_cas_visibility hit blobs"
+                            );
+                        }
+                    });
+                } else if let Err(err) = vis.touch_dtlto_blobs(cache_ns, &hit_digests) {
+                    tracing::warn!(
+                        namespace = cache_ns,
+                        error = %err,
+                        "failed to touch dtlto_cas_visibility hit blobs"
+                    );
+                }
             }
             if let Some(tok) = leader_token_id {
                 self.add_worker_digest_auth(tok, &hit_authed_digests);
@@ -39530,5 +39545,215 @@ mod tests {
         assert!(got_b.is_some(), "expected w-peer-b to receive 1 giant task");
         assert!(rx_a.try_recv().is_err(), "w-peer-a must not receive 2 giant tasks");
         assert!(rx_b.try_recv().is_err(), "w-peer-b must not receive 2 giant tasks");
+    }
+
+    #[test]
+    fn dtlto_batch_lookup_batches_s3_pins_and_cleans_up_on_rollback() {
+        use crate::proto::ThinLtoJobSpec;
+
+        let (_dir, state, _auth_store, s3) =
+            build_binary_delta_test_state(true, Some("127.0.0.1:9".parse().unwrap()));
+        let s3 = s3.expect("s3_cas must be configured");
+        let vis = state
+            .cas_visibility
+            .as_ref()
+            .expect("cas_visibility must be configured");
+
+        let ns = "acme";
+        let llvm_major = 22;
+        let target_triple = "x86_64-unknown-linux-gnu";
+        let common_args = vec!["-O2".to_string()];
+
+        let mk_spec = |job_index: u32, tag: &str, dwo_file_name: &str| ThinLtoJobSpec {
+            job_index,
+            primary_bc_name: format!("mod{job_index}.bc"),
+            primary_bc_digest: blake3::hash(format!("primary-{tag}").as_bytes())
+                .to_hex()
+                .to_string(),
+            index_bc_name: format!("mod{job_index}.thinlto.bc"),
+            index_bc_digest: blake3::hash(format!("index-{tag}").as_bytes())
+                .to_hex()
+                .to_string(),
+            imports: Vec::new(),
+            primary_bc_raw_size: 0,
+            cluster_affinity_digest: String::new(),
+            dwo_file_name: dwo_file_name.to_string(),
+            canonical_index_digest: String::new(),
+        };
+
+        // Shared S3-only .o and .dwo hit across job 0 and job 1 (verifies multiplicity = 2).
+        let obj_shared = b"s3-shared-obj-payload".repeat(8);
+        let obj_shared_d = blake3::hash(&obj_shared).to_hex().to_string();
+        s3.record_uploaded(&obj_shared_d, obj_shared.len() as u64, 120)
+            .unwrap();
+        vis.record_dtlto_blob(ns, &obj_shared_d, obj_shared.len() as u64)
+            .unwrap();
+
+        let dwo_shared = b"s3-shared-dwo-payload".repeat(8);
+        let dwo_shared_d = blake3::hash(&dwo_shared).to_hex().to_string();
+        s3.record_uploaded(&dwo_shared_d, dwo_shared.len() as u64, 120)
+            .unwrap();
+        vis.record_dtlto_blob(ns, &dwo_shared_d, dwo_shared.len() as u64)
+            .unwrap();
+
+        // Unique S3-only .o hit (no .dwo) for job 2.
+        let obj_unique = b"s3-unique-obj-payload".repeat(8);
+        let obj_unique_d = blake3::hash(&obj_unique).to_hex().to_string();
+        s3.record_uploaded(&obj_unique_d, obj_unique.len() as u64, 120)
+            .unwrap();
+        vis.record_dtlto_blob(ns, &obj_unique_d, obj_unique.len() as u64)
+            .unwrap();
+
+        // Stale partial hit for job 3: valid S3-only .o, but missing .dwo in S3 => dwo_ok == false.
+        let obj_stale = b"s3-stale-partial-obj".repeat(8);
+        let obj_stale_d = blake3::hash(&obj_stale).to_hex().to_string();
+        s3.record_uploaded(&obj_stale_d, obj_stale.len() as u64, 120)
+            .unwrap();
+        vis.record_dtlto_blob(ns, &obj_stale_d, obj_stale.len() as u64)
+            .unwrap();
+        let dwo_missing_d = blake3::hash(b"missing-s3-dwo").to_hex().to_string();
+        vis.record_dtlto_blob(ns, &dwo_missing_d, 144).unwrap();
+
+        let job0 = mk_spec(0, "hit-shared-0", "/abs/out/mod0.dwo");
+        let job1 = mk_spec(1, "hit-shared-1", "/abs/out/mod1.dwo");
+        let job2 = mk_spec(2, "hit-unique-2", "");
+        let job3 = mk_spec(3, "stale-partial-3", "/abs/out/mod3.dwo");
+
+        let k0 = crate::dtlto_validate::compute_dtlto_object_cache_key(
+            ns,
+            llvm_major,
+            target_triple,
+            &common_args,
+            &job0,
+        )
+        .unwrap();
+        let k1 = crate::dtlto_validate::compute_dtlto_object_cache_key(
+            ns,
+            llvm_major,
+            target_triple,
+            &common_args,
+            &job1,
+        )
+        .unwrap();
+        let k2 = crate::dtlto_validate::compute_dtlto_object_cache_key(
+            ns,
+            llvm_major,
+            target_triple,
+            &common_args,
+            &job2,
+        )
+        .unwrap();
+        let k3 = crate::dtlto_validate::compute_dtlto_object_cache_key(
+            ns,
+            llvm_major,
+            target_triple,
+            &common_args,
+            &job3,
+        )
+        .unwrap();
+
+        state
+            .action_cache
+            .put_dtlto_object(
+                ns,
+                &k0,
+                &obj_shared_d,
+                obj_shared.len() as u64,
+                Some((&dwo_shared_d, dwo_shared.len() as u64)),
+                1_000,
+                1024 * 1024,
+            )
+            .unwrap();
+        state
+            .action_cache
+            .put_dtlto_object(
+                ns,
+                &k1,
+                &obj_shared_d,
+                obj_shared.len() as u64,
+                Some((&dwo_shared_d, dwo_shared.len() as u64)),
+                1_000,
+                1024 * 1024,
+            )
+            .unwrap();
+        state
+            .action_cache
+            .put_dtlto_object(
+                ns,
+                &k2,
+                &obj_unique_d,
+                obj_unique.len() as u64,
+                None,
+                1_000,
+                1024 * 1024,
+            )
+            .unwrap();
+        state
+            .action_cache
+            .put_dtlto_object(
+                ns,
+                &k3,
+                &obj_stale_d,
+                obj_stale.len() as u64,
+                Some((&dwo_missing_d, 144)),
+                1_000,
+                1024 * 1024,
+            )
+            .unwrap();
+
+        let outcome = state.lookup_dtlto_batch_cache_hits(
+            ns,
+            "b-batched-s3-pins",
+            "parent-job-1",
+            llvm_major,
+            target_triple,
+            &common_args,
+            vec![job0, job1, job2, job3],
+            None,
+        );
+
+        assert_eq!(outcome.hit_results.len(), 3);
+        assert_eq!(outcome.miss_jobs.len(), 1);
+        assert_eq!(outcome.miss_jobs[0].0.job_index, 3);
+        assert_eq!(outcome.hit_s3_pins.len(), 3);
+        assert_eq!(outcome.hit_dwo_entries.len(), 2);
+
+        {
+            let pins = state.dtlto_s3_pins.lock().unwrap();
+            assert_eq!(
+                pins.get(&obj_shared_d).copied(),
+                Some(2),
+                "shared S3 .o hit across 2 jobs must preserve refcount multiplicity 2"
+            );
+            assert_eq!(
+                pins.get(&dwo_shared_d).copied(),
+                Some(2),
+                "shared S3 .dwo hit across 2 jobs must preserve refcount multiplicity 2"
+            );
+            assert_eq!(pins.get(&obj_unique_d).copied(), Some(1));
+            assert!(
+                !pins.contains_key(&obj_stale_d),
+                "valid S3 .o with dwo_ok == false must leak zero S3 pins"
+            );
+            assert!(!pins.contains_key(&dwo_missing_d));
+            assert_eq!(pins.len(), 3);
+        }
+
+        // Roll back matching rollback_post_lookup (local + .o S3 pins + .dwo S3 pins).
+        state.rollback_dtlto_hit_pins(outcome.hit_local_pins, outcome.hit_s3_pins);
+        let mut dwo_s3_pins = Vec::new();
+        for (_dwo_digest, _dwo_size, dwo_local_pin, dwo_s3_pin) in outcome.hit_dwo_entries {
+            drop(dwo_local_pin);
+            if let Some(d) = dwo_s3_pin {
+                dwo_s3_pins.push(d);
+            }
+        }
+        if !dwo_s3_pins.is_empty() {
+            state.remove_dtlto_s3_pins(&dwo_s3_pins);
+        }
+        assert!(
+            state.dtlto_s3_pins.lock().unwrap().is_empty(),
+            "all batched S3 pins for .o and .dwo must decrement cleanly to empty on rollback"
+        );
     }
 }
