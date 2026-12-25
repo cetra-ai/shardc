@@ -3654,54 +3654,6 @@ fn parse_stage1_speculative_eligibility(
     })
 }
 
-fn rewrite_stage1_emit_metadata_only(args: &[String]) -> Option<Vec<String>> {
-    let mut out = Vec::with_capacity(args.len());
-    let mut found_emit = false;
-    let mut i = 0;
-    while i < args.len() {
-        let arg = &args[i];
-        if arg == "--" {
-            out.extend(args[i..].iter().cloned());
-            break;
-        }
-        if arg == "--emit" {
-            if i + 1 >= args.len() {
-                return None;
-            }
-            if !found_emit {
-                out.push("--emit=dep-info,metadata".to_string());
-                found_emit = true;
-            }
-            i += 2;
-            continue;
-        }
-        if arg.starts_with("--emit=") {
-            if !found_emit {
-                out.push("--emit=dep-info,metadata".to_string());
-                found_emit = true;
-            }
-            i += 1;
-            continue;
-        }
-        if is_known_two_arg_flag(arg) {
-            out.push(arg.clone());
-            if let Some(val) = args.get(i + 1) {
-                out.push(val.clone());
-                i += 2;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-        out.push(arg.clone());
-        i += 1;
-    }
-    if !found_emit {
-        return None;
-    }
-    Some(out)
-}
-
 fn dep_info_references_out_dir(
     dep_info_bytes: &[u8],
     out_dir_norm: &Path,
@@ -3914,9 +3866,12 @@ async fn run_speculative_stage1_rmeta(
     }
 
     let staged_args = rewrite_args_for_staging_out_dir(expanded_args, cwd, &temp_out_dir)?;
-    let meta_only_args = rewrite_stage1_emit_metadata_only(&staged_args)?;
+    // Keep `--emit=dep-info,metadata,link` (do NOT strip `link`): rustc omits optimized MIR
+    // for `#[inline]` items when invoked with `--emit=dep-info,metadata` alone, causing
+    // downstream crates to fail with `missing optimized MIR`. We discard the dummy `.rlib`
+    // in `temp_out_dir` and only promote the `.rmeta`.
     let stage1_args = rewrite_stage1_native_search_args(
-        &meta_only_args,
+        &staged_args,
         cwd,
         out_dir_norm,
         canonical_out_dir,
@@ -30817,81 +30772,6 @@ exec "{real_rustc}" "$@"
     }
 
     #[test]
-    fn rewrite_stage1_emit_metadata_only_handles_attached_separate_and_multiple_forms() {
-        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
-
-        // Attached --emit=dep-info,metadata,link
-        assert_eq!(
-            rewrite_stage1_emit_metadata_only(&s(&[
-                "--crate-name",
-                "foo",
-                "--emit=dep-info,metadata,link",
-                "src/lib.rs",
-            ])),
-            Some(s(&[
-                "--crate-name",
-                "foo",
-                "--emit=dep-info,metadata",
-                "src/lib.rs",
-            ]))
-        );
-
-        // Separate --emit dep-info,metadata,link
-        assert_eq!(
-            rewrite_stage1_emit_metadata_only(&s(&[
-                "--crate-name",
-                "foo",
-                "--emit",
-                "dep-info,metadata,link",
-                "src/lib.rs",
-            ])),
-            Some(s(&[
-                "--crate-name",
-                "foo",
-                "--emit=dep-info,metadata",
-                "src/lib.rs",
-            ]))
-        );
-
-        // Multiple --emit flags collapse to one, keeping 2-arg flags intact and stopping at --
-        assert_eq!(
-            rewrite_stage1_emit_metadata_only(&s(&[
-                "--out-dir",
-                "/tmp/out",
-                "--emit",
-                "dep-info",
-                "-C",
-                "opt-level=2",
-                "--emit=metadata,link",
-                "--emit",
-                "link",
-                "--",
-                "--emit=link",
-            ])),
-            Some(s(&[
-                "--out-dir",
-                "/tmp/out",
-                "--emit=dep-info,metadata",
-                "-C",
-                "opt-level=2",
-                "--",
-                "--emit=link",
-            ]))
-        );
-
-        // Missing --emit (including when --emit only appears after --) returns None
-        assert_eq!(
-            rewrite_stage1_emit_metadata_only(&s(&[
-                "--crate-type=lib",
-                "src/lib.rs",
-                "--",
-                "--emit=dep-info,metadata,link",
-            ])),
-            None
-        );
-    }
-
-    #[test]
     fn parse_stage1_speculative_eligibility_rejects_split_debuginfo_packed_and_unpacked() {
         let cwd = Path::new("/ws/crate");
         let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
@@ -31038,9 +30918,8 @@ exec "{real_rustc}" "$@"
         std::fs::write(fake_native_dir.join("libjemalloc_pic.a"), b"!<arch>\n").unwrap();
 
         let staged = rewrite_args_for_staging_out_dir(&raw_args, cwd, &temp_out_dir).unwrap();
-        let meta_only = rewrite_stage1_emit_metadata_only(&staged).unwrap();
         let stage1_args = rewrite_stage1_native_search_args(
-            &meta_only,
+            &staged,
             cwd,
             &bs_out_dir,
             &bs_out_dir,
@@ -31059,7 +30938,7 @@ exec "{real_rustc}" "$@"
         );
         match cls {
             crate::client::classify::Classification::RemoteEligible(c) => {
-                assert!(c.is_metadata_only);
+                assert!(!c.is_metadata_only, "Stage 1 must keep link emit for optimized MIR");
             }
             other => panic!("expected RemoteEligible for Stage 1 tikv_jemalloc_sys, got {other:?}"),
         }
