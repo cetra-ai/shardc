@@ -1,4 +1,5 @@
 pub mod build_script_cache;
+pub mod build_script_hints;
 pub mod build_script_observer;
 pub mod cache;
 pub mod cargo_cmd;
