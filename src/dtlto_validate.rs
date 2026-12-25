@@ -19,21 +19,17 @@ pub const MAX_DTLTO_DWO_FILE_NAME_BYTES: usize = 4_096;
 pub const DTLTO_DWO_CACHE_KEY_TAG: &[u8] = b"dwo-file-name-v1\0";
 pub const DTLTO_CANONICAL_INDEX_CACHE_KEY_TAG: &[u8] = b"shardc.dtlto.canonical_index.v1\0";
 pub const RLIB_SPLIT_CACHE_KEY_DOMAIN: &[u8] = b"shardc-rlib-split-v1\0";
-pub const RLIB_SPLIT_MANIFEST_SCHEMA_VERSION: u32 = 8;
+pub const RLIB_SPLIT_MANIFEST_SCHEMA_VERSION: u32 = 9;
 pub const RLIB_SPLIT_MIN_MEMBER_BYTES: u64 = 10 * 1024 * 1024; // 10 MiB
 pub const RLIB_SPLIT_MEDIUM_MEMBER_BYTES: u64 = 20 * 1024 * 1024; // 20 MiB
 pub const RLIB_SPLIT_LARGE_MEMBER_BYTES: u64 = 40 * 1024 * 1024; // 40 MiB
 pub const RLIB_SPLIT_XLARGE_MEMBER_BYTES: u64 = 80 * 1024 * 1024; // 80 MiB
-pub const RLIB_SPLIT_MEGA_MEMBER_BYTES: u64 = 160 * 1024 * 1024; // 160 MiB
-pub const RLIB_SPLIT_GIGA_MEMBER_BYTES: u64 = 320 * 1024 * 1024; // 320 MiB
-pub const RLIB_SPLIT_TERA_MEMBER_BYTES: u64 = 640 * 1024 * 1024; // 640 MiB
+pub const RLIB_SPLIT_MEGA_MEMBER_BYTES: u64 = 384 * 1024 * 1024; // 384 MiB
 pub const RLIB_SPLIT_WAYS_SMALL: usize = 2;
 pub const RLIB_SPLIT_WAYS_MEDIUM: usize = 4;
 pub const RLIB_SPLIT_WAYS_DEFAULT: usize = 8;
 pub const RLIB_SPLIT_WAYS_XLARGE: usize = 16;
 pub const RLIB_SPLIT_WAYS_MEGA: usize = 32;
-pub const RLIB_SPLIT_WAYS_GIGA: usize = 64;
-pub const RLIB_SPLIT_WAYS_TERA: usize = 128;
 pub const RLIB_SPLIT_MAX_TOTAL_SLICES: usize = 2_048;
 pub const RLIB_SPLIT_MAX_SLICE_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB
 pub const RLIB_SPLIT_MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024 * 1024; // 16 GiB
@@ -589,11 +585,7 @@ pub fn compute_dtlto_object_cache_key(
 }
 
 pub fn rlib_split_expected_ways(orig_bitcode_size: u64) -> usize {
-    if orig_bitcode_size >= RLIB_SPLIT_TERA_MEMBER_BYTES {
-        RLIB_SPLIT_WAYS_TERA
-    } else if orig_bitcode_size >= RLIB_SPLIT_GIGA_MEMBER_BYTES {
-        RLIB_SPLIT_WAYS_GIGA
-    } else if orig_bitcode_size >= RLIB_SPLIT_MEGA_MEMBER_BYTES {
+    if orig_bitcode_size >= RLIB_SPLIT_MEGA_MEMBER_BYTES {
         RLIB_SPLIT_WAYS_MEGA
     } else if orig_bitcode_size >= RLIB_SPLIT_XLARGE_MEMBER_BYTES {
         RLIB_SPLIT_WAYS_XLARGE
@@ -1987,6 +1979,7 @@ mod tests {
         assert!(compute_rlib_split_cache_key("acme", &rlib_d, true, 22, true, 5).is_err());
         assert!(compute_rlib_split_cache_key("acme", &rlib_d, true, 22, true, 6).is_err());
         assert!(compute_rlib_split_cache_key("acme", &rlib_d, true, 22, true, 7).is_err());
+        assert!(compute_rlib_split_cache_key("acme", &rlib_d, true, 22, true, 8).is_err());
         assert!(
             compute_rlib_split_cache_key(
                 "acme",
@@ -2019,7 +2012,7 @@ mod tests {
                 }
             };
 
-        // Valid 2-way (10 MiB) + 8-way (40 MiB) + 32-way (160 MiB) manifest with shared duplicate slice digest.
+        // Valid 2-way (10 MiB) + 8-way (40 MiB) + 32-way (384 MiB) manifest with shared duplicate slice digest.
         let mut m_valid = RlibSplitManifestProto {
             members: vec![
                 make_member(1, RLIB_SPLIT_MIN_MEMBER_BYTES, RLIB_SPLIT_WAYS_SMALL, 12_000_000),
@@ -2063,7 +2056,7 @@ mod tests {
             .is_err()
         );
 
-        // Rejects wrong slice count for size across tiers (10..20, 20..40, 40..80, 80..160, 160..320, 320..640, >= 640 MiB).
+        // Rejects wrong slice count for size across tiers (10..20, 20..40, 40..80, 80..384, >= 384 MiB).
         assert!(
             validate_rlib_split_manifest(&RlibSplitManifestProto {
                 members: vec![make_member(0, 32 * 1024 * 1024, 8, 1024)],
@@ -2084,7 +2077,7 @@ mod tests {
         );
         assert!(
             validate_rlib_split_manifest(&RlibSplitManifestProto {
-                members: vec![make_member(0, 700 * 1024 * 1024, 64, 1024)],
+                members: vec![make_member(0, 200 * 1024 * 1024, 32, 1024)],
             })
             .is_err()
         );
@@ -2133,14 +2126,14 @@ mod tests {
         conflicting_dup.members[0].slices[1].raw_size = 2048;
         assert!(validate_rlib_split_manifest(&conflicting_dup).is_err());
 
-        // Accepts > 256 slices up to RLIB_SPLIT_MAX_TOTAL_SLICES (16 * 128 = 2048 passes) and rejects 2050 > 2048.
+        // Accepts > 256 slices up to RLIB_SPLIT_MAX_TOTAL_SLICES (64 * 32 = 2048 passes) and rejects 2050 > 2048.
         let ok_2048 = RlibSplitManifestProto {
-            members: (0..16u32)
+            members: (0..64u32)
                 .map(|idx| {
                     make_member(
                         idx,
-                        RLIB_SPLIT_TERA_MEMBER_BYTES,
-                        RLIB_SPLIT_WAYS_TERA,
+                        RLIB_SPLIT_MEGA_MEMBER_BYTES,
+                        RLIB_SPLIT_WAYS_MEGA,
                         1024,
                     )
                 })
@@ -2151,18 +2144,18 @@ mod tests {
             RLIB_SPLIT_MAX_TOTAL_SLICES
         );
 
-        let mut too_many_slices_members: Vec<_> = (0..16u32)
+        let mut too_many_slices_members: Vec<_> = (0..64u32)
             .map(|idx| {
                 make_member(
                     idx,
-                    RLIB_SPLIT_TERA_MEMBER_BYTES,
-                    RLIB_SPLIT_WAYS_TERA,
+                    RLIB_SPLIT_MEGA_MEMBER_BYTES,
+                    RLIB_SPLIT_WAYS_MEGA,
                     1024,
                 )
             })
             .collect();
         too_many_slices_members.push(make_member(
-            16,
+            64,
             RLIB_SPLIT_MIN_MEMBER_BYTES,
             RLIB_SPLIT_WAYS_SMALL,
             1024,
@@ -2213,13 +2206,9 @@ mod tests {
         assert_eq!(rlib_split_expected_ways(40 * mib), 8);
         assert_eq!(rlib_split_expected_ways(80 * mib - 1), 8);
         assert_eq!(rlib_split_expected_ways(80 * mib), 16);
-        assert_eq!(rlib_split_expected_ways(160 * mib - 1), 16);
-        assert_eq!(rlib_split_expected_ways(160 * mib), 32);
-        assert_eq!(rlib_split_expected_ways(320 * mib - 1), 32);
-        assert_eq!(rlib_split_expected_ways(320 * mib), 64);
-        assert_eq!(rlib_split_expected_ways(587 * mib), 64);
-        assert_eq!(rlib_split_expected_ways(640 * mib - 1), 64);
-        assert_eq!(rlib_split_expected_ways(640 * mib), 128);
+        assert_eq!(rlib_split_expected_ways(384 * mib - 1), 16);
+        assert_eq!(rlib_split_expected_ways(384 * mib), 32);
+        assert_eq!(rlib_split_expected_ways(587 * mib), 32);
 
         let below_min = crate::proto::RlibSplitManifestProto {
             members: vec![crate::proto::RlibSplitMemberSpec {
@@ -2263,14 +2252,6 @@ mod tests {
             crate::worker::rlib_unpack::MEGA_BITCODE_SPLIT_THRESHOLD_BYTES
         );
         assert_eq!(
-            RLIB_SPLIT_GIGA_MEMBER_BYTES,
-            crate::worker::rlib_unpack::GIGA_BITCODE_SPLIT_THRESHOLD_BYTES
-        );
-        assert_eq!(
-            RLIB_SPLIT_TERA_MEMBER_BYTES,
-            crate::worker::rlib_unpack::TERA_BITCODE_SPLIT_THRESHOLD_BYTES
-        );
-        assert_eq!(
             RLIB_SPLIT_WAYS_SMALL,
             crate::worker::rlib_unpack::SMALL_BITCODE_SPLIT_WAYS
         );
@@ -2290,14 +2271,6 @@ mod tests {
             RLIB_SPLIT_WAYS_MEGA,
             crate::worker::rlib_unpack::MEGA_BITCODE_SPLIT_WAYS
         );
-        assert_eq!(
-            RLIB_SPLIT_WAYS_GIGA,
-            crate::worker::rlib_unpack::GIGA_BITCODE_SPLIT_WAYS
-        );
-        assert_eq!(
-            RLIB_SPLIT_WAYS_TERA,
-            crate::worker::rlib_unpack::TERA_BITCODE_SPLIT_WAYS
-        );
         for sz in [
             RLIB_SPLIT_MIN_MEMBER_BYTES,
             RLIB_SPLIT_MEDIUM_MEMBER_BYTES - 1,
@@ -2308,11 +2281,7 @@ mod tests {
             RLIB_SPLIT_XLARGE_MEMBER_BYTES,
             RLIB_SPLIT_MEGA_MEMBER_BYTES - 1,
             RLIB_SPLIT_MEGA_MEMBER_BYTES,
-            RLIB_SPLIT_GIGA_MEMBER_BYTES - 1,
-            RLIB_SPLIT_GIGA_MEMBER_BYTES,
-            RLIB_SPLIT_TERA_MEMBER_BYTES - 1,
-            RLIB_SPLIT_TERA_MEMBER_BYTES,
-            RLIB_SPLIT_TERA_MEMBER_BYTES + 1,
+            RLIB_SPLIT_MEGA_MEMBER_BYTES + 1,
         ] {
             assert_eq!(
                 rlib_split_expected_ways(sz),
