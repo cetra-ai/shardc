@@ -1159,6 +1159,8 @@ impl CasStore {
 pub const ADAPTIVE_ZSTD_FAST_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024;
 pub const ZSTD_MT_THRESHOLD_BYTES: u64 = 100 * 1024 * 1024;
 pub const ZSTD_MT_MAX_THREADS: u32 = 16;
+pub const ZSTD_MT_GIANT_THRESHOLD_BYTES: u64 = 256 * 1024 * 1024;
+pub const ZSTD_MT_GIANT_MAX_THREADS: u32 = 32;
 pub const LARGE_IO_BUF_BYTES: usize = 256 * 1024;
 pub const ZSTD_LEVEL_DEFAULT: i32 = 3;
 pub const ZSTD_LEVEL_FAST: i32 = 1;
@@ -1167,7 +1169,8 @@ pub const STREAM_ENCODE_MAX_PARALLEL: usize = 4;
 
 /// Returns the number of Zstd multithread worker threads for compressing a blob of
 /// `raw_size_bytes`, or `None` for single-threaded compression (blobs `< 100 MiB` or
-/// single-core hosts).
+/// single-core hosts). Uses up to 16 threads for `[100 MiB, 256 MiB)` and up to 32
+/// threads for `>= 256 MiB`.
 pub fn zstd_mt_threads_for_size(raw_size_bytes: u64) -> Option<u32> {
     if raw_size_bytes < ZSTD_MT_THRESHOLD_BYTES {
         return None;
@@ -1175,7 +1178,12 @@ pub fn zstd_mt_threads_for_size(raw_size_bytes: u64) -> Option<u32> {
     let avail = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
-    let threads = avail.min(ZSTD_MT_MAX_THREADS as usize) as u32;
+    let max_threads = if raw_size_bytes >= ZSTD_MT_GIANT_THRESHOLD_BYTES {
+        ZSTD_MT_GIANT_MAX_THREADS
+    } else {
+        ZSTD_MT_MAX_THREADS
+    };
+    let threads = avail.min(max_threads as usize) as u32;
     (threads >= 2).then_some(threads)
 }
 
@@ -3153,6 +3161,36 @@ mod tests {
                 blake3::hash(&mt_cfg_decoded).to_hex().to_string(),
                 expected_digest
             );
+        }
+    }
+
+    #[test]
+    fn zstd_mt_threads_giant_threshold() {
+        let cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        let expected_standard = (cpus >= 2).then_some(cpus.min(ZSTD_MT_MAX_THREADS as usize) as u32);
+        let expected_giant =
+            (cpus >= 2).then_some(cpus.min(ZSTD_MT_GIANT_MAX_THREADS as usize) as u32);
+
+        let mid_size = 150 * 1024 * 1024;
+        let giant_size = 300 * 1024 * 1024;
+        assert_eq!(zstd_mt_threads_for_size(mid_size), expected_standard);
+        assert_eq!(
+            zstd_mt_threads_for_size(ZSTD_MT_GIANT_THRESHOLD_BYTES - 1),
+            expected_standard
+        );
+        assert_eq!(
+            zstd_mt_threads_for_size(ZSTD_MT_GIANT_THRESHOLD_BYTES),
+            expected_giant
+        );
+        assert_eq!(zstd_mt_threads_for_size(giant_size), expected_giant);
+
+        if let Some(t_mid) = zstd_mt_threads_for_size(mid_size) {
+            assert!(t_mid <= 16);
+        }
+        if let Some(t_giant) = zstd_mt_threads_for_size(giant_size) {
+            assert!(t_giant <= 32);
         }
     }
 

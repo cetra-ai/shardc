@@ -1,7 +1,10 @@
 use std::fs::File;
 use std::os::unix::fs::FileExt;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const CHUNK_SIZE: usize = 64 * 1024;
+const PARALLEL_SCAN_THRESHOLD_BYTES: u64 = 16 * 1024 * 1024;
+const PARALLEL_SCAN_MAX_THREADS: usize = 16;
 const MAX_SHSTRTAB_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_AR_EXTENDED_NAMES_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_BSD_AR_NAME_LEN: u64 = 4096;
@@ -203,7 +206,7 @@ pub fn scan_file_for_canonical_path_leaks_with_raw_fallback(
     scan_reader(&reader, needles, true)
 }
 
-trait RandomRead {
+trait RandomRead: Sync {
     fn len(&self) -> u64;
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> bool;
 }
@@ -1267,6 +1270,62 @@ fn find_byte_simd(haystack: &[u8], byte: u8) -> Option<usize> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn scan_range_streaming_sequential(
+    reader: &dyn RandomRead,
+    start: u64,
+    len: u64,
+    needles: &PathLeakNeedles,
+    max_needle: usize,
+    shared_prefix: &[u8],
+    use_shared_prefix: bool,
+    found_src: &AtomicBool,
+    found_out: &AtomicBool,
+) -> bool {
+    let overlap = max_needle - 1;
+    let mut buf = vec![0u8; overlap + CHUNK_SIZE];
+    let mut carry = 0usize;
+    let mut pos = 0u64;
+
+    while pos < len && !(found_src.load(Ordering::Relaxed) && found_out.load(Ordering::Relaxed)) {
+        let to_read = (len - pos).min(CHUNK_SIZE as u64) as usize;
+        let Some(read_off) = start.checked_add(pos) else {
+            return false;
+        };
+        if !reader.read_exact_at(read_off, &mut buf[carry..carry + to_read]) {
+            return false;
+        }
+        let window_len = carry + to_read;
+        let window = &buf[..window_len];
+
+        if !use_shared_prefix || contains_subslice(window, shared_prefix) {
+            if !found_src.load(Ordering::Relaxed)
+                && needles
+                    .src_needles
+                    .iter()
+                    .any(|n| !n.is_empty() && contains_subslice(window, n))
+            {
+                found_src.store(true, Ordering::Relaxed);
+            }
+            if !found_out.load(Ordering::Relaxed)
+                && needles
+                    .out_needles
+                    .iter()
+                    .any(|n| !n.is_empty() && contains_subslice(window, n))
+            {
+                found_out.store(true, Ordering::Relaxed);
+            }
+        }
+
+        let new_carry = window_len.min(overlap);
+        buf.copy_within(window_len - new_carry..window_len, 0);
+        carry = new_carry;
+        pos += to_read as u64;
+    }
+
+    true
+}
+
 fn scan_range_streaming(
     reader: &dyn RandomRead,
     start: u64,
@@ -1291,48 +1350,84 @@ fn scan_range_streaming(
     let shared_prefix = common_needle_prefix(needles);
     let use_shared_prefix = shared_prefix.len() >= 4;
 
-    let overlap = max_needle - 1;
-    let mut buf = vec![0u8; overlap + CHUNK_SIZE];
-    let mut carry = 0usize;
-    let mut pos = 0u64;
+    let threads = if len >= PARALLEL_SCAN_THRESHOLD_BYTES {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(PARALLEL_SCAN_MAX_THREADS)
+            .min(usize::try_from(len / (4 * 1024 * 1024)).unwrap_or(usize::MAX))
+            .max(1)
+    } else {
+        1
+    };
 
-    while pos < len && !out.both() {
-        let to_read = (len - pos).min(CHUNK_SIZE as u64) as usize;
-        let Some(read_off) = start.checked_add(pos) else {
-            return false;
-        };
-        if !reader.read_exact_at(read_off, &mut buf[carry..carry + to_read]) {
-            return false;
+    let found_src = AtomicBool::new(out.embeds_src);
+    let found_out = AtomicBool::new(out.embeds_out);
+
+    let ok = if threads <= 1 {
+        scan_range_streaming_sequential(
+            reader,
+            start,
+            len,
+            needles,
+            max_needle,
+            shared_prefix,
+            use_shared_prefix,
+            &found_src,
+            &found_out,
+        )
+    } else {
+        let overlap = (max_needle - 1) as u64;
+        let chunk_size = len / (threads as u64);
+        let mut slices = Vec::with_capacity(threads);
+        for idx in 0..threads {
+            let chunk_start = (idx as u64) * chunk_size;
+            let chunk_end = if idx + 1 == threads {
+                len
+            } else {
+                ((idx as u64) + 1) * chunk_size
+            };
+            let extra = overlap.min(len - chunk_end);
+            let slice_len = (chunk_end - chunk_start) + extra;
+            let Some(slice_start) = start.checked_add(chunk_start) else {
+                return false;
+            };
+            slices.push((slice_start, slice_len));
         }
-        let window_len = carry + to_read;
-        let window = &buf[..window_len];
 
-        if !use_shared_prefix || contains_subslice(window, shared_prefix) {
-            if !out.embeds_src
-                && needles
-                    .src_needles
-                    .iter()
-                    .any(|n| !n.is_empty() && contains_subslice(window, n))
-            {
-                out.embeds_src = true;
+        std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(slices.len());
+            for (slice_start, slice_len) in slices {
+                let found_src = &found_src;
+                let found_out = &found_out;
+                handles.push(s.spawn(move || {
+                    scan_range_streaming_sequential(
+                        reader,
+                        slice_start,
+                        slice_len,
+                        needles,
+                        max_needle,
+                        shared_prefix,
+                        use_shared_prefix,
+                        found_src,
+                        found_out,
+                    )
+                }));
             }
-            if !out.embeds_out
-                && needles
-                    .out_needles
-                    .iter()
-                    .any(|n| !n.is_empty() && contains_subslice(window, n))
-            {
-                out.embeds_out = true;
+            let mut all_ok = true;
+            for handle in handles {
+                match handle.join() {
+                    Ok(res) => all_ok &= res,
+                    Err(_) => all_ok = false,
+                }
             }
-        }
+            all_ok
+        })
+    };
 
-        let new_carry = window_len.min(overlap);
-        buf.copy_within(window_len - new_carry..window_len, 0);
-        carry = new_carry;
-        pos += to_read as u64;
-    }
-
-    true
+    out.embeds_src |= found_src.load(Ordering::Relaxed);
+    out.embeds_out |= found_out.load(Ordering::Relaxed);
+    ok
 }
 
 fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
@@ -3049,5 +3144,86 @@ mod tests {
         assert!(contains_subslice(b"a", b"a"));
         assert!(contains_subslice(b"___abc_", b"abc_"));
         assert!(contains_subslice(b"\x00\x00\xff\xfe", b"\xff\xfe"));
+    }
+
+    #[test]
+    fn parallel_scan_range_detects_needle_across_chunk_boundary() {
+        let needles = PathLeakNeedles::canonical_bwrap();
+        let len_usize = 20 * 1024 * 1024;
+        let len = len_usize as u64;
+        let mut buf = vec![b'A'; len_usize];
+
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(PARALLEL_SCAN_MAX_THREADS)
+            .min(usize::try_from(len / (4 * 1024 * 1024)).unwrap_or(usize::MAX))
+            .max(1);
+        let boundary = if threads >= 2 {
+            len_usize / threads
+        } else {
+            len_usize / 2
+        };
+
+        let src_needle = b"/__shardc__/src/cross.rs";
+        let src_pos = boundary - 8;
+        buf[src_pos..src_pos + src_needle.len()].copy_from_slice(src_needle);
+
+        let out_needle = b"/__shardc__/out/tail.rlib";
+        let out_pos = len_usize - 64;
+        buf[out_pos..out_pos + out_needle.len()].copy_from_slice(out_needle);
+
+        let slice = buf.as_slice();
+        let mut par_out = CanonicalPathLeaks::default();
+        assert!(scan_range_streaming(&slice, 0, len, &needles, &mut par_out));
+        assert_eq!(
+            par_out,
+            CanonicalPathLeaks {
+                embeds_src: true,
+                embeds_out: true,
+            }
+        );
+
+        let max_needle = needles
+            .src_needles
+            .iter()
+            .chain(needles.out_needles.iter())
+            .filter(|n| !n.is_empty())
+            .map(Vec::len)
+            .max()
+            .unwrap_or(0);
+        let shared_prefix = common_needle_prefix(&needles);
+        let use_shared_prefix = shared_prefix.len() >= 4;
+        let seq_src = AtomicBool::new(false);
+        let seq_out = AtomicBool::new(false);
+        assert!(scan_range_streaming_sequential(
+            &slice,
+            0,
+            len,
+            &needles,
+            max_needle,
+            shared_prefix,
+            use_shared_prefix,
+            &seq_src,
+            &seq_out,
+        ));
+        assert_eq!(par_out.embeds_src, seq_src.load(Ordering::Relaxed));
+        assert_eq!(par_out.embeds_out, seq_out.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn parallel_scan_range_clean_buffer_returns_no_leaks() {
+        let needles = PathLeakNeedles::canonical_bwrap();
+        let buf = vec![b'Z'; 20 * 1024 * 1024];
+        let slice = buf.as_slice();
+        let mut out = CanonicalPathLeaks::default();
+        assert!(scan_range_streaming(
+            &slice,
+            0,
+            buf.len() as u64,
+            &needles,
+            &mut out,
+        ));
+        assert!(!out.embeds_src && !out.embeds_out);
     }
 }
