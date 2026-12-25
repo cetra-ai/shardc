@@ -125,6 +125,14 @@ struct PendingPresignedUpload {
     expires_at: Instant,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PendingPresignedMultipartUpload {
+    pub(crate) raw_size_bytes: u64,
+    pub(crate) compressed_size_bytes: u64,
+    pub(crate) part_count: u32,
+    expires_at: Instant,
+}
+
 struct SpillInflightGuard {
     inflight: Arc<Mutex<HashSet<String>>>,
     digest: String,
@@ -2302,6 +2310,8 @@ pub struct CoordinatorState {
     s3_spill_tx: Mutex<Option<mpsc::Sender<(String, u64)>>>,
     s3_spill_inflight: Arc<Mutex<HashSet<String>>>,
     pending_presigned_uploads: Mutex<HashMap<(String, String), PendingPresignedUpload>>,
+    pending_presigned_multipart_uploads:
+        Mutex<HashMap<(String, String, String), PendingPresignedMultipartUpload>>,
     deferred_binary_delta_delete_sem: Arc<tokio::sync::Semaphore>,
     #[cfg(test)]
     deferred_s3_delete_delay_override: Mutex<Option<Duration>>,
@@ -2664,6 +2674,7 @@ impl CoordinatorState {
             s3_spill_tx: Mutex::new(None),
             s3_spill_inflight: Arc::new(Mutex::new(HashSet::new())),
             pending_presigned_uploads: Mutex::new(HashMap::new()),
+            pending_presigned_multipart_uploads: Mutex::new(HashMap::new()),
             deferred_binary_delta_delete_sem: Arc::new(tokio::sync::Semaphore::new(
                 MAX_DEFERRED_BINARY_DELTA_DELETES,
             )),
@@ -12918,6 +12929,77 @@ impl CoordinatorState {
             .expect("pending_presigned_uploads mutex poisoned");
         let entry = pending.remove(&(caller_key.to_string(), digest.to_string()))?;
         (entry.expires_at > now).then_some(entry.raw_size_bytes)
+    }
+
+    pub(crate) fn remove_pending_presigned_upload_if_present(
+        &self,
+        caller_key: &str,
+        digest: &str,
+    ) {
+        let mut pending = self
+            .pending_presigned_uploads
+            .lock()
+            .expect("pending_presigned_uploads mutex poisoned");
+        pending.remove(&(caller_key.to_string(), digest.to_string()));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_pending_presigned_multipart_upload(
+        &self,
+        caller_key: &str,
+        digest: &str,
+        upload_id: &str,
+        raw_size_bytes: u64,
+        compressed_size_bytes: u64,
+        part_count: u32,
+        ttl: Duration,
+    ) -> bool {
+        let now = Instant::now();
+        let expires_at = now + ttl;
+        let mut pending = self
+            .pending_presigned_multipart_uploads
+            .lock()
+            .expect("pending_presigned_multipart_uploads mutex poisoned");
+        if pending.len() >= PENDING_PRESIGNED_PRUNE_THRESHOLD {
+            pending.retain(|_, v| v.expires_at > now);
+        }
+        let key = (
+            caller_key.to_string(),
+            digest.to_string(),
+            upload_id.to_string(),
+        );
+        if pending.len() >= PENDING_PRESIGNED_MAX_ENTRIES && !pending.contains_key(&key) {
+            return false;
+        }
+        pending.insert(
+            key,
+            PendingPresignedMultipartUpload {
+                raw_size_bytes,
+                compressed_size_bytes,
+                part_count,
+                expires_at,
+            },
+        );
+        true
+    }
+
+    pub(crate) fn take_pending_presigned_multipart_upload(
+        &self,
+        caller_key: &str,
+        digest: &str,
+        upload_id: &str,
+    ) -> Option<PendingPresignedMultipartUpload> {
+        let now = Instant::now();
+        let mut pending = self
+            .pending_presigned_multipart_uploads
+            .lock()
+            .expect("pending_presigned_multipart_uploads mutex poisoned");
+        let entry = pending.remove(&(
+            caller_key.to_string(),
+            digest.to_string(),
+            upload_id.to_string(),
+        ))?;
+        (entry.expires_at > now).then_some(entry)
     }
 
     pub fn record_rlib_split_publish_grant(

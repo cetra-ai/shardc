@@ -238,6 +238,54 @@ service CasService {
   rpc ConfirmPresignedUploads(ConfirmPresignedUploadsRequest) returns (ConfirmPresignedUploadsResponse);
 }
 
+message RequestPresignedMultipartUploadRequest {
+  string digest = 1;
+  uint64 raw_size_bytes = 2;
+  uint64 compressed_size_bytes = 3;
+  uint64 part_size_bytes = 4;
+}
+
+message PresignedMultipartPartUrl {
+  uint32 part_number = 1;
+  string url = 2;
+}
+
+message RequestPresignedMultipartUploadResponse {
+  bool already_present = 1;
+  string upload_id = 2;
+  repeated PresignedMultipartPartUrl part_urls = 3;
+}
+
+message CompletedMultipartPart {
+  uint32 part_number = 1;
+  string etag = 2;
+}
+
+message CompletePresignedMultipartUploadRequest {
+  string digest = 1;
+  string upload_id = 2;
+  uint64 raw_size_bytes = 3;
+  uint64 compressed_size_bytes = 4;
+  repeated CompletedMultipartPart parts = 5;
+}
+
+message CompletePresignedMultipartUploadResponse {
+  bool confirmed = 1;
+}
+
+message AbortPresignedMultipartUploadRequest {
+  string digest = 1;
+  string upload_id = 2;
+}
+
+message AbortPresignedMultipartUploadResponse {}
+
+service CasMultipartService {
+  rpc RequestPresignedMultipartUpload(RequestPresignedMultipartUploadRequest) returns (RequestPresignedMultipartUploadResponse);
+  rpc CompletePresignedMultipartUpload(CompletePresignedMultipartUploadRequest) returns (CompletePresignedMultipartUploadResponse);
+  rpc AbortPresignedMultipartUpload(AbortPresignedMultipartUploadRequest) returns (AbortPresignedMultipartUploadResponse);
+}
+
 // --- Execution Service (Client -> Coordinator) ---
 
 message GetClusterStatusRequest {
