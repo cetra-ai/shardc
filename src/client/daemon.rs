@@ -55672,13 +55672,18 @@ esac
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
 
+        // Subscribe to wait_for_out_dir before dropping BuildLeaseGuard so cancel_build cannot
+        // remove canon_out before the watcher subscribes.
         // Dropping BuildLeaseGuard closes the UDS stream (simulating SIGINT/SIGKILL EOF).
-        drop(lease);
-
-        let outcome = tokio::time::timeout(
-            Duration::from_secs(2),
-            state.speculative_bs.wait_for_out_dir(&canon_out),
-        )
+        let (outcome, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(
+                state.speculative_bs.wait_for_out_dir(&canon_out),
+                async {
+                    tokio::task::yield_now().await;
+                    drop(lease);
+                }
+            )
+        })
         .await
         .expect("speculative job must cancel within 2s after BuildLeaseGuard EOF");
         assert_eq!(outcome, Some(SpeculativeJobOutcome::Cancelled));
