@@ -4036,7 +4036,8 @@ async fn run_wrap_traced_inner(
     trace: &mut Option<TraceSession>,
     mut stage1_remote_capture: Option<&mut Stage1RemoteMetaCapture>,
 ) -> anyhow::Result<WrapOutput> {
-    let dag_store = DagStore::new(config.client_dag_dir());
+    let dag_store = DagStore::new(config.client_dag_dir())
+        .with_skip_bidirectional_pair_writes(stage1_remote_capture.is_some());
     let is_clippy = crate::toolchain::driver_basename_matches(rustc_path, "clippy-driver");
     if let Some(t) = trace.as_mut() {
         t.set_is_clippy(is_clippy);
@@ -6015,13 +6016,14 @@ async fn run_wrap_traced_inner(
         .collect();
 
     let is_proc_macro_crate = classified.is_proc_macro_crate;
-    let no_cache = should_set_no_cache_for_remote_link(
-        is_remote_link,
-        is_proc_macro_crate,
-        selected_link_mode,
-        config.client.no_cache,
-        config.client.cache_linked_binaries,
-    );
+    let no_cache = stage1_remote_capture.is_some()
+        || should_set_no_cache_for_remote_link(
+            is_remote_link,
+            is_proc_macro_crate,
+            selected_link_mode,
+            config.client.no_cache,
+            config.client.cache_linked_binaries,
+        );
     let emit_stubs = should_omit_output_blobs(
         thin_target_enabled,
         is_remote_link,

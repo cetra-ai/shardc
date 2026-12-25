@@ -796,18 +796,29 @@ impl DagReadCache {
 pub struct DagStore {
     root: PathBuf,
     cache: Option<Arc<DagReadCache>>,
+    skip_bidirectional_pair_writes: bool,
 }
 
 impl DagStore {
     pub fn new(root: PathBuf) -> Self {
-        Self { root, cache: None }
+        Self {
+            root,
+            cache: None,
+            skip_bidirectional_pair_writes: false,
+        }
     }
 
     pub fn with_read_cache(root: PathBuf, cache: Arc<DagReadCache>) -> Self {
         Self {
             root,
             cache: Some(cache),
+            skip_bidirectional_pair_writes: false,
         }
+    }
+
+    pub fn with_skip_bidirectional_pair_writes(mut self, skip: bool) -> Self {
+        self.skip_bidirectional_pair_writes = skip;
+        self
     }
 
     pub fn root(&self) -> &Path {
@@ -1315,6 +1326,9 @@ impl DagStore {
         rmeta_filename: &str,
         rmeta_digest: &str,
     ) -> anyhow::Result<()> {
+        if self.skip_bidirectional_pair_writes {
+            return Ok(());
+        }
         CasStore::validate_digest(rlib_digest)?;
         CasStore::validate_digest(rmeta_digest)?;
         anyhow::ensure!(
