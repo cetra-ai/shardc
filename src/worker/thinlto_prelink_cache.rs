@@ -27,6 +27,7 @@ const MAX_BITCODE_ABBREVS: usize = 65_536;
 const MAX_BITCODE_ABBREV_OPS: usize = 65_536;
 const PRELINK_CAS_PIN_GRACE: Duration = Duration::from_secs(3600);
 const PRELINK_PARALLEL_THREADS: usize = 8;
+const MAX_AR_SYMTAB_BYTES: u64 = 128 * 1024 * 1024;
 
 const ELF_MAGIC: [u8; 4] = *b"\x7fELF";
 const AR_MAGIC: [u8; 8] = *b"!<arch>\n";
@@ -526,20 +527,188 @@ fn extract_elf64_rel_symbols_from_file(
     }))
 }
 
-fn extract_upstream_elf_sym_hashes(
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NativeObjSyms {
+    /// Sorted, deduplicated non-local (`STB_GLOBAL | STB_WEAK | STB_GNU_UNIQUE`) defined symbol hashes (full & base).
+    pub def_hashes: Vec<[u8; 16]>,
+    /// Sorted, deduplicated exact unversioned (`!contains('@')`) non-local defined symbol hashes
+    /// (used as `trigger_syms` for `--start-lib` `NativeObj` so `@VER` defs never falsely trigger unversioned undefs).
+    pub exact_def_hashes: Vec<[u8; 16]>,
+    /// Sorted, deduplicated exact unversioned (`!contains('@')`) strong (`STB_GLOBAL`, `SHN_UNDEF`) undefined symbol hashes.
+    pub strong_undef_hashes: Vec<[u8; 16]>,
+    /// Sorted, deduplicated weak (`STB_WEAK`, `SHN_UNDEF`) undefined symbol hashes (full & base).
+    pub weak_undef_hashes: Vec<[u8; 16]>,
+    /// Sorted, deduplicated `SHT_GROUP` COMDAT signature hashes (full & base).
+    pub comdat_hashes: Vec<[u8; 16]>,
+    /// Sorted, deduplicated union of all non-local ELF symbols (full & base), COMDATs, and any embedded `.llvmbc` hashes (for `u_def`).
+    pub all_sym_hashes: Vec<[u8; 16]>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArchiveMemberKind {
+    Native(NativeObjSyms),
+    Bitcode(BcSymRoles),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveMemberSyms {
+    pub header_offset: u64,
+    /// Sorted, deduplicated exact unversioned (`!contains('@')`) symbol hashes from the archive's
+    /// `/` or `/SYM64/` symtab pointing to `header_offset`.
+    pub symtab_hashes: Vec<[u8; 16]>,
+    pub kind: ArchiveMemberKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpstreamFileSyms {
+    NativeObj(NativeObjSyms),
+    SharedObj {
+        /// Sorted, deduplicated non-local defined `.dynsym` symbol hashes (`st_shndx != SHN_UNDEF && binding != STB_LOCAL`).
+        def_hashes: Vec<[u8; 16]>,
+        /// Sorted, deduplicated union of all non-empty `.dynsym` symbol hashes (for `u_def`).
+        all_sym_hashes: Vec<[u8; 16]>,
+    },
+    Bitcode(BcSymRoles),
+    Archive {
+        members: Vec<ArchiveMemberSyms>,
+    },
+}
+
+impl UpstreamFileSyms {
+    pub fn all_sym_hashes(&self) -> Vec<[u8; 16]> {
+        match self {
+            Self::NativeObj(obj) => obj.all_sym_hashes.clone(),
+            Self::SharedObj { all_sym_hashes, .. } => all_sym_hashes.clone(),
+            Self::Bitcode(roles) => roles.all_sym_hashes(),
+            Self::Archive { members } => {
+                let mut merged = Vec::new();
+                for m in members {
+                    match &m.kind {
+                        ArchiveMemberKind::Native(obj) => {
+                            merged.extend_from_slice(&obj.all_sym_hashes);
+                        }
+                        ArchiveMemberKind::Bitcode(roles) => {
+                            merged.extend(roles.all_sym_hashes());
+                        }
+                    }
+                }
+                merged.sort_unstable();
+                merged.dedup();
+                merged
+            }
+        }
+    }
+}
+
+fn parse_ar_symtab<R: Read + Seek>(
+    reader: &mut R,
+    span: crate::worker::rlib_unpack::ArSymtabSpan,
+) -> std::io::Result<Option<HashMap<u64, Vec<[u8; 16]>>>> {
+    if span.payload_len == 0 {
+        return Ok(Some(HashMap::new()));
+    }
+    if span.payload_len > MAX_AR_SYMTAB_BYTES {
+        return Ok(None);
+    }
+    let Ok(buf_len) = usize::try_from(span.payload_len) else {
+        return Ok(None);
+    };
+    let mut buf = vec![0u8; buf_len];
+    reader.seek(SeekFrom::Start(span.payload_offset))?;
+    reader.read_exact(&mut buf)?;
+
+    let (offsets, strings_start) = match span.kind {
+        crate::worker::rlib_unpack::ArSymtabKind::SysV32 => {
+            if buf.len() < 4 {
+                return Ok(None);
+            }
+            let count = u32::from_be_bytes(buf[0..4].try_into().expect("4 bytes")) as usize;
+            let Some(offsets_bytes) = count.checked_mul(4) else {
+                return Ok(None);
+            };
+            let Some(strings_start) = 4usize.checked_add(offsets_bytes) else {
+                return Ok(None);
+            };
+            if strings_start > buf.len() {
+                return Ok(None);
+            }
+            let mut offsets = Vec::with_capacity(count);
+            for i in 0..count {
+                let off = 4 + i * 4;
+                offsets.push(u64::from(u32::from_be_bytes(
+                    buf[off..off + 4].try_into().expect("4 bytes"),
+                )));
+            }
+            (offsets, strings_start)
+        }
+        crate::worker::rlib_unpack::ArSymtabKind::Sym64 => {
+            if buf.len() < 8 {
+                return Ok(None);
+            }
+            let Ok(count) =
+                usize::try_from(u64::from_be_bytes(buf[0..8].try_into().expect("8 bytes")))
+            else {
+                return Ok(None);
+            };
+            let Some(offsets_bytes) = count.checked_mul(8) else {
+                return Ok(None);
+            };
+            let Some(strings_start) = 8usize.checked_add(offsets_bytes) else {
+                return Ok(None);
+            };
+            if strings_start > buf.len() {
+                return Ok(None);
+            }
+            let mut offsets = Vec::with_capacity(count);
+            for i in 0..count {
+                let off = 8 + i * 8;
+                offsets.push(u64::from_be_bytes(
+                    buf[off..off + 8].try_into().expect("8 bytes"),
+                ));
+            }
+            (offsets, strings_start)
+        }
+    };
+
+    let mut by_offset: HashMap<u64, Vec<[u8; 16]>> = HashMap::new();
+    let mut pos = strings_start;
+    for off in offsets {
+        let Some(tail) = buf.get(pos..) else {
+            return Ok(None);
+        };
+        let Some(nul_rel) = tail.iter().position(|&b| b == 0) else {
+            return Ok(None);
+        };
+        let name_bytes = &tail[..nul_rel];
+        pos += nul_rel + 1;
+        if !name_bytes.is_empty() && !name_bytes.contains(&b'@') {
+            by_offset
+                .entry(off)
+                .or_default()
+                .push(sym_bytes_hash128(name_bytes));
+        }
+    }
+    for syms in by_offset.values_mut() {
+        syms.sort_unstable();
+        syms.dedup();
+    }
+    Ok(Some(by_offset))
+}
+
+fn extract_upstream_elf_syms(
     file: &mut File,
     base_off: u64,
     slice_len: u64,
-) -> std::io::Result<Option<Vec<[u8; 16]>>> {
+) -> std::io::Result<Option<UpstreamFileSyms>> {
     let Some(elf) = Elf64Headers::parse(file, base_off, slice_len)? else {
         return Ok(None);
     };
-    let mut out: Vec<[u8; 16]> = Vec::new();
     match elf.e_type {
         ET_REL => {
             let Some(shstrtab) = elf.read_shstrtab(file, base_off, slice_len)? else {
                 return Ok(None);
             };
+            let mut obj = NativeObjSyms::default();
             let mut symtabs: HashMap<u32, ElfSymtabData> = HashMap::new();
             for idx in 0..elf.e_shnum {
                 let Some(hdr) = elf.sh_entry(idx) else {
@@ -575,7 +744,7 @@ fn extract_upstream_elf_sym_hashes(
                     let Some(bc_syms) = bc_res.sym_hashes() else {
                         return Ok(None);
                     };
-                    out.extend(bc_syms);
+                    obj.all_sym_hashes.extend(bc_syms);
                     continue;
                 }
                 if read_u32_le(hdr, 4) != SHT_SYMTAB {
@@ -601,7 +770,22 @@ fn extract_upstream_elf_sym_hashes(
                     }
                     let binding = sym_data.sym_buf[base + 4] >> 4;
                     if binding != STB_LOCAL {
-                        push_sym_and_base_hash(&mut out, name);
+                        let st_shndx = read_u16_le(&sym_data.sym_buf, base + 6);
+                        push_sym_and_base_hash(&mut obj.all_sym_hashes, name);
+                        if st_shndx == SHN_UNDEF {
+                            if binding == STB_GLOBAL && !name.contains('@') {
+                                obj.strong_undef_hashes.push(sym_name_hash128(name));
+                            } else if binding == STB_WEAK {
+                                push_sym_and_base_hash(&mut obj.weak_undef_hashes, name);
+                            }
+                        } else {
+                            push_sym_and_base_hash(&mut obj.def_hashes, name);
+                            if matches!(binding, STB_GLOBAL | STB_WEAK | STB_GNU_UNIQUE)
+                                && !name.contains('@')
+                            {
+                                obj.exact_def_hashes.push(sym_name_hash128(name));
+                            }
+                        }
                     }
                 }
                 symtabs.insert(idx as u32, sym_data);
@@ -619,13 +803,28 @@ fn extract_upstream_elf_sym_hashes(
                     return Ok(None);
                 };
                 if !sig_name.is_empty() {
-                    push_sym_and_base_hash(&mut out, sig_name);
+                    push_sym_and_base_hash(&mut obj.comdat_hashes, sig_name);
+                    push_sym_and_base_hash(&mut obj.all_sym_hashes, sig_name);
                 }
             }
-            Ok(Some(out))
+            obj.def_hashes.sort_unstable();
+            obj.def_hashes.dedup();
+            obj.exact_def_hashes.sort_unstable();
+            obj.exact_def_hashes.dedup();
+            obj.strong_undef_hashes.sort_unstable();
+            obj.strong_undef_hashes.dedup();
+            obj.weak_undef_hashes.sort_unstable();
+            obj.weak_undef_hashes.dedup();
+            obj.comdat_hashes.sort_unstable();
+            obj.comdat_hashes.dedup();
+            obj.all_sym_hashes.sort_unstable();
+            obj.all_sym_hashes.dedup();
+            Ok(Some(UpstreamFileSyms::NativeObj(obj)))
         }
         ET_DYN => {
             let mut saw_dynsym = false;
+            let mut def_hashes: Vec<[u8; 16]> = Vec::new();
+            let mut all_sym_hashes: Vec<[u8; 16]> = Vec::new();
             for idx in 0..elf.e_shnum {
                 let Some(hdr) = elf.sh_entry(idx) else {
                     return Ok(None);
@@ -650,22 +849,32 @@ fn extract_upstream_elf_sym_hashes(
                         return Ok(None);
                     };
                     if !name.is_empty() {
-                        push_sym_and_base_hash(&mut out, name);
+                        push_sym_and_base_hash(&mut all_sym_hashes, name);
+                        let binding = sym_data.sym_buf[base + 4] >> 4;
+                        let st_shndx = read_u16_le(&sym_data.sym_buf, base + 6);
+                        if st_shndx != SHN_UNDEF && binding != STB_LOCAL {
+                            push_sym_and_base_hash(&mut def_hashes, name);
+                        }
                     }
                 }
             }
             if !saw_dynsym {
                 return Ok(None);
             }
-            Ok(Some(out))
+            def_hashes.sort_unstable();
+            def_hashes.dedup();
+            all_sym_hashes.sort_unstable();
+            all_sym_hashes.dedup();
+            Ok(Some(UpstreamFileSyms::SharedObj {
+                def_hashes,
+                all_sym_hashes,
+            }))
         }
         _ => Ok(None),
     }
 }
 
-pub(crate) fn extract_upstream_file_sym_hashes(
-    path: &Path,
-) -> anyhow::Result<Option<Vec<[u8; 16]>>> {
+pub fn extract_upstream_file_syms(path: &Path) -> anyhow::Result<Option<UpstreamFileSyms>> {
     use std::os::unix::fs::OpenOptionsExt as _;
 
     const BITCODE_WRAPPER_MAGIC: [u8; 4] = [0xde, 0xc0, 0x17, 0x0b];
@@ -688,22 +897,31 @@ pub(crate) fn extract_upstream_file_sym_hashes(
     let mut head = [0u8; 8];
     read_exact_at_file(&mut file, 0, &mut head[..head_len])?;
 
-    let mut out: Vec<[u8; 16]> = if head[0..4] == ELF_MAGIC {
-        let Some(syms) = extract_upstream_elf_sym_hashes(&mut file, 0, file_len)? else {
-            return Ok(None);
-        };
-        syms
+    if head[0..4] == ELF_MAGIC {
+        Ok(extract_upstream_elf_syms(&mut file, 0, file_len)?)
     } else if head[0..4] == LLVM_BC_MAGIC || head[0..4] == BITCODE_WRAPPER_MAGIC {
         let res = scan_bc_summary_and_irsymtab(&mut file, 0, file_len);
-        let Some(syms) = res.sym_hashes() else {
-            return Ok(None);
-        };
-        syms
+        Ok(res.sym_roles.map(UpstreamFileSyms::Bitcode))
     } else if head_len == 8 && head == AR_MAGIC {
-        let mut ar_syms: Vec<[u8; 16]> = Vec::new();
-        let scan_res = crate::worker::rlib_unpack::scan_ar_members(
+        let mut symtab_by_offset: Option<HashMap<u64, Vec<[u8; 16]>>> = None;
+        let mut members: Vec<ArchiveMemberSyms> = Vec::new();
+        let scan_res = crate::worker::rlib_unpack::scan_ar_members_with_symtab(
             &mut file,
             file_len,
+            |reader, span| {
+                if symtab_by_offset.is_some() {
+                    return Err(crate::worker::rlib_unpack::ArScanError::InvalidFormat(
+                        "duplicate archive symtab".to_string(),
+                    ));
+                }
+                let Some(parsed) = parse_ar_symtab(reader, span)? else {
+                    return Err(crate::worker::rlib_unpack::ArScanError::InvalidFormat(
+                        "malformed archive symtab".to_string(),
+                    ));
+                };
+                symtab_by_offset = Some(parsed);
+                Ok(())
+            },
             |reader, span| {
                 if span.payload_len == 0
                     || crate::worker::rlib_unpack::is_skipped_rlib_member(&span.name)
@@ -719,7 +937,7 @@ pub(crate) fn extract_upstream_file_sym_hashes(
                 let mut m_magic = [0u8; 4];
                 reader.read_exact(&mut m_magic)?;
                 if m_magic == ELF_MAGIC {
-                    let Some(syms) = extract_upstream_elf_sym_hashes(
+                    let Some(UpstreamFileSyms::NativeObj(native)) = extract_upstream_elf_syms(
                         reader,
                         span.payload_offset,
                         span.payload_len,
@@ -729,19 +947,27 @@ pub(crate) fn extract_upstream_file_sym_hashes(
                             format!("malformed ELF archive member {}", span.name),
                         ));
                     };
-                    ar_syms.extend(syms);
+                    members.push(ArchiveMemberSyms {
+                        header_offset: span.header_offset,
+                        symtab_hashes: Vec::new(),
+                        kind: ArchiveMemberKind::Native(native),
+                    });
                 } else if m_magic == LLVM_BC_MAGIC || m_magic == BITCODE_WRAPPER_MAGIC {
                     let bc_res = scan_bc_summary_and_irsymtab(
                         &mut *reader,
                         span.payload_offset,
                         span.payload_len,
                     );
-                    let Some(syms) = bc_res.sym_hashes() else {
+                    let Some(roles) = bc_res.sym_roles else {
                         return Err(crate::worker::rlib_unpack::ArScanError::InvalidFormat(
                             format!("malformed bitcode archive member {}", span.name),
                         ));
                     };
-                    ar_syms.extend(syms);
+                    members.push(ArchiveMemberSyms {
+                        header_offset: span.header_offset,
+                        symtab_hashes: Vec::new(),
+                        kind: ArchiveMemberKind::Bitcode(roles),
+                    });
                 } else {
                     return Err(crate::worker::rlib_unpack::ArScanError::InvalidFormat(
                         format!("unknown archive member magic in {}", span.name),
@@ -751,20 +977,30 @@ pub(crate) fn extract_upstream_file_sym_hashes(
             },
         );
         match scan_res {
-            Ok(()) => ar_syms,
+            Ok(()) => {
+                if let Some(mut map) = symtab_by_offset {
+                    for m in &mut members {
+                        m.symtab_hashes = map.remove(&m.header_offset).unwrap_or_default();
+                    }
+                }
+                Ok(Some(UpstreamFileSyms::Archive { members }))
+            }
             Err(
                 crate::worker::rlib_unpack::ArScanError::ThinArchive
                 | crate::worker::rlib_unpack::ArScanError::InvalidFormat(_),
-            ) => return Ok(None),
-            Err(crate::worker::rlib_unpack::ArScanError::Io(e)) => return Err(e.into()),
+            ) => Ok(None),
+            Err(crate::worker::rlib_unpack::ArScanError::Io(e)) => Err(e.into()),
         }
     } else {
-        return Ok(None);
-    };
+        Ok(None)
+    }
+}
 
-    out.sort_unstable();
-    out.dedup();
-    Ok(Some(out))
+#[cfg(test)]
+pub(crate) fn extract_upstream_file_sym_hashes(
+    path: &Path,
+) -> anyhow::Result<Option<Vec<[u8; 16]>>> {
+    Ok(extract_upstream_file_syms(path)?.map(|s| s.all_sym_hashes()))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1025,9 +1261,9 @@ struct PrelinkCacheInner {
     /// Stat-keyed digest cache for persistent immutable read-only files not in `input_rlib_digests`
     /// (e.g., rustc sysroot `.rlib`s, host system libs). Keyed by `(path, dev, ino, ctime, ctime_nsec, mtime, mtime_nsec, len)`.
     immutable_file_digests: HashMap<(PathBuf, u64, u64, i64, i64, i64, i64, u64), String>,
-    /// Content-digest-keyed cache of extracted upstream symbol hashes for immutable non-`.bc`
+    /// Content-digest-keyed cache of extracted role-typed upstream symbols for immutable non-`.bc`
     /// inputs (`.o`, `.a`, `.rlib`, `.so`, `dtlto/native/*.o`).
-    digest_sym_hashes: HashMap<String, Arc<Vec<[u8; 16]>>>,
+    digest_file_syms: HashMap<String, Arc<UpstreamFileSyms>>,
 }
 
 #[derive(Debug)]
@@ -1446,14 +1682,14 @@ impl ThinLtoPrelinkCache {
         }
 
         // Parallel 8-thread pass over deduplicated `candidate.upstream_files` (hitting
-        // `digest_sym_hashes` RAM cache first, failing closed on any unrecognized/malformed file).
+        // `digest_file_syms` RAM cache first, failing closed on any unrecognized/malformed file).
         if !candidate.upstream_files.is_empty() {
             let mut misses: Vec<(PathBuf, String)> = Vec::new();
             {
                 let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 for (path, digest) in &candidate.upstream_files {
-                    if let Some(cached) = guard.digest_sym_hashes.get(digest) {
-                        universe_hashes.extend_from_slice(cached);
+                    if let Some(cached) = guard.digest_file_syms.get(digest) {
+                        universe_hashes.extend(cached.all_sym_hashes());
                     } else {
                         misses.push((path.clone(), digest.clone()));
                     }
@@ -1467,15 +1703,15 @@ impl ThinLtoPrelinkCache {
                     .min(misses.len())
                     .max(1);
                 let chunk_size = misses.len().div_ceil(num_threads);
-                let miss_results: Vec<Option<Vec<(String, Vec<[u8; 16]>)>>> =
+                let miss_results: Vec<Option<Vec<(String, UpstreamFileSyms)>>> =
                     std::thread::scope(|scope| {
                         let mut handles = Vec::with_capacity(num_threads);
                         for chunk in misses.chunks(chunk_size) {
                             handles.push(scope.spawn(
-                                move || -> Option<Vec<(String, Vec<[u8; 16]>)>> {
+                                move || -> Option<Vec<(String, UpstreamFileSyms)>> {
                                     let mut out = Vec::with_capacity(chunk.len());
                                     for (path, digest) in chunk {
-                                        let syms = extract_upstream_file_sym_hashes(path).ok()??;
+                                        let syms = extract_upstream_file_syms(path).ok()??;
                                         out.push((digest.clone(), syms));
                                     }
                                     Some(out)
@@ -1487,7 +1723,7 @@ impl ThinLtoPrelinkCache {
                             .map(|h| h.join().ok().flatten())
                             .collect()
                     });
-                let mut newly_extracted: Vec<(String, Arc<Vec<[u8; 16]>>)> =
+                let mut newly_extracted: Vec<(String, Arc<UpstreamFileSyms>)> =
                     Vec::with_capacity(misses.len());
                 for part in miss_results {
                     let Some(items) = part else {
@@ -1497,16 +1733,16 @@ impl ThinLtoPrelinkCache {
                         return Ok(false);
                     };
                     for (digest, syms) in items {
-                        universe_hashes.extend_from_slice(&syms);
+                        universe_hashes.extend(syms.all_sym_hashes());
                         newly_extracted.push((digest, Arc::new(syms)));
                     }
                 }
                 let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 for (digest, arc) in newly_extracted {
-                    if guard.digest_sym_hashes.len() >= MAX_CACHED_DIGEST_SYM_HASHES {
-                        guard.digest_sym_hashes.clear();
+                    if guard.digest_file_syms.len() >= MAX_CACHED_DIGEST_SYM_HASHES {
+                        guard.digest_file_syms.clear();
                     }
-                    guard.digest_sym_hashes.insert(digest, arc);
+                    guard.digest_file_syms.insert(digest, arc);
                 }
             }
         }
@@ -1601,37 +1837,25 @@ pub(crate) fn bc_bytes_have_thinlto_summary(raw: &[u8]) -> bool {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct BcSymRoles {
+pub struct BcSymRoles {
     /// Defined non-undefined symbol hashes (both full and base before `@`, from both `Name` and `IRName`).
     pub def_hashes: Vec<[u8; 16]>,
     /// Subset of `def_hashes` with `FB_used` set.
     pub used_def_hashes: Vec<[u8; 16]>,
-    /// Undefined symbol hashes with `FB_undefined` set and `FB_weak` clear.
+    /// Exact unversioned (`!contains('@')`) global non-format-specific undefined symbol hashes with `FB_undefined` set and `FB_weak` clear.
     pub strong_undef_hashes: Vec<[u8; 16]>,
     /// Undefined symbol hashes with `FB_undefined` and `FB_weak` both set.
     pub weak_undef_hashes: Vec<[u8; 16]>,
     /// COMDAT group signature hashes from `IRSymtab` `Comdats`.
     pub comdat_hashes: Vec<[u8; 16]>,
+    /// Sorted, deduplicated union of all symbol hashes (`Name`, `IRName`, and `Comdats`, full & base).
+    pub all_sym_hashes: Vec<[u8; 16]>,
 }
 
 impl BcSymRoles {
     /// Returns sorted, deduplicated union of all role hashes (v7 compatibility & full `u_def` universe).
-    pub(crate) fn all_sym_hashes(&self) -> Vec<[u8; 16]> {
-        let mut out = Vec::with_capacity(
-            self.def_hashes.len()
-                + self.used_def_hashes.len()
-                + self.strong_undef_hashes.len()
-                + self.weak_undef_hashes.len()
-                + self.comdat_hashes.len(),
-        );
-        out.extend_from_slice(&self.def_hashes);
-        out.extend_from_slice(&self.used_def_hashes);
-        out.extend_from_slice(&self.strong_undef_hashes);
-        out.extend_from_slice(&self.weak_undef_hashes);
-        out.extend_from_slice(&self.comdat_hashes);
-        out.sort_unstable();
-        out.dedup();
-        out
+    pub fn all_sym_hashes(&self) -> Vec<[u8; 16]> {
+        self.all_sym_hashes.clone()
     }
 }
 
@@ -2363,6 +2587,7 @@ fn scan_bc_summary_and_irsymtab_opts<R: Read + Seek>(
             let name_sz = read_u32_le(symtab, base + 4);
             let name = slice_strtab(name_off, name_sz)?;
             push_sym_bytes_and_base_hash(&mut roles.comdat_hashes, name);
+            push_sym_bytes_and_base_hash(&mut roles.all_sym_hashes, name);
         }
         for idx in 0..symbols_cnt {
             let base = symbols_off + idx * LLVM_IRSYMTAB_SYMBOL_ENTRY_BYTES;
@@ -2379,14 +2604,19 @@ fn scan_bc_summary_and_irsymtab_opts<R: Read + Seek>(
 
             let name = slice_strtab(name_off, name_sz)?;
             let ir_name = slice_strtab(ir_name_off, ir_name_sz)?;
+            push_sym_bytes_and_base_hash(&mut roles.all_sym_hashes, name);
+            push_sym_bytes_and_base_hash(&mut roles.all_sym_hashes, ir_name);
             if is_undef {
-                let target = if is_weak {
-                    &mut roles.weak_undef_hashes
-                } else {
-                    &mut roles.strong_undef_hashes
-                };
-                push_sym_bytes_and_base_hash(target, name);
-                push_sym_bytes_and_base_hash(target, ir_name);
+                if is_weak {
+                    push_sym_bytes_and_base_hash(&mut roles.weak_undef_hashes, name);
+                    push_sym_bytes_and_base_hash(&mut roles.weak_undef_hashes, ir_name);
+                } else if is_global
+                    && !is_format_specific
+                    && !name.is_empty()
+                    && !name.contains(&b'@')
+                {
+                    roles.strong_undef_hashes.push(sym_bytes_hash128(name));
+                }
             } else {
                 push_sym_bytes_and_base_hash(&mut roles.def_hashes, name);
                 push_sym_bytes_and_base_hash(&mut roles.def_hashes, ir_name);
@@ -2406,6 +2636,8 @@ fn scan_bc_summary_and_irsymtab_opts<R: Read + Seek>(
         roles.weak_undef_hashes.dedup();
         roles.comdat_hashes.sort_unstable();
         roles.comdat_hashes.dedup();
+        roles.all_sym_hashes.sort_unstable();
+        roles.all_sym_hashes.dedup();
         Some(roles)
     }
 
@@ -3389,12 +3621,16 @@ fn parse_linker_flag_symbols(
             "export-dynamic-symbol" => return check_export_dyn(v, out),
             "u" | "undefined" | "require-defined" => {
                 push_sym_and_base_hash(out, v);
-                push_sym_and_base_hash(strong_roots, v);
+                if !v.is_empty() && !v.contains('@') {
+                    strong_roots.push(sym_name_hash128(v));
+                }
             }
             "e" | "entry" => {
                 push_sym_and_base_hash(out, v);
                 entry_roots.clear();
-                push_sym_and_base_hash(entry_roots, v);
+                if !v.is_empty() && !v.contains('@') {
+                    entry_roots.push(sym_name_hash128(v));
+                }
             }
             "init" | "fini" => {
                 push_sym_and_base_hash(out, v);
@@ -3419,12 +3655,16 @@ fn parse_linker_flag_symbols(
             "export-dynamic-symbol" => return check_export_dyn(v, out),
             "undefined" | "require-defined" => {
                 push_sym_and_base_hash(out, v);
-                push_sym_and_base_hash(strong_roots, v);
+                if !v.is_empty() && !v.contains('@') {
+                    strong_roots.push(sym_name_hash128(v));
+                }
             }
             "entry" => {
                 push_sym_and_base_hash(out, v);
                 entry_roots.clear();
-                push_sym_and_base_hash(entry_roots, v);
+                if !v.is_empty() && !v.contains('@') {
+                    entry_roots.push(sym_name_hash128(v));
+                }
             }
             "init" | "fini" => {
                 push_sym_and_base_hash(out, v);
@@ -3455,7 +3695,9 @@ fn parse_linker_flag_symbols(
         && flag != "-unique"
     {
         push_sym_and_base_hash(out, sym);
-        push_sym_and_base_hash(strong_roots, sym);
+        if !sym.is_empty() && !sym.contains('@') {
+            strong_roots.push(sym_name_hash128(sym));
+        }
     }
     Ok(())
 }
@@ -6769,7 +7011,13 @@ core::arch::global_asm!(".globl my_asm_sym\nmy_asm_sym: ret");
         let flagged_bc = make_synthetic_bc_with_irsymtab_flags(
             true,
             &[
-                ("strong_u", IRSYMTAB_FB_UNDEFINED),
+                ("strong_u", IRSYMTAB_FB_UNDEFINED | IRSYMTAB_FB_GLOBAL),
+                ("local_u", IRSYMTAB_FB_UNDEFINED),
+                (
+                    "fmt_u",
+                    IRSYMTAB_FB_UNDEFINED | IRSYMTAB_FB_GLOBAL | IRSYMTAB_FB_FORMAT_SPECIFIC,
+                ),
+                ("ver_u@VER_1", IRSYMTAB_FB_UNDEFINED | IRSYMTAB_FB_GLOBAL),
                 ("weak_u", IRSYMTAB_FB_UNDEFINED | IRSYMTAB_FB_WEAK),
                 ("used_global_d", IRSYMTAB_FB_GLOBAL | IRSYMTAB_FB_USED),
                 ("used_local_d", IRSYMTAB_FB_USED),
@@ -6792,6 +7040,20 @@ core::arch::global_asm!(".globl my_asm_sym\nmy_asm_sym: ret");
         assert_eq!(flagged_roles.comdat_hashes, vec![sym_name_hash128("syn_comdat")]);
         for d in ["used_global_d", "used_local_d", "used_fmt_d"] {
             assert!(flagged_roles.def_hashes.binary_search(&sym_name_hash128(d)).is_ok());
+        }
+        let flagged_all = flagged_roles.all_sym_hashes();
+        for s in ["local_u", "fmt_u", "ver_u@VER_1", "ver_u"] {
+            assert!(
+                flagged_all.binary_search(&sym_name_hash128(s)).is_ok(),
+                "{s} must remain in all_sym_hashes()"
+            );
+            assert!(
+                flagged_roles
+                    .strong_undef_hashes
+                    .binary_search(&sym_name_hash128(s))
+                    .is_err(),
+                "{s} must be excluded from strong_undef_hashes"
+            );
         }
     }
 
@@ -7843,5 +8105,365 @@ core::arch::global_asm!(".globl my_asm_sym\nmy_asm_sym: ret");
             cand2.strong_undef_root_hashes,
             vec![sym_name_hash128("foo")]
         );
+    }
+
+    #[test]
+    fn extract_upstream_file_syms_parses_roles_and_ar_symtab_32_and_64() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. ET_REL: separates def_hashes, exact_def_hashes, strong_undef_hashes, weak_undef_hashes,
+        // comdat_hashes, and isolates embedded `.llvmbc` symbols to `all_sym_hashes` only.
+        let rel_bytes = {
+            let mut shstrtab = vec![0u8];
+            let mut strtab = vec![0u8];
+            let mut symtab = vec![0u8; 24]; // STN_UNDEF
+            let mut push_sym = |name: &str, bind: u8, typ: u8, shndx: u16| -> u32 {
+                let idx = (symtab.len() / 24) as u32;
+                let off = if name.is_empty() {
+                    0u32
+                } else {
+                    let o = strtab.len() as u32;
+                    strtab.extend_from_slice(name.as_bytes());
+                    strtab.push(0);
+                    o
+                };
+                let mut ent = [0u8; 24];
+                ent[0..4].copy_from_slice(&off.to_le_bytes());
+                ent[4] = (bind << 4) | typ;
+                ent[6..8].copy_from_slice(&shndx.to_le_bytes());
+                symtab.extend_from_slice(&ent);
+                idx
+            };
+            push_sym("rel_def", STB_GLOBAL, 2, 1);
+            push_sym("rel_weak_def", STB_WEAK, 2, 1);
+            push_sym("rel_unique_def", STB_GNU_UNIQUE, 1, 1);
+            push_sym("ver_def@V1", STB_GLOBAL, 2, 1);
+            push_sym("rel_strong_u", STB_GLOBAL, 2, SHN_UNDEF);
+            push_sym("ver_undef@GLIBC_2.2.5", STB_GLOBAL, 2, SHN_UNDEF);
+            push_sym("rel_weak_u", STB_WEAK, 2, SHN_UNDEF);
+            push_sym("rel_local", STB_LOCAL, 2, 1);
+            let grp_sig_idx = push_sym("rel_comdat", STB_LOCAL, 1, 1);
+
+            let mut body = vec![0u8; 64];
+            let mut shdrs = vec![[0u8; 64]];
+            let mut push_sec =
+                |name: &str, stype: u32, data: &[u8], link: u32, info: u32, entsz: u64| -> u32 {
+                    let idx = shdrs.len() as u32;
+                    let name_off = shstrtab.len() as u32;
+                    shstrtab.extend_from_slice(name.as_bytes());
+                    shstrtab.push(0);
+                    let off = body.len() as u64;
+                    body.extend_from_slice(data);
+                    let mut h = [0u8; 64];
+                    h[0..4].copy_from_slice(&name_off.to_le_bytes());
+                    h[4..8].copy_from_slice(&stype.to_le_bytes());
+                    h[24..32].copy_from_slice(&off.to_le_bytes());
+                    h[32..40].copy_from_slice(&(data.len() as u64).to_le_bytes());
+                    h[40..44].copy_from_slice(&link.to_le_bytes());
+                    h[44..48].copy_from_slice(&info.to_le_bytes());
+                    h[56..64].copy_from_slice(&entsz.to_le_bytes());
+                    shdrs.push(h);
+                    idx
+                };
+            push_sec(".text", 1, &[0xc3], 0, 0, 0);
+            let strtab_idx = push_sec(".strtab", 3, &strtab, 0, 0, 0);
+            let symtab_idx = push_sec(".symtab", SHT_SYMTAB, &symtab, strtab_idx, 0, 24);
+            let grp_payload = [1u32, 1u32]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<u8>>();
+            push_sec(".group", SHT_GROUP, &grp_payload, symtab_idx, grp_sig_idx, 4);
+            let emb_bc =
+                make_synthetic_bc_with_irsymtab(false, &["emb_bc_sym"], &["emb_comdat"]);
+            push_sec(".llvmbc", 1, &emb_bc, 0, 0, 0);
+            drop(push_sec);
+
+            let shstrtab_idx = shdrs.len() as u16;
+            let shstr_name_off = shstrtab.len() as u32;
+            shstrtab.extend_from_slice(b".shstrtab\0");
+            let shstr_off = body.len() as u64;
+            body.extend_from_slice(&shstrtab);
+            let mut shstr_h = [0u8; 64];
+            shstr_h[0..4].copy_from_slice(&shstr_name_off.to_le_bytes());
+            shstr_h[4..8].copy_from_slice(&3u32.to_le_bytes());
+            shstr_h[24..32].copy_from_slice(&shstr_off.to_le_bytes());
+            shstr_h[32..40].copy_from_slice(&(shstrtab.len() as u64).to_le_bytes());
+            shdrs.push(shstr_h);
+
+            let shoff = body.len() as u64;
+            for h in &shdrs {
+                body.extend_from_slice(h);
+            }
+            body[0..4].copy_from_slice(&ELF_MAGIC);
+            body[4] = ELFCLASS64;
+            body[5] = ELFDATA2LSB;
+            body[6] = 1;
+            body[16..18].copy_from_slice(&ET_REL.to_le_bytes());
+            body[40..48].copy_from_slice(&shoff.to_le_bytes());
+            body[58..60].copy_from_slice(&64u16.to_le_bytes());
+            body[60..62].copy_from_slice(&(shdrs.len() as u16).to_le_bytes());
+            body[62..64].copy_from_slice(&shstrtab_idx.to_le_bytes());
+            body
+        };
+        let rel_path = tmp.path().join("roles.o");
+        fs::write(&rel_path, &rel_bytes).unwrap();
+        let UpstreamFileSyms::NativeObj(rel_syms) = extract_upstream_file_syms(&rel_path)
+            .unwrap()
+            .expect("ET_REL must parse into NativeObj")
+        else {
+            panic!("expected NativeObj");
+        };
+        for s in ["rel_def", "rel_weak_def", "rel_unique_def", "ver_def@V1", "ver_def"] {
+            assert!(rel_syms.def_hashes.binary_search(&sym_name_hash128(s)).is_ok());
+        }
+        for s in ["emb_bc_sym", "emb_comdat", "rel_strong_u", "rel_weak_u", "rel_comdat"] {
+            assert!(rel_syms.def_hashes.binary_search(&sym_name_hash128(s)).is_err());
+        }
+        for s in ["rel_def", "rel_weak_def", "rel_unique_def"] {
+            assert!(
+                rel_syms
+                    .exact_def_hashes
+                    .binary_search(&sym_name_hash128(s))
+                    .is_ok()
+            );
+        }
+        for s in ["ver_def@V1", "ver_def"] {
+            assert!(
+                rel_syms
+                    .exact_def_hashes
+                    .binary_search(&sym_name_hash128(s))
+                    .is_err()
+            );
+        }
+        assert_eq!(
+            rel_syms.strong_undef_hashes,
+            vec![sym_name_hash128("rel_strong_u")]
+        );
+        assert_eq!(
+            rel_syms.weak_undef_hashes,
+            vec![sym_name_hash128("rel_weak_u")]
+        );
+        assert_eq!(rel_syms.comdat_hashes, vec![sym_name_hash128("rel_comdat")]);
+        for s in [
+            "rel_def",
+            "rel_strong_u",
+            "rel_weak_u",
+            "rel_comdat",
+            "emb_bc_sym",
+            "emb_comdat",
+        ] {
+            assert!(
+                rel_syms
+                    .all_sym_hashes
+                    .binary_search(&sym_name_hash128(s))
+                    .is_ok()
+            );
+        }
+        assert!(
+            rel_syms
+                .all_sym_hashes
+                .binary_search(&sym_name_hash128("rel_local"))
+                .is_err()
+        );
+
+        // 2. ET_DYN: separates defined `.dynsym` (`st_shndx != SHN_UNDEF`) from undefined `.dynsym`.
+        let dyn_bytes = {
+            let mut dynstr = vec![0u8];
+            let push_dyn = |buf: &mut Vec<u8>, s: &str| -> u32 {
+                let off = buf.len() as u32;
+                buf.extend_from_slice(s.as_bytes());
+                buf.push(0);
+                off
+            };
+            let def_off = push_dyn(&mut dynstr, "dyn_def");
+            let undef_off = push_dyn(&mut dynstr, "dyn_undef");
+            let local_off = push_dyn(&mut dynstr, "dyn_local");
+            let mut dynsym = vec![0u8; 24];
+            for (off, bind, shndx) in [
+                (def_off, STB_GLOBAL, 1u16),
+                (undef_off, STB_GLOBAL, SHN_UNDEF),
+                (local_off, STB_LOCAL, 1u16),
+            ] {
+                let mut ent = [0u8; 24];
+                ent[0..4].copy_from_slice(&off.to_le_bytes());
+                ent[4] = (bind << 4) | 2;
+                ent[6..8].copy_from_slice(&shndx.to_le_bytes());
+                dynsym.extend_from_slice(&ent);
+            }
+            let mut body = vec![0u8; 64];
+            let dynstr_off = body.len() as u64;
+            body.extend_from_slice(&dynstr);
+            let dynsym_off = body.len() as u64;
+            body.extend_from_slice(&dynsym);
+            let shoff = body.len() as u64;
+            let sh_null = [0u8; 64];
+            let mut sh_str = [0u8; 64];
+            sh_str[4..8].copy_from_slice(&3u32.to_le_bytes());
+            sh_str[24..32].copy_from_slice(&dynstr_off.to_le_bytes());
+            sh_str[32..40].copy_from_slice(&(dynstr.len() as u64).to_le_bytes());
+            let mut sh_sym = [0u8; 64];
+            sh_sym[4..8].copy_from_slice(&SHT_DYNSYM.to_le_bytes());
+            sh_sym[24..32].copy_from_slice(&dynsym_off.to_le_bytes());
+            sh_sym[32..40].copy_from_slice(&(dynsym.len() as u64).to_le_bytes());
+            sh_sym[40..44].copy_from_slice(&1u32.to_le_bytes());
+            sh_sym[56..64].copy_from_slice(&24u64.to_le_bytes());
+            body.extend_from_slice(&sh_null);
+            body.extend_from_slice(&sh_str);
+            body.extend_from_slice(&sh_sym);
+            body[0..4].copy_from_slice(&ELF_MAGIC);
+            body[4] = ELFCLASS64;
+            body[5] = ELFDATA2LSB;
+            body[6] = 1;
+            body[16..18].copy_from_slice(&ET_DYN.to_le_bytes());
+            body[40..48].copy_from_slice(&shoff.to_le_bytes());
+            body[58..60].copy_from_slice(&64u16.to_le_bytes());
+            body[60..62].copy_from_slice(&3u16.to_le_bytes());
+            body[62..64].copy_from_slice(&0u16.to_le_bytes());
+            body
+        };
+        let dyn_path = tmp.path().join("roles.so");
+        fs::write(&dyn_path, &dyn_bytes).unwrap();
+        let UpstreamFileSyms::SharedObj {
+            def_hashes: dyn_defs,
+            all_sym_hashes: dyn_all,
+        } = extract_upstream_file_syms(&dyn_path)
+            .unwrap()
+            .expect("ET_DYN must parse into SharedObj")
+        else {
+            panic!("expected SharedObj");
+        };
+        assert_eq!(dyn_defs, vec![sym_name_hash128("dyn_def")]);
+        for s in ["dyn_def", "dyn_undef", "dyn_local"] {
+            assert!(dyn_all.binary_search(&sym_name_hash128(s)).is_ok());
+        }
+
+        // 3. Archives with `/`, `/SYM64/`, 0-byte `/`, duplicate symtab, and truncated symtab.
+        let m1_bytes = make_elf64_rel(&[], &[("m1_sym", STB_GLOBAL, 0, 1)]);
+        let m2_bytes = make_synthetic_bc_with_irsymtab(false, &["m2_sym"], &[]);
+        let push_ar_member = |ar: &mut Vec<u8>, raw_name: &str, data: &[u8]| -> u64 {
+            let hdr_off = ar.len() as u64;
+            let hdr = format!("{raw_name:<16}0           0     0     100644  {:<10}`\n", data.len());
+            assert_eq!(hdr.len(), 60);
+            ar.extend_from_slice(hdr.as_bytes());
+            ar.extend_from_slice(data);
+            if data.len() % 2 == 1 {
+                ar.push(b'\n');
+            }
+            hdr_off
+        };
+        let build_ar_with_symtab = |symtab_raw_name: &str, is_64: bool, empty_symtab: bool| -> (Vec<u8>, u64, u64) {
+            let mut body_only = Vec::new();
+            let rel_off1 = push_ar_member(&mut body_only, "m1.o/", &m1_bytes);
+            let rel_off2 = push_ar_member(&mut body_only, "m2.bc/", &m2_bytes);
+            drop(body_only);
+
+            // Calculate symtab byte length first so member header offsets are exact.
+            let entries: Vec<(u64, &str)> = if empty_symtab {
+                Vec::new()
+            } else {
+                // placeholders replaced once symtab_total is known
+                vec![(0, "m1_sym"), (0, "foo@@V1"), (0, "m2_sym")]
+            };
+            let symtab_len = if empty_symtab {
+                0usize
+            } else {
+                let hdr_bytes = if is_64 { 8 } else { 4 };
+                let off_bytes = entries.len() * if is_64 { 8 } else { 4 };
+                let str_bytes: usize = entries.iter().map(|(_, s)| s.len() + 1).sum();
+                hdr_bytes + off_bytes + str_bytes
+            };
+            let symtab_padded = symtab_len + (symtab_len % 2);
+            let base = 8u64 + 60u64 + symtab_padded as u64;
+            let off1 = base + rel_off1;
+            let off2 = base + rel_off2;
+
+            let mut symtab_buf = Vec::with_capacity(symtab_len);
+            if !empty_symtab {
+                let real_entries = [(off1, "m1_sym"), (off1, "foo@@V1"), (off2, "m2_sym")];
+                if is_64 {
+                    symtab_buf.extend_from_slice(&(real_entries.len() as u64).to_be_bytes());
+                    for (off, _) in &real_entries {
+                        symtab_buf.extend_from_slice(&off.to_be_bytes());
+                    }
+                } else {
+                    symtab_buf.extend_from_slice(&(real_entries.len() as u32).to_be_bytes());
+                    for (off, _) in &real_entries {
+                        symtab_buf.extend_from_slice(&(*off as u32).to_be_bytes());
+                    }
+                }
+                for (_, s) in &real_entries {
+                    symtab_buf.extend_from_slice(s.as_bytes());
+                    symtab_buf.push(0);
+                }
+            }
+            assert_eq!(symtab_buf.len(), symtab_len);
+
+            let mut ar = b"!<arch>\n".to_vec();
+            push_ar_member(&mut ar, symtab_raw_name, &symtab_buf);
+            assert_eq!(ar.len() as u64, base);
+            let actual_off1 = push_ar_member(&mut ar, "m1.o/", &m1_bytes);
+            let actual_off2 = push_ar_member(&mut ar, "m2.bc/", &m2_bytes);
+            assert_eq!(actual_off1, off1);
+            assert_eq!(actual_off2, off2);
+            (ar, off1, off2)
+        };
+
+        for (label, sym_name, is_64) in [("sysv32", "/", false), ("sym64", "/SYM64/", true)] {
+            let (ar_bytes, off1, off2) = build_ar_with_symtab(sym_name, is_64, false);
+            let ar_path = tmp.path().join(format!("lib_{label}.a"));
+            fs::write(&ar_path, &ar_bytes).unwrap();
+            let UpstreamFileSyms::Archive { members } = extract_upstream_file_syms(&ar_path)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{label} archive must parse"))
+            else {
+                panic!("expected Archive");
+            };
+            assert_eq!(members.len(), 2, "{label}");
+            assert_eq!(members[0].header_offset, off1);
+            assert_eq!(members[0].symtab_hashes, vec![sym_name_hash128("m1_sym")]);
+            assert!(matches!(members[0].kind, ArchiveMemberKind::Native(_)));
+            assert_eq!(members[1].header_offset, off2);
+            assert_eq!(members[1].symtab_hashes, vec![sym_name_hash128("m2_sym")]);
+            assert!(matches!(members[1].kind, ArchiveMemberKind::Bitcode(_)));
+        }
+
+        // 0-byte `/` symtab is valid and yields empty symtab_hashes.
+        let (empty_sym_ar, off1, off2) = build_ar_with_symtab("/", false, true);
+        let empty_sym_path = tmp.path().join("lib_empty_symtab.a");
+        fs::write(&empty_sym_path, &empty_sym_ar).unwrap();
+        let UpstreamFileSyms::Archive { members } = extract_upstream_file_syms(&empty_sym_path)
+            .unwrap()
+            .expect("0-byte symtab archive must succeed")
+        else {
+            panic!("expected Archive");
+        };
+        assert_eq!(members.len(), 2);
+        assert_eq!(members[0].header_offset, off1);
+        assert!(members[0].symtab_hashes.is_empty());
+        assert_eq!(members[1].header_offset, off2);
+        assert!(members[1].symtab_hashes.is_empty());
+
+        // Duplicate symtab must fail closed (`Ok(None)`).
+        let mut dup_ar = b"!<arch>\n".to_vec();
+        push_ar_member(&mut dup_ar, "/", &[]);
+        push_ar_member(&mut dup_ar, "/SYM64/", &[]);
+        push_ar_member(&mut dup_ar, "m1.o/", &m1_bytes);
+        let dup_path = tmp.path().join("lib_dup_symtab.a");
+        fs::write(&dup_path, &dup_ar).unwrap();
+        assert!(extract_upstream_file_syms(&dup_path).unwrap().is_none());
+
+        // Truncated symtabs (`1..=3` bytes) must fail closed (`Ok(None)`).
+        for trunc_len in 1usize..=3 {
+            let mut trunc_ar = b"!<arch>\n".to_vec();
+            let trunc_payload = vec![0u8; trunc_len];
+            push_ar_member(&mut trunc_ar, "/", &trunc_payload);
+            push_ar_member(&mut trunc_ar, "m1.o/", &m1_bytes);
+            let trunc_path = tmp.path().join(format!("lib_trunc_{trunc_len}.a"));
+            fs::write(&trunc_path, &trunc_ar).unwrap();
+            assert!(
+                extract_upstream_file_syms(&trunc_path).unwrap().is_none(),
+                "truncated {trunc_len}-byte symtab must fail closed"
+            );
+        }
     }
 }
