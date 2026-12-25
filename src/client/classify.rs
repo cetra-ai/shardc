@@ -19,7 +19,7 @@ pub struct DirectExtern {
     pub path: PathBuf,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SearchDir {
     pub path: PathBuf,
     pub idx: usize,

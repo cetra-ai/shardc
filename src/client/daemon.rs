@@ -71,7 +71,9 @@ use crate::transport::{
     CoordinatorChannel, CoordinatorClientTransport, WAN_HTTP2_CONN_WINDOW_BYTES,
     WAN_HTTP2_STREAM_WINDOW_BYTES,
 };
-use crate::tree_bundle::{TreePackExclusions, fingerprint_directory, pack_directory};
+use crate::tree_bundle::{
+    TreePackExclusions, fingerprint_directory, pack_directory, pack_directory_with_pre_fingerprint,
+};
 
 const MAX_UDS_FRAME_BYTES: usize = MAX_GRPC_MESSAGE_BYTES;
 const MAX_BLOB_DIGEST_BYTES: usize = 1024;
@@ -114,6 +116,9 @@ const BG_C_PUT_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_BG_BS_PUT_CONCURRENCY: usize = 4;
 const BG_BS_PUT_FINISH_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
 const BG_BS_PUT_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_QUEUED_BG_LOCAL_AC_PUTS: usize = 256;
+const BG_LOCAL_AC_PUT_FINISH_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+const BG_LOCAL_AC_PUT_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 const BUILD_TELEMETRY_RPC_TIMEOUT: Duration = Duration::from_secs(2);
 const BUILD_TELEMETRY_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const IMPLICIT_BUILD_IDLE_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
@@ -381,6 +386,21 @@ impl Drop for BgBsPutInFlightGuard {
         let prev = self.state.bg_bs_puts_in_flight.fetch_sub(1, Ordering::AcqRel);
         if prev == 1 {
             self.state.bg_bs_puts_notify.notify_waiters();
+        }
+    }
+}
+
+struct BgLocalAcPutInFlightGuard {
+    in_flight: Arc<AtomicUsize>,
+    notify: Arc<Notify>,
+    _queue_permit: OwnedSemaphorePermit,
+}
+
+impl Drop for BgLocalAcPutInFlightGuard {
+    fn drop(&mut self) {
+        let prev = self.in_flight.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 {
+            self.notify.notify_waiters();
         }
     }
 }
@@ -692,6 +712,12 @@ pub enum DaemonRequest {
     },
     InspectDepFiles {
         paths: Vec<PathBuf>,
+    },
+    ResolveTransitiveDeps {
+        dag_root: PathBuf,
+        direct_extern_paths: Vec<PathBuf>,
+        dep_search_dirs: Vec<crate::client::classify::SearchDir>,
+        prefer_rmeta: bool,
     },
     ExecuteRemote {
         coordinator_url: String,
@@ -1168,6 +1194,9 @@ pub enum DaemonResponse {
     },
     HashedFiles { digests: Vec<Option<String>> },
     InspectedDepFiles { entries: Vec<Option<DepFileInfo>> },
+    TransitiveDepsResolved {
+        resolved: Option<crate::client::dag::ResolvedDepsWire>,
+    },
     ExecuteRemotePipelinedMetadata {
         rel_path: String,
         digest: String,
@@ -2624,38 +2653,48 @@ fn pack_tree_bundle_with_cache(
     max_bytes: u64,
 ) -> anyhow::Result<Option<PackedTreeMeta>> {
     let root_norm = lexical_normalize(root);
-    let Some(pre_fp) =
-        fingerprint_directory(&root_norm, exclusions, track_rel_path, max_bytes)?
-    else {
-        return Ok(None);
-    };
-
     let meta_key = (root_norm.clone(), TreeBundleCache::exclusions_hash(exclusions));
-    if !pre_fp.is_racy
-        && let Some(cached) = tree_cache.get_meta(&meta_key)
-        && cached.fingerprint == pre_fp.fingerprint
-    {
-        #[cfg(all(test, unix))]
-        tree_cache.meta_hits.fetch_add(1, Ordering::Relaxed);
-        return Ok(Some(PackedTreeMeta {
-            digest: cached.digest,
-            byte_len: cached.byte_len,
-            total_file_bytes: cached.total_file_bytes,
-            entry_count: cached.entry_count,
-            saw_tracked_path: pre_fp.saw_tracked_path,
-        }));
-    }
 
-    #[cfg(all(test, unix))]
-    tree_cache.pack_calls.fetch_add(1, Ordering::Relaxed);
-    let Some(packed) = pack_directory(&root_norm, exclusions, track_rel_path, max_bytes)? else {
-        return Ok(None);
+    let (packed, pre_fp) = if let Some(cached) = tree_cache.get_meta(&meta_key) {
+        let Some(pre_fp) =
+            fingerprint_directory(&root_norm, exclusions, track_rel_path, max_bytes)?
+        else {
+            return Ok(None);
+        };
+        if !pre_fp.is_racy && cached.fingerprint == pre_fp.fingerprint {
+            #[cfg(all(test, unix))]
+            tree_cache.meta_hits.fetch_add(1, Ordering::Relaxed);
+            return Ok(Some(PackedTreeMeta {
+                digest: cached.digest,
+                byte_len: cached.byte_len,
+                total_file_bytes: cached.total_file_bytes,
+                entry_count: cached.entry_count,
+                saw_tracked_path: pre_fp.saw_tracked_path,
+            }));
+        }
+
+        #[cfg(all(test, unix))]
+        tree_cache.pack_calls.fetch_add(1, Ordering::Relaxed);
+        let Some(packed) = pack_directory(&root_norm, exclusions, track_rel_path, max_bytes)? else {
+            return Ok(None);
+        };
+        (packed, pre_fp)
+    } else {
+        #[cfg(all(test, unix))]
+        tree_cache.pack_calls.fetch_add(1, Ordering::Relaxed);
+        let Some((packed, pre_fp)) =
+            pack_directory_with_pre_fingerprint(&root_norm, exclusions, track_rel_path, max_bytes)?
+        else {
+            return Ok(None);
+        };
+        (packed, pre_fp)
     };
 
     let byte_len = packed.bytes.len() as u64;
-    if let Some(post_fp) = fingerprint_directory(&root_norm, exclusions, None, max_bytes)?
-        && post_fp.fingerprint == pre_fp.fingerprint
+    if !pre_fp.is_racy
+        && let Some(post_fp) = fingerprint_directory(&root_norm, exclusions, None, max_bytes)?
         && !post_fp.is_racy
+        && post_fp.fingerprint == pre_fp.fingerprint
     {
         tree_cache.insert_meta(
             meta_key,
@@ -4404,6 +4443,7 @@ pub struct BuildLeaseGuard {
 struct DaemonState {
     jobserver: LocalSlotBroker,
     hash_cache: Arc<FileHashCache>,
+    dag_cache: Arc<crate::client::dag::DagReadCache>,
     probe_cache: ProbeCache,
     transport: CoordinatorClientTransport,
     channels: Mutex<HashMap<(String, String), (u64, CoordinatorChannel)>>,
@@ -4435,6 +4475,9 @@ struct DaemonState {
     bg_bs_put_queue_sem: Arc<Semaphore>,
     bg_bs_puts_in_flight: AtomicUsize,
     bg_bs_puts_notify: Notify,
+    bg_local_ac_puts_in_flight: Arc<AtomicUsize>,
+    bg_local_ac_puts_notify: Arc<tokio::sync::Notify>,
+    bg_local_ac_put_queue_sem: Arc<tokio::sync::Semaphore>,
     tree_cache: Arc<TreeBundleCache>,
     batch_cas_unsupported: Arc<std::sync::Mutex<HashMap<String, u64>>>,
     session_leases: Arc<Mutex<HashMap<String, CoordinatorSessionLease>>>,
@@ -4534,6 +4577,21 @@ impl DaemonState {
                 tokio::pin!(notified);
                 notified.as_mut().enable();
                 if self.bg_bs_puts_in_flight.load(Ordering::Acquire) == 0 {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await;
+    }
+
+    pub(crate) async fn drain_bg_local_ac_puts(&self, timeout: Duration) {
+        let _ = tokio::time::timeout(timeout, async {
+            loop {
+                let notified = self.bg_local_ac_puts_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.bg_local_ac_puts_in_flight.load(Ordering::Acquire) == 0 {
                     return;
                 }
                 notified.await;
@@ -7040,6 +7098,7 @@ pub async fn run_daemon_with_shutdown(
     let state = Arc::new(DaemonState {
         jobserver,
         hash_cache: Arc::new(FileHashCache::new(FILE_HASH_CACHE_MAX_ENTRIES)),
+        dag_cache: Arc::new(crate::client::dag::DagReadCache::default()),
         probe_cache: ProbeCache::new(PROBE_CACHE_TTL),
         transport,
         channels: Mutex::new(HashMap::new()),
@@ -7084,6 +7143,9 @@ pub async fn run_daemon_with_shutdown(
         bg_bs_put_queue_sem: Arc::new(Semaphore::new(MAX_BG_BS_PUT_CONCURRENCY)),
         bg_bs_puts_in_flight: AtomicUsize::new(0),
         bg_bs_puts_notify: Notify::new(),
+        bg_local_ac_puts_in_flight: Arc::new(AtomicUsize::new(0)),
+        bg_local_ac_puts_notify: Arc::new(tokio::sync::Notify::new()),
+        bg_local_ac_put_queue_sem: Arc::new(tokio::sync::Semaphore::new(MAX_QUEUED_BG_LOCAL_AC_PUTS)),
         tree_cache: Arc::new(TreeBundleCache::new(
             TREE_BUNDLE_META_CACHE_MAX_ENTRIES,
             TREE_BUNDLE_BYTE_CACHE_MAX_BYTES,
@@ -7203,6 +7265,7 @@ pub async fn run_daemon_with_shutdown(
                     }
                     if state.bg_c_puts_in_flight.load(Ordering::Acquire) == 0
                         && state.bg_bs_puts_in_flight.load(Ordering::Acquire) == 0
+                        && state.bg_local_ac_puts_in_flight.load(Ordering::Acquire) == 0
                         && state.bg_telemetry_in_flight.load(Ordering::Acquire) == 0
                     {
                         let elapsed = state
@@ -7254,6 +7317,7 @@ pub async fn run_daemon_with_shutdown(
                 if (state.active_conns.load(Ordering::SeqCst) > 0
                     || state.bg_c_puts_in_flight.load(Ordering::Acquire) > 0
                     || state.bg_bs_puts_in_flight.load(Ordering::Acquire) > 0
+                    || state.bg_local_ac_puts_in_flight.load(Ordering::Acquire) > 0
                     || state.has_active_registered_builds()
                     || last_elapsed < Duration::from_secs(60))
                     && lease_renew_in_flight
@@ -7282,6 +7346,7 @@ pub async fn run_daemon_with_shutdown(
     tokio::join!(
         state.drain_background_c_puts(BG_C_PUT_SHUTDOWN_DRAIN_TIMEOUT),
         state.drain_bg_bs_puts(BG_BS_PUT_SHUTDOWN_DRAIN_TIMEOUT),
+        state.drain_bg_local_ac_puts(BG_LOCAL_AC_PUT_SHUTDOWN_DRAIN_TIMEOUT),
     );
 
     flush_all_pending_telemetry_and_drain(&state, BUILD_TELEMETRY_SHUTDOWN_DRAIN_TIMEOUT).await;
@@ -7537,6 +7602,34 @@ async fn handle_connection_with_guard(
             write_json_frame(
                 &mut write_half,
                 &DaemonResponse::InspectedDepFiles { entries },
+            )
+            .await?;
+        }
+
+        DaemonRequest::ResolveTransitiveDeps {
+            dag_root,
+            direct_extern_paths,
+            dep_search_dirs,
+            prefer_rmeta,
+        } => {
+            let hash_cache = state.hash_cache.clone();
+            let dag_cache = Arc::clone(&state.dag_cache);
+            let resolved = tokio::task::spawn_blocking(move || {
+                let dag_store = crate::client::dag::DagStore::with_read_cache(dag_root, dag_cache);
+                dag_store
+                    .resolve_transitive_closure_in_process(
+                        &direct_extern_paths,
+                        &dep_search_dirs,
+                        prefer_rmeta,
+                        |p| hash_cache.inspect_dep_file(p).ok(),
+                    )
+                    .map(crate::client::dag::ResolvedDepsWire::from)
+            })
+            .await
+            .context("ResolveTransitiveDeps blocking task failed")?;
+            write_json_frame(
+                &mut write_half,
+                &DaemonResponse::TransitiveDepsResolved { resolved },
             )
             .await?;
         }
@@ -9001,9 +9094,10 @@ async fn handle_connection_with_guard(
                 });
                 upload_build_report(&state, &coordinator_url, req).await;
             }
-            state
-                .drain_bg_bs_puts(BG_BS_PUT_FINISH_DRAIN_TIMEOUT)
-                .await;
+            tokio::join!(
+                state.drain_bg_bs_puts(BG_BS_PUT_FINISH_DRAIN_TIMEOUT),
+                state.drain_bg_local_ac_puts(BG_LOCAL_AC_PUT_FINISH_DRAIN_TIMEOUT),
+            );
             let resp = if dtlto_summary.is_some() || speculative_mismatch_retry_needed {
                 DaemonResponse::BuildFinished {
                     dtlto_summary,
@@ -9905,6 +9999,7 @@ async fn handle_connection_with_guard(
             tokio::join!(
                 state.drain_background_c_puts(BG_C_PUT_SHUTDOWN_DRAIN_TIMEOUT),
                 state.drain_bg_bs_puts(BG_BS_PUT_SHUTDOWN_DRAIN_TIMEOUT),
+                state.drain_bg_local_ac_puts(BG_LOCAL_AC_PUT_SHUTDOWN_DRAIN_TIMEOUT),
             );
             flush_all_pending_telemetry_and_drain(
                 &state,
@@ -12669,18 +12764,24 @@ async fn maybe_store_local_ac_entry(
     }
 
     let tenant_scope = state.transport.tenant_scope();
-    let lac_meta = Arc::clone(local_ac);
-    let coord_meta = coordinator_url.to_string();
-    let tenant_meta = tenant_scope.clone();
-    let Some(scope_meta) = tokio::task::spawn_blocking(move || {
-        lac_meta
-            .get_scope_meta(&coord_meta, &tenant_meta)
+    let scope_meta_opt =
+        if let Some(cached) = local_ac.get_scope_meta_cached(coordinator_url, &tenant_scope) {
+            cached
+        } else {
+            let lac_meta = Arc::clone(local_ac);
+            let coord_meta = coordinator_url.to_string();
+            let tenant_meta = tenant_scope.clone();
+            tokio::task::spawn_blocking(move || {
+                lac_meta
+                    .get_scope_meta(&coord_meta, &tenant_meta)
+                    .ok()
+                    .flatten()
+            })
+            .await
             .ok()
             .flatten()
-    })
-    .await
-    .ok()
-    .flatten() else {
+        };
+    let Some(scope_meta) = scope_meta_opt else {
         return;
     };
     if scope_meta.cache_epoch != epoch {
@@ -12734,6 +12835,18 @@ async fn maybe_store_local_ac_entry(
         }
     }
 
+    let Ok(queue_permit) = state.bg_local_ac_put_queue_sem.clone().try_acquire_owned() else {
+        return;
+    };
+    state
+        .bg_local_ac_puts_in_flight
+        .fetch_add(1, Ordering::AcqRel);
+    let bg_guard = BgLocalAcPutInFlightGuard {
+        in_flight: Arc::clone(&state.bg_local_ac_puts_in_flight),
+        notify: Arc::clone(&state.bg_local_ac_puts_notify),
+        _queue_permit: queue_permit,
+    };
+
     let lac_put = Arc::clone(local_ac);
     let coord_put = coordinator_url.to_string();
     let tenant_put = tenant_scope;
@@ -12741,18 +12854,21 @@ async fn maybe_store_local_ac_entry(
     let epoch_put = epoch.to_string();
     let mk_put = mk.to_string();
     let result_put = result.clone();
-    let _ = tokio::task::spawn_blocking(move || {
-        lac_put.put_if_epoch_matches(
-            &coord_put,
-            &tenant_put,
-            &ws_put,
-            &epoch_put,
-            &mk_put,
-            &result_put,
-            &small_blobs,
-        )
-    })
-    .await;
+    tokio::spawn(async move {
+        let _bg_guard = bg_guard;
+        let _ = tokio::task::spawn_blocking(move || {
+            lac_put.put_if_epoch_matches(
+                &coord_put,
+                &tenant_put,
+                &ws_put,
+                &epoch_put,
+                &mk_put,
+                &result_put,
+                &small_blobs,
+            )
+        })
+        .await;
+    });
 }
 
 fn compute_disk_skipped_dwo_outputs(
@@ -14101,20 +14217,26 @@ async fn execute_remote_pipeline_with_delta(
     // Snapshot pre-RPC cache_epoch BEFORE issuing PrepareAction / GetActionResult / Execute.
     let pre_rpc_epoch: Option<String> = if local_ac_enabled && registered_build.is_some() {
         if let Some(lac) = state.local_ac.as_ref() {
-            let lac_epoch = Arc::clone(lac);
-            let coord_epoch = coordinator_url.to_string();
             let tenant_epoch = state.transport.tenant_scope();
-            tokio::task::spawn_blocking(move || {
-                lac_epoch
-                    .get_scope_meta(&coord_epoch, &tenant_epoch)
+            let scope_meta_opt =
+                if let Some(cached) = lac.get_scope_meta_cached(coordinator_url, &tenant_epoch) {
+                    cached
+                } else {
+                    let lac_epoch = Arc::clone(lac);
+                    let coord_epoch = coordinator_url.to_string();
+                    tokio::task::spawn_blocking(move || {
+                        lac_epoch
+                            .get_scope_meta(&coord_epoch, &tenant_epoch)
+                            .ok()
+                            .flatten()
+                    })
+                    .await
                     .ok()
                     .flatten()
-            })
-            .await
-            .ok()
-            .flatten()
-            .map(|m| m.cache_epoch)
-            .filter(|e| !e.is_empty())
+                };
+            scope_meta_opt
+                .map(|m| m.cache_epoch)
+                .filter(|e| !e.is_empty())
         } else {
             None
         }
@@ -20161,6 +20283,40 @@ impl DaemonClient {
         }
     }
 
+    pub async fn resolve_transitive_deps(
+        &self,
+        dag_root: &Path,
+        direct_extern_paths: &[PathBuf],
+        dep_search_dirs: &[crate::client::classify::SearchDir],
+        prefer_rmeta: bool,
+    ) -> anyhow::Result<Option<crate::client::dag::ResolvedDeps>> {
+        let mut stream = IpcStream::connect(&self.socket_path)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to connect to daemon socket {}",
+                    self.socket_path.display()
+                )
+            })?;
+        write_json_frame(
+            &mut stream,
+            &DaemonRequest::ResolveTransitiveDeps {
+                dag_root: dag_root.to_path_buf(),
+                direct_extern_paths: direct_extern_paths.to_vec(),
+                dep_search_dirs: dep_search_dirs.to_vec(),
+                prefer_rmeta,
+            },
+        )
+        .await?;
+        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            DaemonResponse::TransitiveDepsResolved { resolved } => {
+                Ok(resolved.map(crate::client::dag::ResolvedDeps::from))
+            }
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
     pub async fn execute_remote(
         &self,
         coordinator_url: &str,
@@ -22689,6 +22845,199 @@ esac
     }
 
     #[tokio::test]
+    async fn daemon_resolve_transitive_deps_single_rpc_matches_direct_closure() {
+        use crate::client::classify::{DirectExtern, SearchDir};
+        use crate::client::dag::{
+            ArtifactKind, DagStore, DepEntry, NativeLibKind, NativeLibSpec,
+            SHADOW_TAINT_RECORD_VERSION, ShadowTaintRecord,
+        };
+        use crate::stub::{StubArtifactKind, StubMetadata, write_stub_atomic};
+
+        let dir = tempfile::tempdir().unwrap();
+        let dag_root = dir.path().join("dag");
+        let deps_dir = dir.path().join("deps");
+        let extra_dir = dir.path().join("extra");
+        std::fs::create_dir_all(&deps_dir).unwrap();
+        std::fs::create_dir_all(&extra_dir).unwrap();
+
+        let dag = DagStore::new(dag_root.clone());
+
+        let write_file_and_hash = |path: &Path, bytes: &[u8]| -> String {
+            std::fs::write(path, bytes).unwrap();
+            blake3::hash(bytes).to_hex().to_string()
+        };
+
+        let leaf_path = extra_dir.join("libleaf-111.rlib");
+        let leaf_digest = write_file_and_hash(&leaf_path, b"leaf rlib bytes");
+        dag.record(&leaf_digest, &[]).unwrap();
+        dag.record_native_libs(
+            &leaf_digest,
+            &[NativeLibSpec {
+                kind: NativeLibKind::Dylib,
+                name: "z".to_string(),
+                verbatim: false,
+                bundle: true,
+            }],
+        )
+        .unwrap();
+        dag.record_shadow_taint(
+            &leaf_digest,
+            &ShadowTaintRecord {
+                version: SHADOW_TAINT_RECORD_VERSION,
+                crate_name: "leaf".to_string(),
+                rustc_path: PathBuf::from("/usr/bin/rustc"),
+                raw_args: vec![],
+                cwd: dir.path().to_path_buf(),
+                emit_root: deps_dir.clone(),
+                client_env: vec![],
+            },
+        )
+        .unwrap();
+
+        let mid_rlib_path = deps_dir.join("libmid-222.rlib");
+        let mid_rmeta_path = deps_dir.join("libmid-222.rmeta");
+        let mid_rlib_digest = write_file_and_hash(&mid_rlib_path, b"mid rlib bytes");
+        let mid_rmeta_digest = write_file_and_hash(&mid_rmeta_path, b"mid rmeta bytes");
+        dag.record_bidirectional_pair(
+            "libmid-222.rlib",
+            &mid_rlib_digest,
+            "libmid-222.rmeta",
+            &mid_rmeta_digest,
+        )
+        .unwrap();
+        let mid_deps = vec![DepEntry {
+            filename: "libleaf-111.rlib".to_string(),
+            digest: leaf_digest.clone(),
+            artifact_kind: ArtifactKind::Rlib,
+        }];
+        dag.record(&mid_rlib_digest, &mid_deps).unwrap();
+        dag.record(&mid_rmeta_digest, &mid_deps).unwrap();
+
+        let pm_so_path = deps_dir.join("libpm-333.so");
+        let pm_digest = blake3::hash(b"proc macro so bytes").to_hex().to_string();
+        write_stub_atomic(
+            &pm_so_path,
+            &StubMetadata {
+                digest: pm_digest.clone(),
+                size_bytes: 12_345,
+                is_executable: true,
+                artifact_kind: StubArtifactKind::So,
+                linked_glibc: Some((2, 34)),
+            },
+        )
+        .unwrap();
+        dag.record(&pm_digest, &[]).unwrap();
+
+        let top_rlib_path = deps_dir.join("libtop-444.rlib");
+        let top_rmeta_path = deps_dir.join("libtop-444.rmeta");
+        let top_rlib_digest = write_file_and_hash(&top_rlib_path, b"top rlib bytes");
+        let top_rmeta_digest = write_file_and_hash(&top_rmeta_path, b"top rmeta bytes");
+        dag.record_bidirectional_pair(
+            "libtop-444.rlib",
+            &top_rlib_digest,
+            "libtop-444.rmeta",
+            &top_rmeta_digest,
+        )
+        .unwrap();
+        let top_deps = vec![
+            DepEntry {
+                filename: "libmid-222.rlib".to_string(),
+                digest: mid_rlib_digest.clone(),
+                artifact_kind: ArtifactKind::Rlib,
+            },
+            DepEntry {
+                filename: "libpm-333.so".to_string(),
+                digest: pm_digest.clone(),
+                artifact_kind: ArtifactKind::So,
+            },
+        ];
+        dag.record(&top_rlib_digest, &top_deps).unwrap();
+        dag.record(&top_rmeta_digest, &top_deps).unwrap();
+
+        let socket_path = dir.path().join("resolve_dag.sock");
+        let cfg = test_config(dir.path(), Some(2));
+        let (_shutdown_tx, shutdown_rx) = oneshot::channel();
+        let daemon_sock = socket_path.clone();
+        let daemon_task = tokio::spawn(async move {
+            run_daemon_with_shutdown(&cfg, daemon_sock, Duration::from_secs(30), shutdown_rx).await
+        });
+        wait_socket_ready(&socket_path).await;
+
+        let client = DaemonClient::for_socket(&socket_path);
+        let search_dirs = vec![
+            SearchDir {
+                path: deps_dir.clone(),
+                idx: 0,
+            },
+            SearchDir {
+                path: extra_dir.clone(),
+                idx: 1,
+            },
+        ];
+        let direct_externs = vec![DirectExtern {
+            arg_idx: 0,
+            attached_eq: false,
+            prefix_with_eq: "top=".to_string(),
+            crate_name: "top".to_string(),
+            path: top_rlib_path.clone(),
+        }];
+
+        let expected_false = dag
+            .resolve_transitive_closure_with_daemon_mode(
+                &direct_externs,
+                &search_dirs,
+                &client,
+                false,
+            )
+            .await
+            .unwrap();
+        let actual_false = client
+            .resolve_transitive_deps(dag.root(), &[top_rlib_path.clone()], &search_dirs, false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(actual_false, expected_false);
+
+        let expected_true = dag
+            .resolve_transitive_closure_with_daemon_mode(
+                &direct_externs,
+                &search_dirs,
+                &client,
+                true,
+            )
+            .await
+            .unwrap();
+        let actual_true = client
+            .resolve_transitive_deps(dag.root(), &[top_rlib_path.clone()], &search_dirs, true)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(actual_true, expected_true);
+
+        // Missing extern returns Ok(None) (same as direct closure).
+        let missing_path = deps_dir.join("libmissing-999.rlib");
+        assert_eq!(
+            client
+                .resolve_transitive_deps(dag.root(), &[missing_path], &search_dirs, false)
+                .await
+                .unwrap(),
+            None
+        );
+
+        // Positive DagReadCache survives removal of DAG metadata files on disk.
+        std::fs::remove_dir_all(&dag_root).unwrap();
+        let cached_false = client
+            .resolve_transitive_deps(dag.root(), &[top_rlib_path], &search_dirs, false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cached_false, expected_false);
+
+        client.shutdown().await.unwrap();
+        daemon_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
     async fn daemon_idle_timeout_exits_and_removes_socket() {
         let dir = tempfile::tempdir().unwrap();
         let socket_path = dir.path().join("idle.sock");
@@ -23163,6 +23512,7 @@ esac
         let state = DaemonState {
             jobserver,
             hash_cache: Arc::new(FileHashCache::new(16)),
+            dag_cache: Arc::new(crate::client::dag::DagReadCache::default()),
             probe_cache: ProbeCache::new(PROBE_CACHE_TTL),
             transport: CoordinatorClientTransport::default(),
             channels: Mutex::new(HashMap::new()),
@@ -23202,6 +23552,9 @@ esac
             bg_bs_put_queue_sem: Arc::new(Semaphore::new(MAX_BG_BS_PUT_CONCURRENCY)),
             bg_bs_puts_in_flight: AtomicUsize::new(0),
             bg_bs_puts_notify: Notify::new(),
+            bg_local_ac_puts_in_flight: Arc::new(AtomicUsize::new(0)),
+            bg_local_ac_puts_notify: Arc::new(tokio::sync::Notify::new()),
+            bg_local_ac_put_queue_sem: Arc::new(tokio::sync::Semaphore::new(MAX_QUEUED_BG_LOCAL_AC_PUTS)),
             tree_cache: Arc::new(TreeBundleCache::new(
                 TREE_BUNDLE_META_CACHE_MAX_ENTRIES,
                 TREE_BUNDLE_BYTE_CACHE_MAX_BYTES,
@@ -23313,6 +23666,7 @@ esac
         let state = Arc::new(DaemonState {
             jobserver,
             hash_cache: Arc::new(FileHashCache::new(16)),
+            dag_cache: Arc::new(crate::client::dag::DagReadCache::default()),
             probe_cache: ProbeCache::new(PROBE_CACHE_TTL),
             transport: CoordinatorClientTransport::default(),
             channels: Mutex::new(HashMap::new()),
@@ -23352,6 +23706,9 @@ esac
             bg_bs_put_queue_sem: Arc::new(Semaphore::new(MAX_BG_BS_PUT_CONCURRENCY)),
             bg_bs_puts_in_flight: AtomicUsize::new(0),
             bg_bs_puts_notify: Notify::new(),
+            bg_local_ac_puts_in_flight: Arc::new(AtomicUsize::new(0)),
+            bg_local_ac_puts_notify: Arc::new(tokio::sync::Notify::new()),
+            bg_local_ac_put_queue_sem: Arc::new(tokio::sync::Semaphore::new(MAX_QUEUED_BG_LOCAL_AC_PUTS)),
             tree_cache: Arc::new(TreeBundleCache::new(
                 TREE_BUNDLE_META_CACHE_MAX_ENTRIES,
                 TREE_BUNDLE_BYTE_CACHE_MAX_BYTES,
@@ -23537,6 +23894,7 @@ esac
         let state = DaemonState {
             jobserver,
             hash_cache: Arc::new(FileHashCache::new(16)),
+            dag_cache: Arc::new(crate::client::dag::DagReadCache::default()),
             probe_cache: ProbeCache::new(PROBE_CACHE_TTL),
             transport: CoordinatorClientTransport::default(),
             channels: Mutex::new(HashMap::new()),
@@ -23576,6 +23934,9 @@ esac
             bg_bs_put_queue_sem: Arc::new(Semaphore::new(MAX_BG_BS_PUT_CONCURRENCY)),
             bg_bs_puts_in_flight: AtomicUsize::new(0),
             bg_bs_puts_notify: Notify::new(),
+            bg_local_ac_puts_in_flight: Arc::new(AtomicUsize::new(0)),
+            bg_local_ac_puts_notify: Arc::new(tokio::sync::Notify::new()),
+            bg_local_ac_put_queue_sem: Arc::new(tokio::sync::Semaphore::new(MAX_QUEUED_BG_LOCAL_AC_PUTS)),
             tree_cache: Arc::new(TreeBundleCache::new(
                 TREE_BUNDLE_META_CACHE_MAX_ENTRIES,
                 TREE_BUNDLE_BYTE_CACHE_MAX_BYTES,
@@ -24720,6 +25081,7 @@ esac
         Arc::new(DaemonState {
             jobserver,
             hash_cache: Arc::new(FileHashCache::new(16)),
+            dag_cache: Arc::new(crate::client::dag::DagReadCache::default()),
             probe_cache: ProbeCache::new(PROBE_CACHE_TTL),
             transport: CoordinatorClientTransport::default(),
             channels: Mutex::new(HashMap::new()),
@@ -24755,6 +25117,9 @@ esac
             bg_bs_put_queue_sem: Arc::new(Semaphore::new(MAX_BG_BS_PUT_CONCURRENCY)),
             bg_bs_puts_in_flight: AtomicUsize::new(0),
             bg_bs_puts_notify: Notify::new(),
+            bg_local_ac_puts_in_flight: Arc::new(AtomicUsize::new(0)),
+            bg_local_ac_puts_notify: Arc::new(tokio::sync::Notify::new()),
+            bg_local_ac_put_queue_sem: Arc::new(tokio::sync::Semaphore::new(MAX_QUEUED_BG_LOCAL_AC_PUTS)),
             tree_cache: Arc::new(TreeBundleCache::new(
                 TREE_BUNDLE_META_CACHE_MAX_ENTRIES,
                 TREE_BUNDLE_BYTE_CACHE_MAX_BYTES,
@@ -44248,6 +44613,7 @@ esac
             DaemonState {
                 jobserver,
                 hash_cache: Arc::new(FileHashCache::new(16)),
+                dag_cache: Arc::new(crate::client::dag::DagReadCache::default()),
                 probe_cache: ProbeCache::new(PROBE_CACHE_TTL),
                 transport: CoordinatorClientTransport::default(),
                 channels: Mutex::new(HashMap::new()),
@@ -44285,6 +44651,9 @@ esac
                 bg_bs_put_queue_sem: Arc::new(Semaphore::new(MAX_BG_BS_PUT_CONCURRENCY)),
                 bg_bs_puts_in_flight: AtomicUsize::new(0),
                 bg_bs_puts_notify: Notify::new(),
+                bg_local_ac_puts_in_flight: Arc::new(AtomicUsize::new(0)),
+                bg_local_ac_puts_notify: Arc::new(tokio::sync::Notify::new()),
+                bg_local_ac_put_queue_sem: Arc::new(tokio::sync::Semaphore::new(MAX_QUEUED_BG_LOCAL_AC_PUTS)),
                 tree_cache: Arc::new(TreeBundleCache::new(
                     TREE_BUNDLE_META_CACHE_MAX_ENTRIES,
                     TREE_BUNDLE_BYTE_CACHE_MAX_BYTES,
@@ -49476,6 +49845,7 @@ esac
         assert!(matches!(out, RemotePipelineOutcome::Completed { .. }));
 
         // Pre-purge result MUST NOT be resurrected under epoch-2.
+        state.drain_bg_local_ac_puts(Duration::from_secs(5)).await;
         assert!(
             lac.get(&harness.coord_url, &scope, &action_key, None, None)
                 .unwrap()
@@ -49572,6 +49942,7 @@ esac
         )
         .await;
         assert!(matches!(out1, RemotePipelineOutcome::Completed { .. }));
+        state.drain_bg_local_ac_puts(Duration::from_secs(5)).await;
 
         // Build 2: VerifyAndPinOutputs pins rlib_digest.
         harness
@@ -49725,6 +50096,7 @@ esac
         .await;
         assert!(matches!(out_nf, RemotePipelineOutcome::Completed { .. }));
         assert_eq!(harness.execute_calls.load(Ordering::SeqCst), 1);
+        state.drain_bg_local_ac_puts(Duration::from_secs(5)).await;
         assert!(
             lac.get(&harness.coord_url, &scope, &ak_thin, None, None)
                 .unwrap()
@@ -49817,6 +50189,7 @@ esac
             None,
         )
         .await;
+        state.drain_bg_local_ac_puts(Duration::from_secs(5)).await;
         assert!(lac.get(&harness.coord_url, &scope, guard_key, None, None).unwrap().is_none());
 
         // 2. embeds_canonical_src_path == true -> not stored.
@@ -49832,6 +50205,7 @@ esac
             Some(guard_key),
         )
         .await;
+        state.drain_bg_local_ac_puts(Duration::from_secs(5)).await;
         assert!(lac.get(&harness.coord_url, &scope, guard_key, None, None).unwrap().is_none());
 
         // 3. should_skip_action_cache (no_cache = true) -> not stored.
@@ -49847,6 +50221,7 @@ esac
             Some(guard_key),
         )
         .await;
+        state.drain_bg_local_ac_puts(Duration::from_secs(5)).await;
         assert!(lac.get(&harness.coord_url, &scope, guard_key, None, None).unwrap().is_none());
 
         // 4. Linked binary with max_cached_binary_bytes == 0 -> not stored; when sufficient,
@@ -49902,6 +50277,7 @@ esac
             Some("bin-key"),
         )
         .await;
+        state.drain_bg_local_ac_puts(Duration::from_secs(5)).await;
         assert!(lac.get(&harness.coord_url, &scope, "bin-key", None, None).unwrap().is_none());
 
         lac.set_scope_meta(&harness.coord_url, &scope, "ep-1", 1024).unwrap();
@@ -49915,6 +50291,7 @@ esac
             Some("bin-key"),
         )
         .await;
+        state.drain_bg_local_ac_puts(Duration::from_secs(5)).await;
         let stored_bin = lac
             .get(&harness.coord_url, &scope, "bin-key", None, None)
             .unwrap()
@@ -49974,6 +50351,7 @@ esac
             Some("staged-d-key"),
         )
         .await;
+        state.drain_bg_local_ac_puts(Duration::from_secs(5)).await;
         let stored_staged = lac
             .get(&harness.coord_url, &scope, "staged-d-key", None, None)
             .unwrap()
@@ -49984,6 +50362,140 @@ esac
         );
 
         harness.server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn bg_local_ac_put_drains_on_finish_build_and_reads_small_blobs_before_return() {
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = make_daemon_state_for_test(dir.path());
+        let lac = state.local_ac.as_ref().unwrap();
+        let coord_url = "http://coord.local-ac-bg-test:50051";
+        let scope = state.transport.tenant_scope();
+        lac.set_scope_meta(coord_url, &scope, "ep-1", 1024).unwrap();
+
+        let sock_path = dir.path().join("daemon.sock");
+        let uds_listener = UnixListener::bind(&sock_path).unwrap();
+        let srv = Arc::clone(&state);
+        let daemon_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = uds_listener.accept().await else {
+                    break;
+                };
+                let s = Arc::clone(&srv);
+                tokio::spawn(async move {
+                    let _ = handle_connection_with_guard(s, stream, None).await;
+                });
+            }
+        });
+        let client = DaemonClient::for_socket(&sock_path);
+
+        // 1. Staged file is read synchronously inside maybe_store_local_ac_entry BEFORE return,
+        // so deleting the staged file immediately after return still persists the blob via FinishBuild drain.
+        let staged_d_bytes = b"deps/bg_staged.rlib: src/lib.rs\n".to_vec();
+        let staged_d_digest = blake3::hash(&staged_d_bytes).to_hex().to_string();
+        let staged_d_path = dir.path().join("bg-staged.d");
+        std::fs::write(&staged_d_path, &staged_d_bytes).unwrap();
+
+        let mut staged_files = HashMap::new();
+        staged_files.insert(staged_d_digest.clone(), staged_d_path.clone());
+        let res_staged = ActionResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            outputs: vec![OutputFile {
+                rel_path: "deps/bg_staged.d".to_string(),
+                digest: staged_d_digest.clone(),
+                size_bytes: staged_d_bytes.len() as u64,
+                is_executable: false,
+            }],
+            linked_glibc: None,
+            orig_compile_ms: 5,
+            orig_worker_speed_score: 1.0,
+            embeds_canonical_src_path: false,
+            embeds_canonical_out_path: false,
+        };
+        let dl_staged = DownloadedActionOutputs {
+            output_blobs: HashMap::new(),
+            staged_output_files: staged_files,
+            cas_pinned_digests: HashSet::new(),
+            cas_pin_guards: Vec::new(),
+            bytes_downloaded: staged_d_bytes.len() as u64,
+            thin_target_bytes_avoided: 0,
+        };
+        let req = make_client_test_request("1.88.0", false);
+        let ctx_staged = LocalAcWriteContext {
+            action_key: "bg-staged-key",
+            secondary_action_key: None,
+            bitcode_action_key: None,
+            is_linked_binary: false,
+            local_ac_enabled: true,
+            registered_workspace_key: Some("ws-1"),
+            pre_rpc_epoch: Some("ep-1"),
+        };
+
+        maybe_store_local_ac_entry(
+            &state,
+            coord_url,
+            &req,
+            &ctx_staged,
+            &res_staged,
+            &dl_staged,
+            Some("bg-staged-key"),
+        )
+        .await;
+
+        // Delete the staged file immediately after maybe_store_local_ac_entry returns.
+        std::fs::remove_file(&staged_d_path).unwrap();
+
+        // FinishBuild drains bg_local_ac_puts so the entry & inline blob are readable immediately after.
+        client
+            .finish_build("bld-bg-lac-1".to_string(), 0, 10)
+            .await
+            .unwrap();
+        assert_eq!(state.bg_local_ac_puts_in_flight.load(Ordering::Acquire), 0);
+
+        let stored = lac
+            .get(coord_url, &scope, "bg-staged-key", None, None)
+            .unwrap()
+            .expect("background local_ac entry must be persisted after FinishBuild drain");
+        assert_eq!(stored.cached_blobs.get(&staged_d_digest), Some(&staged_d_bytes));
+
+        // 2. FinishBuild blocks until in-flight bg_local_ac_puts drain.
+        let gate = Arc::new(Notify::new());
+        let gate_bg = Arc::clone(&gate);
+        let permit = state
+            .bg_local_ac_put_queue_sem
+            .clone()
+            .try_acquire_owned()
+            .unwrap();
+        state
+            .bg_local_ac_puts_in_flight
+            .fetch_add(1, Ordering::AcqRel);
+        let guard = BgLocalAcPutInFlightGuard {
+            in_flight: Arc::clone(&state.bg_local_ac_puts_in_flight),
+            notify: Arc::clone(&state.bg_local_ac_puts_notify),
+            _queue_permit: permit,
+        };
+        tokio::spawn(async move {
+            let _guard = guard;
+            gate_bg.notified().await;
+        });
+
+        let mut finish_fut =
+            Box::pin(client.finish_build("bld-bg-lac-2".to_string(), 0, 10));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), &mut finish_fut)
+                .await
+                .is_err(),
+            "FinishBuild must wait for in-flight bg_local_ac_puts"
+        );
+        gate.notify_one();
+        finish_fut.await.unwrap();
+        assert_eq!(state.bg_local_ac_puts_in_flight.load(Ordering::Acquire), 0);
+
+        daemon_task.abort();
     }
 
     #[tokio::test]
@@ -50707,6 +51219,7 @@ esac
         let state = Arc::new(DaemonState {
             jobserver,
             hash_cache: Arc::new(FileHashCache::new(16)),
+            dag_cache: Arc::new(crate::client::dag::DagReadCache::default()),
             probe_cache: ProbeCache::new(PROBE_CACHE_TTL),
             transport: CoordinatorClientTransport::default(),
             channels: Mutex::new(HashMap::new()),
@@ -50746,6 +51259,9 @@ esac
             bg_bs_put_queue_sem: Arc::new(Semaphore::new(MAX_BG_BS_PUT_CONCURRENCY)),
             bg_bs_puts_in_flight: AtomicUsize::new(0),
             bg_bs_puts_notify: Notify::new(),
+            bg_local_ac_puts_in_flight: Arc::new(AtomicUsize::new(0)),
+            bg_local_ac_puts_notify: Arc::new(tokio::sync::Notify::new()),
+            bg_local_ac_put_queue_sem: Arc::new(tokio::sync::Semaphore::new(MAX_QUEUED_BG_LOCAL_AC_PUTS)),
             tree_cache: Arc::new(TreeBundleCache::new(
                 TREE_BUNDLE_META_CACHE_MAX_ENTRIES,
                 TREE_BUNDLE_BYTE_CACHE_MAX_BYTES,
@@ -51030,6 +51546,7 @@ esac
             Arc::new(DaemonState {
                 jobserver: LocalSlotBroker::new(sub_dir.join("js"), 2).unwrap(),
                 hash_cache: Arc::clone(&base_state.hash_cache),
+                dag_cache: Arc::new(crate::client::dag::DagReadCache::default()),
                 probe_cache: ProbeCache::new(PROBE_CACHE_TTL),
                 transport: CoordinatorClientTransport::default(),
                 channels: Mutex::new(HashMap::new()),
@@ -51065,6 +51582,9 @@ esac
                 bg_bs_put_queue_sem: Arc::new(Semaphore::new(MAX_BG_BS_PUT_CONCURRENCY)),
                 bg_bs_puts_in_flight: AtomicUsize::new(0),
                 bg_bs_puts_notify: Notify::new(),
+                bg_local_ac_puts_in_flight: Arc::new(AtomicUsize::new(0)),
+                bg_local_ac_puts_notify: Arc::new(tokio::sync::Notify::new()),
+                bg_local_ac_put_queue_sem: Arc::new(tokio::sync::Semaphore::new(MAX_QUEUED_BG_LOCAL_AC_PUTS)),
                 tree_cache: Arc::clone(&base_state.tree_cache),
                 batch_cas_unsupported: Arc::new(std::sync::Mutex::new(HashMap::new())),
                 session_leases: Arc::new(Mutex::new(HashMap::new())),
@@ -51451,6 +51971,7 @@ esac
             let state = Arc::new(DaemonState {
                 jobserver: LocalSlotBroker::new(sub_dir.join("js"), 2).unwrap(),
                 hash_cache: Arc::clone(&base_state.hash_cache),
+                dag_cache: Arc::new(crate::client::dag::DagReadCache::default()),
                 probe_cache: ProbeCache::new(PROBE_CACHE_TTL),
                 transport: t,
                 channels: Mutex::new(HashMap::new()),
@@ -51486,6 +52007,9 @@ esac
                 bg_bs_put_queue_sem: Arc::new(Semaphore::new(MAX_BG_BS_PUT_CONCURRENCY)),
                 bg_bs_puts_in_flight: AtomicUsize::new(0),
                 bg_bs_puts_notify: Notify::new(),
+                bg_local_ac_puts_in_flight: Arc::new(AtomicUsize::new(0)),
+                bg_local_ac_puts_notify: Arc::new(tokio::sync::Notify::new()),
+                bg_local_ac_put_queue_sem: Arc::new(tokio::sync::Semaphore::new(MAX_QUEUED_BG_LOCAL_AC_PUTS)),
                 tree_cache: Arc::clone(&base_state.tree_cache),
                 batch_cas_unsupported: Arc::new(std::sync::Mutex::new(HashMap::new())),
                 session_leases: Arc::new(Mutex::new(HashMap::new())),
@@ -52079,6 +52603,7 @@ esac
             let state = Arc::new(DaemonState {
                 jobserver: LocalSlotBroker::new(sub_dir.join("js"), 2).unwrap(),
                 hash_cache: Arc::clone(&base_state.hash_cache),
+                dag_cache: Arc::new(crate::client::dag::DagReadCache::default()),
                 probe_cache: ProbeCache::new(PROBE_CACHE_TTL),
                 transport: t,
                 channels: Mutex::new(HashMap::new()),
@@ -52114,6 +52639,9 @@ esac
                 bg_bs_put_queue_sem: Arc::new(Semaphore::new(MAX_BG_BS_PUT_CONCURRENCY)),
                 bg_bs_puts_in_flight: AtomicUsize::new(0),
                 bg_bs_puts_notify: Notify::new(),
+                bg_local_ac_puts_in_flight: Arc::new(AtomicUsize::new(0)),
+                bg_local_ac_puts_notify: Arc::new(tokio::sync::Notify::new()),
+                bg_local_ac_put_queue_sem: Arc::new(tokio::sync::Semaphore::new(MAX_QUEUED_BG_LOCAL_AC_PUTS)),
                 tree_cache: Arc::clone(&base_state.tree_cache),
                 batch_cas_unsupported: Arc::new(std::sync::Mutex::new(HashMap::new())),
                 session_leases: Arc::new(Mutex::new(HashMap::new())),
@@ -52535,6 +53063,7 @@ esac
         let state = Arc::new(DaemonState {
             jobserver: LocalSlotBroker::new(dir.join("js"), 2).unwrap(),
             hash_cache: Arc::clone(&base_state.hash_cache),
+            dag_cache: Arc::new(crate::client::dag::DagReadCache::default()),
             probe_cache: ProbeCache::new(PROBE_CACHE_TTL),
             transport: CoordinatorClientTransport::default(),
             channels: Mutex::new(HashMap::new()),
@@ -52566,6 +53095,9 @@ esac
             bg_bs_put_queue_sem: Arc::new(Semaphore::new(MAX_BG_BS_PUT_CONCURRENCY)),
             bg_bs_puts_in_flight: AtomicUsize::new(0),
             bg_bs_puts_notify: Notify::new(),
+            bg_local_ac_puts_in_flight: Arc::new(AtomicUsize::new(0)),
+            bg_local_ac_puts_notify: Arc::new(tokio::sync::Notify::new()),
+            bg_local_ac_put_queue_sem: Arc::new(tokio::sync::Semaphore::new(MAX_QUEUED_BG_LOCAL_AC_PUTS)),
             tree_cache: Arc::clone(&base_state.tree_cache),
             batch_cas_unsupported: Arc::new(std::sync::Mutex::new(HashMap::new())),
             session_leases: Arc::new(Mutex::new(HashMap::new())),

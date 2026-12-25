@@ -897,81 +897,47 @@ fn system_time_to_unix_parts(t: Option<SystemTime>) -> (i64, i64) {
     }
 }
 
-/// Computes a deterministic stat-only BLAKE3 fingerprint and racy-mtime flag for a directory tree.
-pub fn fingerprint_directory(
-    root_norm: &Path,
-    exclusions: &TreePackExclusions,
-    track_rel_path: Option<&str>,
-    max_file_bytes: u64,
-) -> anyhow::Result<Option<TreeStatFingerprint>> {
-    let mut records: Vec<StatRecord> = Vec::new();
-    let mut total_file_bytes: u64 = 0;
-    let mut is_racy = false;
-    let now = SystemTime::now();
-
-    let Some(saw_tracked_path) =
-        walk_tree_items(root_norm, exclusions, track_rel_path, |item| {
-            match item {
-                WalkTreeItem::Regular { rel_str, path, meta } => {
-                    #[cfg(unix)]
-                    let _ = &path;
-                    let Some(next_total) = total_file_bytes.checked_add(meta.len()) else {
-                        return Ok(false);
-                    };
-                    if next_total > max_file_bytes {
-                        return Ok(false);
-                    }
-                    total_file_bytes = next_total;
-                    if is_racy_mtime(&meta, now) {
-                        is_racy = true;
-                    }
-                    let is_executable =
-                        u8::from(crate::platform::metadata_is_unix_executable(&meta));
-                    #[cfg(unix)]
-                    let (dev, ino, mtime, mtime_nsec, ctime, ctime_nsec) = (
-                        meta.dev(),
-                        meta.ino(),
-                        meta.mtime(),
-                        meta.mtime_nsec(),
-                        meta.ctime(),
-                        meta.ctime_nsec(),
-                    );
-                    #[cfg(not(unix))]
-                    let (dev, ino, mtime, mtime_nsec, ctime, ctime_nsec) = {
-                        let (dev, ino) = crate::platform::file_identity_from_path(path)
-                            .map(|id| (id.dev, id.ino))
-                            .unwrap_or((0, 0));
-                        let (mtime, mtime_nsec) =
-                            system_time_to_unix_parts(meta.modified().ok());
-                        let (ctime, ctime_nsec) =
-                            system_time_to_unix_parts(meta.created().ok());
-                        (dev, ino, mtime, mtime_nsec, ctime, ctime_nsec)
-                    };
-                    records.push(StatRecord::Regular {
-                        rel_path: rel_str,
-                        len: meta.len(),
-                        dev,
-                        ino,
-                        mtime,
-                        mtime_nsec,
-                        ctime,
-                        ctime_nsec,
-                        is_executable,
-                    });
-                }
-                WalkTreeItem::Symlink { rel_str, target } => {
-                    records.push(StatRecord::Symlink {
-                        rel_path: rel_str,
-                        target,
-                    });
-                }
-            }
-            Ok(true)
-        })?
-    else {
-        return Ok(None);
+fn build_stat_record_regular(rel_path: String, path: &Path, meta: &fs::Metadata) -> StatRecord {
+    #[cfg(unix)]
+    let _ = path;
+    let is_executable = u8::from(crate::platform::metadata_is_unix_executable(meta));
+    #[cfg(unix)]
+    let (dev, ino, mtime, mtime_nsec, ctime, ctime_nsec) = (
+        meta.dev(),
+        meta.ino(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.ctime(),
+        meta.ctime_nsec(),
+    );
+    #[cfg(not(unix))]
+    let (dev, ino, mtime, mtime_nsec, ctime, ctime_nsec) = {
+        let (dev, ino) = crate::platform::file_identity_from_path(path)
+            .map(|id| (id.dev, id.ino))
+            .unwrap_or((0, 0));
+        let (mtime, mtime_nsec) = system_time_to_unix_parts(meta.modified().ok());
+        let (ctime, ctime_nsec) = system_time_to_unix_parts(meta.created().ok());
+        (dev, ino, mtime, mtime_nsec, ctime, ctime_nsec)
     };
+    StatRecord::Regular {
+        rel_path,
+        len: meta.len(),
+        dev,
+        ino,
+        mtime,
+        mtime_nsec,
+        ctime,
+        ctime_nsec,
+        is_executable,
+    }
+}
 
+fn finalize_stat_fingerprint(
+    mut records: Vec<StatRecord>,
+    total_file_bytes: u64,
+    saw_tracked_path: bool,
+    is_racy: bool,
+) -> anyhow::Result<TreeStatFingerprint> {
     if records.len() > MAX_TREE_BUNDLE_ENTRIES as usize {
         anyhow::bail!(
             "directory entry count {} exceeds max {}",
@@ -1017,24 +983,72 @@ pub fn fingerprint_directory(
         }
     }
 
-    Ok(Some(TreeStatFingerprint {
+    Ok(TreeStatFingerprint {
         fingerprint: h.finalize().to_hex().to_string(),
         total_file_bytes,
         entry_count: records.len() as u32,
         saw_tracked_path,
         is_racy,
-    }))
+    })
 }
 
-/// Packs a directory tree into a canonical `MRTB0001` `TreeBundle`, returning `Ok(None)` if `max_file_bytes` is exceeded.
-pub fn pack_directory(
+/// Computes a deterministic stat-only BLAKE3 fingerprint and racy-mtime flag for a directory tree.
+pub fn fingerprint_directory(
     root_norm: &Path,
     exclusions: &TreePackExclusions,
     track_rel_path: Option<&str>,
     max_file_bytes: u64,
-) -> anyhow::Result<Option<PackedTreeBundle>> {
+) -> anyhow::Result<Option<TreeStatFingerprint>> {
+    let mut records: Vec<StatRecord> = Vec::new();
+    let mut total_file_bytes: u64 = 0;
+    let mut is_racy = false;
+    let now = SystemTime::now();
+
+    let Some(saw_tracked_path) =
+        walk_tree_items(root_norm, exclusions, track_rel_path, |item| {
+            match item {
+                WalkTreeItem::Regular { rel_str, path, meta } => {
+                    let Some(next_total) = total_file_bytes.checked_add(meta.len()) else {
+                        return Ok(false);
+                    };
+                    if next_total > max_file_bytes {
+                        return Ok(false);
+                    }
+                    total_file_bytes = next_total;
+                    if is_racy_mtime(&meta, now) {
+                        is_racy = true;
+                    }
+                    records.push(build_stat_record_regular(rel_str, path, &meta));
+                }
+                WalkTreeItem::Symlink { rel_str, target } => {
+                    records.push(StatRecord::Symlink {
+                        rel_path: rel_str,
+                        target,
+                    });
+                }
+            }
+            Ok(true)
+        })?
+    else {
+        return Ok(None);
+    };
+
+    finalize_stat_fingerprint(records, total_file_bytes, saw_tracked_path, is_racy).map(Some)
+}
+
+fn pack_directory_inner(
+    root_norm: &Path,
+    exclusions: &TreePackExclusions,
+    track_rel_path: Option<&str>,
+    max_file_bytes: u64,
+    collect_fp: bool,
+) -> anyhow::Result<Option<(PackedTreeBundle, Option<TreeStatFingerprint>)>> {
     let mut entries: Vec<TreeEntry> = Vec::new();
     let mut total_file_bytes: u64 = 0;
+    let mut records: Vec<StatRecord> = Vec::new();
+    let mut stat_total_bytes: u64 = 0;
+    let mut is_racy = false;
+    let now = SystemTime::now();
 
     let Some(saw_tracked_path) =
         walk_tree_items(root_norm, exclusions, track_rel_path, |item| {
@@ -1059,6 +1073,13 @@ pub fn pack_directory(
                         return Ok(false);
                     }
                     total_file_bytes = actual_total;
+                    if collect_fp {
+                        stat_total_bytes = stat_total_bytes.saturating_add(meta.len());
+                        if data.len() as u64 != meta.len() || is_racy_mtime(&meta, now) {
+                            is_racy = true;
+                        }
+                        records.push(build_stat_record_regular(rel_str.clone(), path, &meta));
+                    }
                     let is_executable = crate::platform::metadata_is_unix_executable(&meta);
                     entries.push(TreeEntry {
                         rel_path: rel_str,
@@ -1069,6 +1090,12 @@ pub fn pack_directory(
                     });
                 }
                 WalkTreeItem::Symlink { rel_str, target } => {
+                    if collect_fp {
+                        records.push(StatRecord::Symlink {
+                            rel_path: rel_str.clone(),
+                            target: target.clone(),
+                        });
+                    }
                     entries.push(TreeEntry {
                         rel_path: rel_str,
                         kind: TreeEntryKind::Symlink { target },
@@ -1083,14 +1110,53 @@ pub fn pack_directory(
 
     let bytes = encode_tree_bundle(&mut entries)?;
     let digest = blake3::hash(&bytes).to_hex().to_string();
+    let fp = if collect_fp {
+        Some(finalize_stat_fingerprint(
+            records,
+            stat_total_bytes,
+            saw_tracked_path,
+            is_racy,
+        )?)
+    } else {
+        None
+    };
 
-    Ok(Some(PackedTreeBundle {
-        digest,
-        bytes,
-        total_file_bytes,
-        entry_count: entries.len() as u32,
-        saw_tracked_path,
-    }))
+    Ok(Some((
+        PackedTreeBundle {
+            digest,
+            bytes,
+            total_file_bytes,
+            entry_count: entries.len() as u32,
+            saw_tracked_path,
+        },
+        fp,
+    )))
+}
+
+/// Packs a directory tree into a canonical `MRTB0001` `TreeBundle`, returning `Ok(None)` if `max_file_bytes` is exceeded.
+pub fn pack_directory(
+    root_norm: &Path,
+    exclusions: &TreePackExclusions,
+    track_rel_path: Option<&str>,
+    max_file_bytes: u64,
+) -> anyhow::Result<Option<PackedTreeBundle>> {
+    Ok(
+        pack_directory_inner(root_norm, exclusions, track_rel_path, max_file_bytes, false)?
+            .map(|(packed, _)| packed),
+    )
+}
+
+/// Packs a directory tree into a canonical `MRTB0001` `TreeBundle` while simultaneously computing its pre-pack `TreeStatFingerprint`.
+pub fn pack_directory_with_pre_fingerprint(
+    root_norm: &Path,
+    exclusions: &TreePackExclusions,
+    track_rel_path: Option<&str>,
+    max_file_bytes: u64,
+) -> anyhow::Result<Option<(PackedTreeBundle, TreeStatFingerprint)>> {
+    Ok(
+        pack_directory_inner(root_norm, exclusions, track_rel_path, max_file_bytes, true)?
+            .map(|(packed, fp)| (packed, fp.expect("pre-fingerprint collected"))),
+    )
 }
 
 fn unpack_entries_inner(
@@ -2244,5 +2310,67 @@ mod tests {
         }];
         assert!(unpack_entries_to_writable_dir(&cap_entries, &cap_dir, 32).is_err());
         assert!(!cap_dir.exists());
+    }
+
+    #[test]
+    fn pack_directory_with_pre_fingerprint_matches_fingerprint_directory_hash() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src/nested")).unwrap();
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::create_dir_all(root.join("excluded_dir")).unwrap();
+
+        let lib_rs = root.join("src/lib.rs");
+        let deep_rs = root.join("src/nested/deep.rs");
+        let tool_sh = root.join("src/tool.sh");
+        let git_cfg = root.join(".git/config");
+        let excl_txt = root.join("excluded_dir/ignored.txt");
+
+        fs::write(&lib_rs, b"pub fn hello() {}\n").unwrap();
+        fs::write(&deep_rs, b"pub const X: u32 = 42;\n").unwrap();
+        fs::write(&tool_sh, b"#!/bin/sh\necho hi\n").unwrap();
+        crate::platform::set_unix_mode(&tool_sh, 0o755).unwrap();
+        fs::write(&git_cfg, b"[core]\n").unwrap();
+        fs::write(&excl_txt, b"ignore me\n").unwrap();
+        #[cfg(unix)]
+        symlink("deep.rs", root.join("src/nested/link.rs")).unwrap();
+
+        let past = SystemTime::now() - Duration::from_secs(10);
+        for f in [&lib_rs, &deep_rs, &tool_sh, &git_cfg, &excl_txt] {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(f)
+                .unwrap()
+                .set_modified(past)
+                .unwrap();
+        }
+
+        let exclusions = TreePackExclusions {
+            skip_standard_dirs: true,
+            skip_cargo_markers: true,
+            excluded_abs_dirs: vec![lexical_normalize(&root.join("excluded_dir"))],
+            ..Default::default()
+        };
+
+        let fp = fingerprint_directory(root, &exclusions, Some("src/nested/deep.rs"), 1024 * 1024)
+            .unwrap()
+            .unwrap();
+        let (packed, pre_fp) =
+            pack_directory_with_pre_fingerprint(root, &exclusions, Some("src/nested/deep.rs"), 1024 * 1024)
+                .unwrap()
+                .unwrap();
+        let plain_packed =
+            pack_directory(root, &exclusions, Some("src/nested/deep.rs"), 1024 * 1024)
+                .unwrap()
+                .unwrap();
+
+        assert!(!fp.is_racy);
+        assert!(!pre_fp.is_racy);
+        assert_eq!(pre_fp.fingerprint, fp.fingerprint);
+        assert_eq!(pre_fp, fp);
+        assert_eq!(packed.digest, plain_packed.digest);
+        assert_eq!(packed.bytes, plain_packed.bytes);
+        assert!(pre_fp.saw_tracked_path);
+        assert!(packed.saw_tracked_path);
     }
 }
