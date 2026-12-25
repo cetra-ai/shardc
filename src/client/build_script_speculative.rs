@@ -64,7 +64,7 @@ pub struct InternalRunObservedResponse {
 }
 
 /// Terminal outcome of a speculative background `build.rs` execution.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SpeculativeJobOutcome {
     VerifiedOk,
     DirectiveMismatch {

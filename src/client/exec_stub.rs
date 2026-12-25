@@ -526,6 +526,7 @@ mod tests {
         let real_path = tmp.path().join("build_script_build-123.shardc-real");
         let real_digest = blake3::hash(b"expected-real-binary").to_hex().to_string();
         let meta = crate::stub::BuildScriptStubMetadata {
+            barrier_only: false,
             real_sibling_filename: "build_script_build-123.shardc-real".to_string(),
             original_real_abs_path: real_path.to_string_lossy().into_owned(),
             real_binary_digest: real_digest,

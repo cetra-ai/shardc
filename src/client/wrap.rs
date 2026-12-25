@@ -2197,6 +2197,189 @@ fn is_build_script_crate_name_in_args(args: &[String]) -> bool {
     last_crate_name.is_some_and(|n| n.starts_with("build_script_"))
 }
 
+#[cfg(any(
+    test,
+    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
+fn extract_build_script_binary_path(args: &[String], cwd: &Path) -> Option<PathBuf> {
+    let mut crate_name: Option<&str> = None;
+    let mut has_bin_crate_type = false;
+    let mut has_link_emit = false;
+    let mut out_dir_raw: Option<&str> = None;
+    let mut extra_filename: Option<&str> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        if let Some(res) = take_eq_or_next(args, i, "--crate-name") {
+            let (val, two) = res.ok()?;
+            crate_name = Some(val);
+            i += if two { 2 } else { 1 };
+            continue;
+        }
+        if let Some(res) = take_eq_or_next(args, i, "--crate-type") {
+            let (val, two) = res.ok()?;
+            if val.split(',').any(|t| t == "bin") {
+                has_bin_crate_type = true;
+            }
+            i += if two { 2 } else { 1 };
+            continue;
+        }
+        if let Some(res) = take_eq_or_next(args, i, "--emit") {
+            let (val, two) = res.ok()?;
+            if val.split(',').any(|e| e == "link") {
+                has_link_emit = true;
+            }
+            i += if two { 2 } else { 1 };
+            continue;
+        }
+        if let Some(res) = take_eq_or_next(args, i, "--out-dir") {
+            let (val, two) = res.ok()?;
+            if !val.is_empty() {
+                out_dir_raw = Some(val);
+            }
+            i += if two { 2 } else { 1 };
+            continue;
+        }
+        if let Some(res) = take_eq_or_next(args, i, "--codegen") {
+            let (val, two) = res.ok()?;
+            if let Some(rhs) = val
+                .strip_prefix("extra-filename=")
+                .or_else(|| val.strip_prefix("extra_filename="))
+            {
+                extra_filename = Some(rhs);
+            }
+            i += if two { 2 } else { 1 };
+            continue;
+        }
+        if arg == "-C" {
+            let val = args.get(i + 1)?.as_str();
+            if let Some(rhs) = val
+                .strip_prefix("extra-filename=")
+                .or_else(|| val.strip_prefix("extra_filename="))
+            {
+                extra_filename = Some(rhs);
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("-C") {
+            if let Some(rhs) = val
+                .strip_prefix("extra-filename=")
+                .or_else(|| val.strip_prefix("extra_filename="))
+            {
+                extra_filename = Some(rhs);
+            }
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+
+    let crate_name = crate_name.filter(|n| n.starts_with("build_script_"))?;
+    if crate_name.contains(['/', '\\', '\0']) {
+        return None;
+    }
+    if !has_bin_crate_type || !has_link_emit {
+        return None;
+    }
+    let out_dir_raw = out_dir_raw?;
+    let extra = extra_filename.unwrap_or("");
+    if extra.contains(['/', '\\', '\0']) || extra.contains("..") {
+        return None;
+    }
+    let abs_out_dir = lexical_normalize(&cwd.join(out_dir_raw));
+    let binary_path = abs_out_dir.join(format!("{crate_name}{extra}"));
+    if !binary_path.is_file() || crate::stub::has_build_script_stub_header(&binary_path) {
+        return None;
+    }
+    Some(binary_path)
+}
+
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn install_build_script_stub_with_rollback(
+    binary_path: &Path,
+    real_path: &Path,
+    shebang_path: &Path,
+    meta: &crate::stub::BuildScriptStubMetadata,
+) {
+    if let Err(err) = fs::rename(binary_path, real_path) {
+        tracing::debug!(
+            error = %err,
+            binary = %binary_path.display(),
+            real_path = %real_path.display(),
+            "failed to rename build-script binary to .shardc-real; leaving unwrapped"
+        );
+        return;
+    }
+    if let Err(err) =
+        crate::stub::write_build_script_stub_atomic(binary_path, shebang_path, meta)
+    {
+        tracing::debug!(
+            error = %err,
+            binary = %binary_path.display(),
+            "failed to write SHARDC_BUILD_SCRIPT_STUB_V1; rolling back .shardc-real"
+        );
+        let _ = fs::rename(real_path, binary_path);
+    }
+}
+
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn maybe_install_barrier_only_build_script_stub(
+    config: &Config,
+    args: &[String],
+    cwd: &Path,
+    client_env: &HashMap<String, String>,
+) {
+    if !config.client.speculative_build_scripts {
+        return;
+    }
+    let Some(binary_path) = extract_build_script_binary_path(args, cwd) else {
+        return;
+    };
+    let Ok(real_binary_digest) = DagStore::hash_file(&binary_path) else {
+        return;
+    };
+    let Some(shebang_path) = resolve_shardc_exec_stub_shebang_path_only(config) else {
+        return;
+    };
+    let Some(binary_file_name) = binary_path.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let real_sibling_filename = format!("{binary_file_name}.shardc-real");
+    let real_path = binary_path.with_file_name(&real_sibling_filename);
+    let Some(original_real_abs_path) = real_path.to_str().map(str::to_string) else {
+        return;
+    };
+
+    let meta = crate::stub::BuildScriptStubMetadata {
+        barrier_only: true,
+        real_sibling_filename,
+        original_real_abs_path,
+        real_binary_digest,
+        build_script_compile_digest: String::new(),
+        package_sha256: String::new(),
+        crate_name: client_env
+            .get("CARGO_PKG_NAME")
+            .cloned()
+            .unwrap_or_default(),
+        crate_version: client_env
+            .get("CARGO_PKG_VERSION")
+            .cloned()
+            .unwrap_or_default(),
+        rustc_release: String::new(),
+        rustc_commit_hash: String::new(),
+        host_triple: String::new(),
+        host_target_profile_dir: String::new(),
+        rustc_sysroot: None,
+    };
+
+    install_build_script_stub_with_rollback(&binary_path, &real_path, &shebang_path, &meta);
+}
+
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[allow(clippy::too_many_arguments)]
 async fn maybe_install_build_script_trampoline(
@@ -2216,6 +2399,7 @@ async fn maybe_install_build_script_trampoline(
         client_env,
         config.client.max_source_bytes,
     ) else {
+        maybe_install_barrier_only_build_script_stub(config, args, cwd, client_env);
         return;
     };
 
@@ -2231,7 +2415,10 @@ async fn maybe_install_build_script_trampoline(
         .await
         {
             Ok((tc, _)) => tc,
-            Err(_) => return,
+            Err(_) => {
+                maybe_install_barrier_only_build_script_stub(config, args, cwd, client_env);
+                return;
+            }
         },
     };
 
@@ -2244,6 +2431,7 @@ async fn maybe_install_build_script_trampoline(
     )
     .await
     else {
+        maybe_install_barrier_only_build_script_stub(config, args, cwd, client_env);
         return;
     };
 
@@ -2260,6 +2448,7 @@ async fn maybe_install_build_script_trampoline(
         &probed.host_triple,
         dag_store,
     ) else {
+        maybe_install_barrier_only_build_script_stub(config, args, cwd, client_env);
         return;
     };
 
@@ -2279,13 +2468,16 @@ async fn maybe_install_build_script_trampoline(
         .to_str()
         .map(str::to_string)
     else {
+        maybe_install_barrier_only_build_script_stub(config, args, cwd, client_env);
         return;
     };
     let Some(rustc_sysroot_str) = sysroot.to_str().map(str::to_string) else {
+        maybe_install_barrier_only_build_script_stub(config, args, cwd, client_env);
         return;
     };
 
     let meta = crate::stub::BuildScriptStubMetadata {
+        barrier_only: false,
         real_sibling_filename,
         original_real_abs_path,
         real_binary_digest,
@@ -2300,25 +2492,12 @@ async fn maybe_install_build_script_trampoline(
         rustc_sysroot: Some(rustc_sysroot_str),
     };
 
-    if let Err(err) = fs::rename(&eligible.binary_path, &real_path) {
-        tracing::debug!(
-            error = %err,
-            binary = %eligible.binary_path.display(),
-            real_path = %real_path.display(),
-            "failed to rename build-script binary to .shardc-real; leaving unwrapped"
-        );
-        return;
-    }
-    if let Err(err) =
-        crate::stub::write_build_script_stub_atomic(&eligible.binary_path, &shebang_path, &meta)
-    {
-        tracing::debug!(
-            error = %err,
-            binary = %eligible.binary_path.display(),
-            "failed to write SHARDC_BUILD_SCRIPT_STUB_V1; rolling back .shardc-real"
-        );
-        let _ = fs::rename(&real_path, &eligible.binary_path);
-    }
+    install_build_script_stub_with_rollback(
+        &eligible.binary_path,
+        &real_path,
+        &shebang_path,
+        &meta,
+    );
 }
 
 enum OwnedExecStubTarget {
@@ -3099,22 +3278,30 @@ async fn run_wrap_inner(
                     && !config.client.no_cache
                     && !config.client.disable
                     && is_build_script_crate_name_in_args(args)
-                    && let Some(ref manifest_dir) = manifest_dir
                 {
-                    let dag_store = crate::client::dag::DagStore::new(config.client_dag_dir());
-                    maybe_install_build_script_trampoline(
-                        daemon,
-                        config,
-                        rustc_path,
-                        args,
-                        cwd,
-                        client_env,
-                        inherit_os_env,
-                        &dag_store,
-                        manifest_dir,
-                        None,
-                    )
-                    .await;
+                    if let Some(ref manifest_dir) = manifest_dir {
+                        let dag_store = crate::client::dag::DagStore::new(config.client_dag_dir());
+                        maybe_install_build_script_trampoline(
+                            daemon,
+                            config,
+                            rustc_path,
+                            args,
+                            cwd,
+                            client_env,
+                            inherit_os_env,
+                            &dag_store,
+                            manifest_dir,
+                            None,
+                        )
+                        .await;
+                    } else {
+                        maybe_install_barrier_only_build_script_stub(
+                            config,
+                            args,
+                            cwd,
+                            client_env,
+                        );
+                    }
                 }
             }
             finish_trace_and_upload_span(
@@ -29458,5 +29645,112 @@ exec "{real_rustc}" "$@"
         let _ = shutdown_tx.send(());
         let _ = daemon_task.await;
         server_task.abort();
+    }
+
+    #[test]
+    fn extract_build_script_binary_path_parses_crate_name_out_dir_and_extra_filename() {
+        let dir = TempDir::new().unwrap();
+        let out_dir = dir.path().join("target/debug/build/demo-abc");
+        fs::create_dir_all(&out_dir).unwrap();
+
+        let bin_with_extra = out_dir.join("build_script_build-0123456789abcdef");
+        fs::write(&bin_with_extra, b"\x7fELFdummy").unwrap();
+
+        // Attached & separated forms with -C extra-filename=...
+        let args_sep: Vec<String> = vec![
+            "--crate-name".into(),
+            "build_script_build".into(),
+            "--crate-type".into(),
+            "bin".into(),
+            "--emit=dep-info,link".into(),
+            "--out-dir".into(),
+            "target/debug/build/demo-abc".into(),
+            "-C".into(),
+            "extra-filename=-0123456789abcdef".into(),
+        ];
+        assert_eq!(
+            extract_build_script_binary_path(&args_sep, dir.path()),
+            Some(bin_with_extra.clone())
+        );
+
+        // Attached forms (-Cextra-filename=..., --crate-name=..., --codegen=...)
+        let args_attached: Vec<String> = vec![
+            "--crate-name=build_script_build".into(),
+            "--crate-type=bin".into(),
+            "--emit".into(),
+            "link".into(),
+            "--out-dir=target/debug/build/demo-abc".into(),
+            "-Cextra-filename=-0123456789abcdef".into(),
+        ];
+        assert_eq!(
+            extract_build_script_binary_path(&args_attached, dir.path()),
+            Some(bin_with_extra.clone())
+        );
+
+        let args_codegen: Vec<String> = vec![
+            "--crate-name=build_script_build".into(),
+            "--crate-type=lib,bin".into(),
+            "--emit=dep-info,metadata,link".into(),
+            "--out-dir=target/debug/build/demo-abc".into(),
+            "--codegen".into(),
+            "extra-filename=-0123456789abcdef".into(),
+        ];
+        assert_eq!(
+            extract_build_script_binary_path(&args_codegen, dir.path()),
+            Some(bin_with_extra.clone())
+        );
+
+        // Binary without extra-filename.
+        let bin_no_extra = out_dir.join("build_script_custom");
+        fs::write(&bin_no_extra, b"\x7fELFdummy").unwrap();
+        let args_no_extra: Vec<String> = vec![
+            "--crate-name=build_script_custom".into(),
+            "--crate-type=bin".into(),
+            "--emit=link".into(),
+            "--out-dir=target/debug/build/demo-abc".into(),
+            "--".into(),
+            "--crate-name=not_parsed".into(),
+        ];
+        assert_eq!(
+            extract_build_script_binary_path(&args_no_extra, dir.path()),
+            Some(bin_no_extra.clone())
+        );
+
+        // Non-build_script crate name rejected.
+        let non_bs: Vec<String> = vec![
+            "--crate-name=my_bin".into(),
+            "--crate-type=bin".into(),
+            "--emit=link".into(),
+            "--out-dir=target/debug/build/demo-abc".into(),
+        ];
+        assert_eq!(extract_build_script_binary_path(&non_bs, dir.path()), None);
+
+        // Missing bin crate-type or link emit rejected.
+        let no_link: Vec<String> = vec![
+            "--crate-name=build_script_custom".into(),
+            "--crate-type=bin".into(),
+            "--emit=metadata".into(),
+            "--out-dir=target/debug/build/demo-abc".into(),
+        ];
+        assert_eq!(extract_build_script_binary_path(&no_link, dir.path()), None);
+
+        let no_bin: Vec<String> = vec![
+            "--crate-name=build_script_custom".into(),
+            "--crate-type=lib".into(),
+            "--emit=link".into(),
+            "--out-dir=target/debug/build/demo-abc".into(),
+        ];
+        assert_eq!(extract_build_script_binary_path(&no_bin, dir.path()), None);
+
+        // Already-stubbed binary rejected.
+        fs::write(
+            &bin_no_extra,
+            format!("#!/usr/bin/shardc-exec-stub\n{}\n", crate::stub::BUILD_SCRIPT_STUB_HEADER),
+        )
+        .unwrap();
+        assert_eq!(
+            extract_build_script_binary_path(&args_no_extra, dir.path()),
+            None
+        );
     }
 }

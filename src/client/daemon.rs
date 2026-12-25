@@ -996,6 +996,28 @@ pub enum DaemonRequest {
         hint_key: String,
         hint: crate::client::build_script_hints::BuildScriptHintRecord,
     },
+    LookupBuildScriptHint {
+        hint_key: String,
+    },
+    PoisonBuildScriptHint {
+        hint_key: String,
+    },
+    StartSpeculativeBuildScript {
+        build_id: String,
+        canonical_out_dir: PathBuf,
+        hint_key: String,
+        predicted_canonical_directives: Vec<String>,
+        req: crate::client::build_script_speculative::InternalRunObservedRequest,
+    },
+    LookupSpeculativeBuildScript {
+        canonical_out_dir: PathBuf,
+    },
+    WaitSpeculativeBuildScript {
+        canonical_out_dir: PathBuf,
+    },
+    WaitSpeculativeBuildScriptDep {
+        dep_paths: Vec<PathBuf>,
+    },
     HoldBuildLease {
         build_id: String,
     },
@@ -1344,6 +1366,15 @@ pub enum DaemonResponse {
     BuildScriptPublished {
         local_stored: bool,
         remote_stored: bool,
+    },
+    BuildScriptHintLookup {
+        hint: Option<crate::client::build_script_hints::BuildScriptHintRecord>,
+    },
+    SpeculativeBuildScriptLookup {
+        active: bool,
+    },
+    SpeculativeBuildScriptWait {
+        outcome: Option<crate::client::build_script_speculative::SpeculativeJobOutcome>,
     },
     MissingCasBlobs {
         missing_digests: Vec<String>,
@@ -9476,6 +9507,120 @@ async fn handle_connection_with_guard(
                     Err(err) => {
                         tracing::debug!(error = %err, "put_build_script_hint task failed");
                     }
+                }
+            }
+            write_json_frame(&mut write_half, &DaemonResponse::Ack).await?;
+        }
+
+        DaemonRequest::LookupBuildScriptHint { hint_key } => {
+            let hint = match state.local_ac.clone() {
+                None => None,
+                Some(local_ac) => {
+                    match tokio::task::spawn_blocking(move || {
+                        local_ac.get_build_script_hint(&hint_key)
+                    })
+                    .await
+                    {
+                        Ok(Ok(hint)) => hint,
+                        Ok(Err(err)) => {
+                            tracing::debug!(error = %err, "get_build_script_hint failed");
+                            None
+                        }
+                        Err(err) => {
+                            tracing::debug!(error = %err, "get_build_script_hint task failed");
+                            None
+                        }
+                    }
+                }
+            };
+            write_json_frame(&mut write_half, &DaemonResponse::BuildScriptHintLookup { hint })
+                .await?;
+        }
+
+        DaemonRequest::PoisonBuildScriptHint { hint_key } => {
+            if let Some(local_ac) = state.local_ac.clone() {
+                match tokio::task::spawn_blocking(move || {
+                    local_ac.poison_build_script_hint(&hint_key)
+                })
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        tracing::debug!(error = %err, "poison_build_script_hint failed");
+                    }
+                    Err(err) => {
+                        tracing::debug!(error = %err, "poison_build_script_hint task failed");
+                    }
+                }
+            }
+            write_json_frame(&mut write_half, &DaemonResponse::Ack).await?;
+        }
+
+        DaemonRequest::StartSpeculativeBuildScript {
+            build_id,
+            canonical_out_dir,
+            hint_key,
+            predicted_canonical_directives,
+            req,
+        } => {
+            let Some(helper_exe) = state
+                .runtime_meta
+                .exe_path
+                .clone()
+                .or_else(|| std::env::current_exe().ok())
+            else {
+                write_json_frame(
+                    &mut write_half,
+                    &DaemonResponse::Error {
+                        message: "unable to resolve shardc executable path".to_string(),
+                    },
+                )
+                .await?;
+                return Ok(());
+            };
+            let resp = match state.speculative_bs.start_job(
+                build_id,
+                canonical_out_dir,
+                hint_key,
+                predicted_canonical_directives,
+                helper_exe,
+                req,
+                state.local_ac.clone(),
+            ) {
+                Ok(()) => DaemonResponse::Ack,
+                Err(err) => DaemonResponse::Error {
+                    message: format!("StartSpeculativeBuildScript failed: {err:#}"),
+                },
+            };
+            write_json_frame(&mut write_half, &resp).await?;
+        }
+
+        DaemonRequest::LookupSpeculativeBuildScript { canonical_out_dir } => {
+            let active = state.speculative_bs.has_active_job(&canonical_out_dir);
+            write_json_frame(
+                &mut write_half,
+                &DaemonResponse::SpeculativeBuildScriptLookup { active },
+            )
+            .await?;
+        }
+
+        DaemonRequest::WaitSpeculativeBuildScript { canonical_out_dir } => {
+            let outcome = tokio::select! {
+                outcome = state.speculative_bs.wait_for_out_dir(&canonical_out_dir) => outcome,
+                _ = wait_for_uds_eof(&mut read_half) => return Ok(()),
+            };
+            write_json_frame(
+                &mut write_half,
+                &DaemonResponse::SpeculativeBuildScriptWait { outcome },
+            )
+            .await?;
+        }
+
+        DaemonRequest::WaitSpeculativeBuildScriptDep { dep_paths } => {
+            for dep_path in dep_paths {
+                tokio::select! {
+                    _ = state.speculative_bs.wait_for_dep_prefix(&dep_path) => {}
+                    _ = wait_for_uds_eof(&mut read_half) => return Ok(()),
                 }
             }
             write_json_frame(&mut write_half, &DaemonResponse::Ack).await?;
@@ -20843,6 +20988,98 @@ impl DaemonClient {
     ) -> anyhow::Result<()> {
         match self
             .send_local_bs_request(&DaemonRequest::RecordBuildScriptHint { hint_key, hint })
+            .await?
+        {
+            DaemonResponse::Ack => Ok(()),
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
+    pub async fn lookup_build_script_hint(
+        &self,
+        hint_key: String,
+    ) -> anyhow::Result<Option<crate::client::build_script_hints::BuildScriptHintRecord>> {
+        match self
+            .send_request(&DaemonRequest::LookupBuildScriptHint { hint_key })
+            .await?
+        {
+            DaemonResponse::BuildScriptHintLookup { hint } => Ok(hint),
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
+    pub async fn poison_build_script_hint(&self, hint_key: String) -> anyhow::Result<()> {
+        match self
+            .send_request(&DaemonRequest::PoisonBuildScriptHint { hint_key })
+            .await?
+        {
+            DaemonResponse::Ack => Ok(()),
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
+    pub async fn start_speculative_build_script(
+        &self,
+        build_id: String,
+        canonical_out_dir: PathBuf,
+        hint_key: String,
+        predicted_canonical_directives: Vec<String>,
+        req: crate::client::build_script_speculative::InternalRunObservedRequest,
+    ) -> anyhow::Result<()> {
+        match self
+            .send_request(&DaemonRequest::StartSpeculativeBuildScript {
+                build_id,
+                canonical_out_dir,
+                hint_key,
+                predicted_canonical_directives,
+                req,
+            })
+            .await?
+        {
+            DaemonResponse::Ack => Ok(()),
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
+    pub async fn lookup_speculative_build_script(
+        &self,
+        canonical_out_dir: PathBuf,
+    ) -> anyhow::Result<bool> {
+        match self
+            .send_request(&DaemonRequest::LookupSpeculativeBuildScript { canonical_out_dir })
+            .await?
+        {
+            DaemonResponse::SpeculativeBuildScriptLookup { active } => Ok(active),
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
+    pub async fn wait_speculative_build_script(
+        &self,
+        canonical_out_dir: PathBuf,
+    ) -> anyhow::Result<Option<crate::client::build_script_speculative::SpeculativeJobOutcome>>
+    {
+        match self
+            .send_request(&DaemonRequest::WaitSpeculativeBuildScript { canonical_out_dir })
+            .await?
+        {
+            DaemonResponse::SpeculativeBuildScriptWait { outcome } => Ok(outcome),
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
+    pub async fn wait_speculative_build_script_dep(
+        &self,
+        dep_paths: Vec<PathBuf>,
+    ) -> anyhow::Result<()> {
+        match self
+            .send_request(&DaemonRequest::WaitSpeculativeBuildScriptDep { dep_paths })
             .await?
         {
             DaemonResponse::Ack => Ok(()),
@@ -55690,6 +55927,210 @@ esac
         assert!(!pkg_dir.join("output").exists());
         assert!(!pkg_dir.join("root-output").exists());
         assert!(!pkg_dir.join("invoked.timestamp").exists());
+
+        uds_task.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daemon_speculative_build_script_rpcs_roundtrip_hint_lookup_poison_and_dep_wait() {
+        use crate::client::build_script_hints::BuildScriptHintRecord;
+        use crate::client::build_script_speculative::{
+            InternalRunObservedRequest, InternalRunObservedResponse, SpeculativeJobOutcome,
+        };
+        use crate::platform::canonicalize_clean;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = make_daemon_state_for_test(dir.path());
+        let sock_path = dir.path().join("daemon.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let srv = Arc::clone(&state);
+        let uds_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let s = Arc::clone(&srv);
+                tokio::spawn(async move {
+                    let _ = handle_connection_with_guard(s, stream, None).await;
+                });
+            }
+        });
+
+        let client = DaemonClient::for_socket(&sock_path);
+
+        // 1. Hint lookup miss, record, lookup hit, poison, and lookup poisoned.
+        let hint_key = "spec-rpc-hint-01".to_string();
+        assert_eq!(
+            client.lookup_build_script_hint(hint_key.clone()).await.unwrap(),
+            None
+        );
+
+        let hint = BuildScriptHintRecord {
+            canonical_directives: vec!["cargo:rustc-cfg=speculative".to_string()],
+            observed_duration_ms: 42,
+            has_rs_files_in_out_dir: false,
+            poisoned: false,
+        };
+        client
+            .record_build_script_hint(hint_key.clone(), hint.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            client.lookup_build_script_hint(hint_key.clone()).await.unwrap(),
+            Some(hint)
+        );
+
+        client.poison_build_script_hint(hint_key.clone()).await.unwrap();
+        let poisoned = client
+            .lookup_build_script_hint(hint_key)
+            .await
+            .unwrap()
+            .expect("poisoned hint must remain readable");
+        assert!(poisoned.poisoned);
+
+        let missing_poison_key = "spec-rpc-hint-missing-poison".to_string();
+        client
+            .poison_build_script_hint(missing_poison_key.clone())
+            .await
+            .unwrap();
+        let tombstone = client
+            .lookup_build_script_hint(missing_poison_key)
+            .await
+            .unwrap()
+            .expect("poisoning missing hint should write tombstone");
+        assert!(tombstone.poisoned);
+
+        // 2. Lookup/Wait/DepWait for speculative job over UDS.
+        let pkg_dir = dir.path().join("target/debug/build/foo-spec");
+        let out_dir = pkg_dir.join("out");
+        let other_out_dir = dir.path().join("target/debug/build/other-spec/out");
+        let tmp_parent = dir.path().join("tmp");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        std::fs::create_dir_all(&other_out_dir).unwrap();
+        std::fs::create_dir_all(&tmp_parent).unwrap();
+
+        let canon_out = canonicalize_clean(&out_dir).unwrap();
+        let canon_other = canonicalize_clean(&other_out_dir).unwrap();
+
+        assert!(!client
+            .lookup_speculative_build_script(canon_out.clone())
+            .await
+            .unwrap());
+        assert_eq!(
+            client
+                .wait_speculative_build_script(canon_out.clone())
+                .await
+                .unwrap(),
+            None
+        );
+
+        let ready_file = dir.path().join("spec-helper.ready");
+        let gate_file = dir.path().join("spec-helper.go");
+        let resp_template = InternalRunObservedResponse {
+            exit_code: 0,
+            stdout: b"cargo:rustc-cfg=speculative\n".to_vec(),
+            stderr: Vec::new(),
+            duration_ms: 15,
+            has_rs_files_in_out_dir: false,
+            observer_error: None,
+        };
+        let resp_json = serde_json::to_string(&resp_template).unwrap();
+        let resp_template_path = dir.path().join("resp-template.json");
+        std::fs::write(&resp_template_path, &resp_json).unwrap();
+
+        let helper = dir.path().join("mock-spec-helper.sh");
+        std::fs::write(
+            &helper,
+            format!(
+                "#!/bin/sh\ntouch \"{}\"\nwhile [ ! -f \"{}\" ]; do sleep 0.01; done\ncp \"{}\" \"$3\"\n",
+                ready_file.display(),
+                gate_file.display(),
+                resp_template_path.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&helper).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&helper, perms).unwrap();
+
+        let req = InternalRunObservedRequest {
+            manifest_dir: dir.path().to_path_buf(),
+            out_dir: out_dir.clone(),
+            private_tmp_parent: tmp_parent,
+            real_binary_path: PathBuf::from("/bin/true"),
+            rustc_sysroot: None,
+            cargo_host_target_lib_dirs: Vec::new(),
+            relocatable_dep_roots: Vec::new(),
+            shardc_readonly_paths: Vec::new(),
+            shardc_rw_dirs: Vec::new(),
+            shardc_staging_dir: None,
+            daemon_socket_path: None,
+            daemon_socket_parent_dir: None,
+            outer_path_entries: Vec::new(),
+            allow_tier2: false,
+            private_jobserver_tokens: 4,
+            program: PathBuf::from("/bin/true"),
+            args: Vec::new(),
+            current_dir: dir.path().to_path_buf(),
+            env: Vec::new(),
+        };
+
+        state
+            .speculative_bs
+            .start_job(
+                "b-spec-1".to_string(),
+                canon_out.clone(),
+                "hk-spec-1".to_string(),
+                vec!["cargo:rustc-cfg=speculative".to_string()],
+                helper,
+                req,
+                state.local_ac.clone(),
+            )
+            .unwrap();
+
+        let ready_deadline = Instant::now() + Duration::from_secs(5);
+        while !ready_file.exists() {
+            assert!(
+                Instant::now() < ready_deadline,
+                "mock speculative helper did not start in time"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        assert!(client
+            .lookup_speculative_build_script(canon_out.clone())
+            .await
+            .unwrap());
+        assert!(!client
+            .lookup_speculative_build_script(canon_other.clone())
+            .await
+            .unwrap());
+
+        let dep_wait_client = DaemonClient::for_socket(&sock_path);
+        let dep_path = out_dir.join("include/generated.h");
+        let (dep_res, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                dep_wait_client.wait_speculative_build_script_dep(vec![dep_path]),
+                async {
+                    tokio::task::yield_now().await;
+                    std::fs::write(&gate_file, b"go").unwrap();
+                }
+            )
+        })
+        .await
+        .expect("WaitSpeculativeBuildScriptDep must complete after helper finishes");
+        dep_res.unwrap();
+
+        let outcome = client
+            .wait_speculative_build_script(canon_out)
+            .await
+            .unwrap();
+        assert_eq!(outcome, Some(SpeculativeJobOutcome::VerifiedOk));
+        assert_eq!(
+            client.wait_speculative_build_script(canon_other).await.unwrap(),
+            None
+        );
 
         uds_task.abort();
     }

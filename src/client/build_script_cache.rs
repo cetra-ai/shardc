@@ -5455,6 +5455,27 @@ fn has_non_utf8_watched_env(watched: &[String], raw_env: &[(OsString, OsString)]
     })
 }
 
+#[cfg(any(
+    test,
+    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
+fn collect_dep_env_paths(raw_env: &[(OsString, OsString)]) -> Vec<PathBuf> {
+    let mut seen = HashSet::new();
+    let mut paths = Vec::new();
+    for (k, v) in raw_env {
+        if k.to_str().is_some_and(|s| s.starts_with("DEP_"))
+            && !v.is_empty()
+            && Path::new(v).is_absolute()
+        {
+            let path = PathBuf::from(v);
+            if seen.insert(path.clone()) {
+                paths.push(path);
+            }
+        }
+    }
+    paths
+}
+
 #[cfg(unix)]
 pub fn run_build_script_trampoline_cli<F>(
     stub_path: &Path,
@@ -5496,6 +5517,38 @@ where
         };
 
         let raw_env: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+        let mut load_config = Some(load_config);
+        let mut loaded_config: Option<anyhow::Result<crate::config::Config>> = None;
+
+        if std::env::var_os("SHARDC_BUILD_ID").is_some_and(|v| !v.is_empty()) {
+            let dep_paths = collect_dep_env_paths(&raw_env);
+            if !dep_paths.is_empty() {
+                let cfg_res = loaded_config.get_or_insert_with(|| {
+                    load_config.take().expect("load_config called once")()
+                });
+                if let Ok(cfg) = cfg_res
+                    && let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                {
+                    if let Ok(dc) = rt.block_on(
+                        crate::client::daemon::DaemonClient::connect_existing_readonly(cfg),
+                    ) {
+                        let _ = rt.block_on(dc.wait_speculative_build_script_dep(dep_paths));
+                    }
+                    drop(rt);
+                }
+            }
+        }
+
+        if meta.barrier_only {
+            return crate::client::exec_stub::exec_replacing_process(
+                &real_binary_path,
+                invoked_path,
+                user_args,
+            );
+        }
+
         let ld_preload_nonempty = std::env::var_os("LD_PRELOAD").is_some_and(|v| !v.is_empty());
         let ld_audit_nonempty = std::env::var_os("LD_AUDIT").is_some_and(|v| !v.is_empty());
 
@@ -5555,7 +5608,9 @@ where
             );
         };
 
-        let config = match load_config() {
+        let config = match loaded_config
+            .unwrap_or_else(|| load_config.take().expect("load_config called once")())
+        {
             Ok(cfg) => cfg,
             Err(err) => {
                 tracing::debug!(
@@ -5737,6 +5792,7 @@ mod tests {
 
     fn sample_stub_meta(crate_name: &str, compile_digest: &str) -> BuildScriptStubMetadata {
         BuildScriptStubMetadata {
+            barrier_only: false,
             real_sibling_filename: "build_script_build-abc123.shardc-real".to_string(),
             original_real_abs_path: "/tmp/target/debug/build/demo-abc123/build_script_build-abc123.shardc-real".to_string(),
             real_binary_digest: "11".repeat(32),
@@ -12013,5 +12069,45 @@ fn main() {
         .unwrap();
         assert_eq!(code_err, 0);
         assert!(backend.recorded_hints.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn collect_dep_env_paths_extracts_absolute_dep_vars_only() {
+        let raw_env = vec![
+            (
+                OsString::from("DEP_FOO_INCLUDE"),
+                OsString::from("/tmp/target/debug/build/foo-123/out/include"),
+            ),
+            (
+                OsString::from("DEP_FOO_ROOT"),
+                OsString::from("/tmp/target/debug/build/foo-123/out"),
+            ),
+            // Duplicate path should be deduplicated.
+            (
+                OsString::from("DEP_FOO_DUP"),
+                OsString::from("/tmp/target/debug/build/foo-123/out/include"),
+            ),
+            // Non-path or relative values must be ignored.
+            (OsString::from("DEP_FOO_VERSION"), OsString::from("1.2.3")),
+            (OsString::from("DEP_FOO_REL"), OsString::from("relative/path")),
+            (OsString::from("DEP_FOO_EMPTY"), OsString::from("")),
+            // Non-DEP_ env vars with absolute paths must be ignored.
+            (
+                OsString::from("OUT_DIR"),
+                OsString::from("/tmp/target/debug/build/bar-456/out"),
+            ),
+            (
+                OsString::from("CARGO_MANIFEST_DIR"),
+                OsString::from("/tmp/crate"),
+            ),
+        ];
+
+        assert_eq!(
+            collect_dep_env_paths(&raw_env),
+            vec![
+                PathBuf::from("/tmp/target/debug/build/foo-123/out/include"),
+                PathBuf::from("/tmp/target/debug/build/foo-123/out"),
+            ]
+        );
     }
 }
