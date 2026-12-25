@@ -372,7 +372,7 @@ PYEOF
 "$SHARDC_THIN_LINK" -j 4 --stats --manifest "$WORKDIR/manifest.json" 2>"$WORKDIR/stats.stderr"
 cat "$WORKDIR/stats.stderr"
 
-for key in scan_ms= resolve_ms= summary_ms= analyze_ms= emit_ms=; do
+for key in scan_ms= resolve_ms= summary_ms= analyze_ms= dead_ms= import_ms= post_ms= emit_ms=; do
   if ! grep -q "$key" "$WORKDIR/stats.stderr"; then
     echo "error: --stats output missing '$key'" >&2
     exit 1
