@@ -3,6 +3,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -640,6 +641,126 @@ pub(crate) fn materialize_remote_outputs_with_cas_pins(
     .map(|(out, _)| out)
 }
 
+const PARALLEL_MATERIALIZE_MIN_ENTRIES: usize = 8;
+const PARALLEL_MATERIALIZE_MAX_WORKERS: usize = 16;
+
+fn materialize_real_entry(
+    data: &[u8],
+    dest: &Path,
+    digest: &str,
+    size_bytes: u64,
+    is_executable: bool,
+) -> Result<MaterializedOutputInfo, MaterializeError> {
+    let dest_parent = dest
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("output path {} has no parent", dest.display()))?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dest_parent)
+        .map_err(|e| MaterializeError::Other(e.into()))?;
+    tmp.write_all(data)
+        .map_err(|e| MaterializeError::Other(e.into()))?;
+    tmp.as_file()
+        .flush()
+        .map_err(|e| MaterializeError::Other(e.into()))?;
+    let mode = if is_executable { 0o755 } else { 0o644 };
+    crate::platform::set_file_unix_mode(tmp.as_file(), mode)
+        .map_err(|e| MaterializeError::Other(e.into()))?;
+    let tmp_path = tmp.into_temp_path();
+    let mutated_by_postprocess =
+        maybe_codesign_staged_macho(&tmp_path, is_executable).map_err(MaterializeError::Other)?;
+    tmp_path
+        .persist(dest)
+        .map_err(|e| MaterializeError::Other(e.error.into()))?;
+    Ok(MaterializedOutputInfo {
+        dest_path: dest.to_path_buf(),
+        digest: digest.to_string(),
+        size_bytes,
+        is_executable,
+        mutated_by_postprocess,
+    })
+}
+
+fn materialize_cas_pinned_staged_entry(
+    src_path: &Path,
+    dest: &Path,
+    digest: &str,
+    size_bytes: u64,
+    is_executable: bool,
+) -> Result<MaterializedOutputInfo, MaterializeError> {
+    let mutated_by_postprocess = crate::client::materialize::reflink_or_copy_to_dest_atomic(
+        src_path,
+        dest,
+        is_executable,
+        None,
+    )
+    .map_err(MaterializeError::Other)?;
+    Ok(MaterializedOutputInfo {
+        dest_path: dest.to_path_buf(),
+        digest: digest.to_string(),
+        size_bytes,
+        is_executable,
+        mutated_by_postprocess,
+    })
+}
+
+fn materialize_non_pinned_staged_entry(
+    src_path: &Path,
+    dest: &Path,
+    digest: &str,
+    size_bytes: u64,
+    is_executable: bool,
+    staged_digest_uses: &mut HashMap<&str, usize>,
+) -> Result<MaterializedOutputInfo, MaterializeError> {
+    let rem = staged_digest_uses
+        .get_mut(digest)
+        .ok_or_else(|| anyhow::anyhow!("missing staged digest count for {digest}"))?;
+    let mutated_by_postprocess = if *rem > 1 {
+        *rem -= 1;
+        copy_staged_to_dest_atomic(src_path, dest, is_executable, false)
+            .map_err(MaterializeError::Other)?
+    } else {
+        let mode = if is_executable { 0o755 } else { 0o644 };
+        crate::platform::set_unix_mode(src_path, mode)
+            .map_err(|e| MaterializeError::Other(e.into()))?;
+        let mut mutated = maybe_codesign_staged_macho(src_path, is_executable)
+            .map_err(MaterializeError::Other)?;
+        match fs::rename(src_path, dest) {
+            Ok(()) => {}
+            Err(e) if crate::platform::is_cross_device_link_error(&e) => {
+                mutated |= copy_staged_to_dest_atomic(src_path, dest, is_executable, true)
+                    .map_err(MaterializeError::Other)?;
+            }
+            Err(e) => return Err(MaterializeError::Other(e.into())),
+        }
+        mutated
+    };
+    Ok(MaterializedOutputInfo {
+        dest_path: dest.to_path_buf(),
+        digest: digest.to_string(),
+        size_bytes,
+        is_executable,
+        mutated_by_postprocess,
+    })
+}
+
+fn materialize_exec_stub_entry(
+    dest: &Path,
+    meta: &ExecStubMetadata,
+    exec_stub_target: Option<ExecStubTarget<'_>>,
+) -> Result<(), MaterializeError> {
+    let target = exec_stub_target.expect("ExecStub content requires exec_stub_target");
+    match target {
+        ExecStubTarget::UnixShebang { shebang, .. } => {
+            write_exec_stub_atomic(dest, shebang, meta).map_err(MaterializeError::Other)
+        }
+        ExecStubTarget::WindowsPe {
+            trampoline,
+            target_hint,
+            ..
+        } => write_pe_exec_stub_atomic(dest, trampoline, meta, target_hint)
+            .map_err(MaterializeError::Other),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn materialize_remote_outputs_with_cas_pins_inner(
     result: &ActionResult,
@@ -872,8 +993,12 @@ fn materialize_remote_outputs_with_cas_pins_inner(
         }
     }
 
-    let mut materialized_outputs: Vec<MaterializedOutputInfo> = Vec::with_capacity(staged.len());
-    for entry in &staged {
+    let mut active_entries: Vec<(usize, PathBuf)> = Vec::with_capacity(staged.len());
+    let mut seen_dests: HashSet<PathBuf> = HashSet::with_capacity(staged.len());
+    let mut has_duplicate_dest = false;
+    let mut parallel_eligible_count: usize = 0;
+
+    for (idx, entry) in staged.iter().enumerate() {
         if skip_tainted_rlib_rmeta_overwrite
             && matches!(entry.kind, ArtifactKind::Rlib | ArtifactKind::Rmeta)
         {
@@ -885,112 +1010,203 @@ fn materialize_remote_outputs_with_cas_pins_inner(
         {
             continue;
         }
+        if matches!(
+            entry.content,
+            StagedContent::Omitted | StagedContent::AlreadyOnDisk
+        ) {
+            continue;
+        }
         let dest = mapping.emit_root.join(&entry.rel_path);
-        match &entry.content {
-            StagedContent::Omitted | StagedContent::AlreadyOnDisk => continue,
-            StagedContent::Stub(meta) => {
-                write_stub_atomic(&dest, meta).map_err(MaterializeError::Other)?;
-            }
-            StagedContent::ExecStub(meta) => {
-                let target = exec_stub_target
-                    .expect("ExecStub content requires exec_stub_target");
-                match target {
-                    ExecStubTarget::UnixShebang { shebang, .. } => {
-                        write_exec_stub_atomic(&dest, shebang, meta)
-                            .map_err(MaterializeError::Other)?;
-                    }
-                    ExecStubTarget::WindowsPe {
-                        trampoline,
-                        target_hint,
-                        ..
-                    } => {
-                        write_pe_exec_stub_atomic(&dest, trampoline, meta, target_hint)
-                            .map_err(MaterializeError::Other)?;
-                    }
+        if !seen_dests.insert(lexical_normalize(&dest)) {
+            has_duplicate_dest = true;
+        }
+        let is_parallel_eligible = match &entry.content {
+            StagedContent::Real { .. } => true,
+            StagedContent::StagedFile { .. } => cas_pinned_digests.contains(entry.digest),
+            StagedContent::Stub(_)
+            | StagedContent::ExecStub(_)
+            | StagedContent::Omitted
+            | StagedContent::AlreadyOnDisk => false,
+        };
+        if is_parallel_eligible {
+            parallel_eligible_count += 1;
+        }
+        active_entries.push((idx, dest));
+    }
+
+    let mut materialized_outputs: Vec<MaterializedOutputInfo> = Vec::with_capacity(staged.len());
+    if parallel_eligible_count < PARALLEL_MATERIALIZE_MIN_ENTRIES || has_duplicate_dest {
+        for (idx, dest) in active_entries {
+            let entry = &staged[idx];
+            match &entry.content {
+                StagedContent::Omitted | StagedContent::AlreadyOnDisk => {}
+                StagedContent::Stub(meta) => {
+                    write_stub_atomic(&dest, meta).map_err(MaterializeError::Other)?;
+                }
+                StagedContent::ExecStub(meta) => {
+                    materialize_exec_stub_entry(&dest, meta, exec_stub_target)?;
+                }
+                StagedContent::Real {
+                    data,
+                    is_executable,
+                } => {
+                    let dest_parent = dest.parent().ok_or_else(|| {
+                        anyhow::anyhow!("output path {} has no parent", dest.display())
+                    })?;
+                    fs::create_dir_all(dest_parent)
+                        .map_err(|e| MaterializeError::Other(e.into()))?;
+                    materialized_outputs.push(materialize_real_entry(
+                        data,
+                        &dest,
+                        entry.digest,
+                        entry.size_bytes,
+                        *is_executable,
+                    )?);
+                }
+                StagedContent::StagedFile {
+                    path,
+                    is_executable,
+                } => {
+                    let dest_parent = dest.parent().ok_or_else(|| {
+                        anyhow::anyhow!("output path {} has no parent", dest.display())
+                    })?;
+                    fs::create_dir_all(dest_parent)
+                        .map_err(|e| MaterializeError::Other(e.into()))?;
+                    let info = if cas_pinned_digests.contains(entry.digest) {
+                        materialize_cas_pinned_staged_entry(
+                            path,
+                            &dest,
+                            entry.digest,
+                            entry.size_bytes,
+                            *is_executable,
+                        )?
+                    } else {
+                        materialize_non_pinned_staged_entry(
+                            path,
+                            &dest,
+                            entry.digest,
+                            entry.size_bytes,
+                            *is_executable,
+                            &mut staged_digest_uses,
+                        )?
+                    };
+                    materialized_outputs.push(info);
                 }
             }
-            StagedContent::Real {
-                data,
-                is_executable,
-            } => {
+        }
+    } else {
+        let mut seen_parents: HashSet<PathBuf> = HashSet::new();
+        for (idx, dest) in &active_entries {
+            if matches!(
+                staged[*idx].content,
+                StagedContent::Real { .. } | StagedContent::StagedFile { .. }
+            ) {
                 let dest_parent = dest.parent().ok_or_else(|| {
                     anyhow::anyhow!("output path {} has no parent", dest.display())
                 })?;
-                fs::create_dir_all(dest_parent).map_err(|e| MaterializeError::Other(e.into()))?;
-
-                let mut tmp = tempfile::NamedTempFile::new_in(dest_parent)
-                    .map_err(|e| MaterializeError::Other(e.into()))?;
-                tmp.write_all(data)
-                    .map_err(|e| MaterializeError::Other(e.into()))?;
-                tmp.as_file()
-                    .flush()
-                    .map_err(|e| MaterializeError::Other(e.into()))?;
-                let mode = if *is_executable { 0o755 } else { 0o644 };
-                crate::platform::set_file_unix_mode(tmp.as_file(), mode)
-                    .map_err(|e| MaterializeError::Other(e.into()))?;
-                let tmp_path = tmp.into_temp_path();
-                let mutated_by_postprocess = maybe_codesign_staged_macho(&tmp_path, *is_executable)
-                    .map_err(MaterializeError::Other)?;
-                tmp_path
-                    .persist(&dest)
-                    .map_err(|e| MaterializeError::Other(e.error.into()))?;
-                materialized_outputs.push(MaterializedOutputInfo {
-                    dest_path: dest,
-                    digest: entry.digest.to_string(),
-                    size_bytes: entry.size_bytes,
-                    is_executable: *is_executable,
-                    mutated_by_postprocess,
-                });
+                if seen_parents.insert(dest_parent.to_path_buf()) {
+                    fs::create_dir_all(dest_parent)
+                        .map_err(|e| MaterializeError::Other(e.into()))?;
+                }
             }
-            StagedContent::StagedFile {
-                path,
-                is_executable,
-            } => {
-                let dest_parent = dest.parent().ok_or_else(|| {
-                    anyhow::anyhow!("output path {} has no parent", dest.display())
-                })?;
-                fs::create_dir_all(dest_parent).map_err(|e| MaterializeError::Other(e.into()))?;
-                let mutated_by_postprocess = if cas_pinned_digests.contains(entry.digest) {
-                    crate::client::materialize::reflink_or_copy_to_dest_atomic(
+        }
+
+        let slots: Vec<std::sync::Mutex<Option<Result<MaterializedOutputInfo, MaterializeError>>>> =
+            (0..staged.len())
+                .map(|_| std::sync::Mutex::new(None))
+                .collect();
+        let mut parallel_jobs: Vec<(usize, PathBuf)> = Vec::with_capacity(parallel_eligible_count);
+
+        for (idx, dest) in active_entries {
+            let entry = &staged[idx];
+            match &entry.content {
+                StagedContent::Omitted | StagedContent::AlreadyOnDisk => {}
+                StagedContent::Stub(meta) => {
+                    write_stub_atomic(&dest, meta).map_err(MaterializeError::Other)?;
+                }
+                StagedContent::ExecStub(meta) => {
+                    materialize_exec_stub_entry(&dest, meta, exec_stub_target)?;
+                }
+                StagedContent::StagedFile {
+                    path,
+                    is_executable,
+                } if !cas_pinned_digests.contains(entry.digest) => {
+                    let info = materialize_non_pinned_staged_entry(
                         path,
                         &dest,
+                        entry.digest,
+                        entry.size_bytes,
                         *is_executable,
-                        None,
-                    )
-                    .map_err(MaterializeError::Other)?
-                } else {
-                    let rem = staged_digest_uses.get_mut(entry.digest).ok_or_else(|| {
-                        anyhow::anyhow!("missing staged digest count for {}", entry.digest)
-                    })?;
-                    if *rem > 1 {
-                        *rem -= 1;
-                        copy_staged_to_dest_atomic(path, &dest, *is_executable, false)
-                            .map_err(MaterializeError::Other)?
-                    } else {
-                        let mode = if *is_executable { 0o755 } else { 0o644 };
-                        crate::platform::set_unix_mode(path, mode)
-                            .map_err(|e| MaterializeError::Other(e.into()))?;
-                        let mut mutated = maybe_codesign_staged_macho(path, *is_executable)
-                            .map_err(MaterializeError::Other)?;
-                        match fs::rename(path, &dest) {
-                            Ok(()) => {}
-                            Err(e) if crate::platform::is_cross_device_link_error(&e) => {
-                                mutated |=
-                                    copy_staged_to_dest_atomic(path, &dest, *is_executable, true)
-                                        .map_err(MaterializeError::Other)?;
-                            }
-                            Err(e) => return Err(MaterializeError::Other(e.into())),
-                        }
-                        mutated
+                        &mut staged_digest_uses,
+                    )?;
+                    *slots[idx].lock().expect("materialization slot mutex poisoned") =
+                        Some(Ok(info));
+                }
+                StagedContent::Real { .. } | StagedContent::StagedFile { .. } => {
+                    parallel_jobs.push((idx, dest));
+                }
+            }
+        }
+
+        let worker_count = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, PARALLEL_MATERIALIZE_MAX_WORKERS)
+            .min(parallel_jobs.len());
+        let next = AtomicUsize::new(0);
+        let abort = AtomicBool::new(false);
+
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                scope.spawn(|| loop {
+                    if abort.load(Ordering::Acquire) {
+                        break;
                     }
-                };
-                materialized_outputs.push(MaterializedOutputInfo {
-                    dest_path: dest,
-                    digest: entry.digest.to_string(),
-                    size_bytes: entry.size_bytes,
-                    is_executable: *is_executable,
-                    mutated_by_postprocess,
+                    let pos = next.fetch_add(1, Ordering::Relaxed);
+                    if pos >= parallel_jobs.len() {
+                        break;
+                    }
+                    let (idx, ref dest) = parallel_jobs[pos];
+                    let entry = &staged[idx];
+                    let res = match &entry.content {
+                        StagedContent::Real {
+                            data,
+                            is_executable,
+                        } => materialize_real_entry(
+                            data,
+                            dest,
+                            entry.digest,
+                            entry.size_bytes,
+                            *is_executable,
+                        ),
+                        StagedContent::StagedFile {
+                            path,
+                            is_executable,
+                        } => materialize_cas_pinned_staged_entry(
+                            path,
+                            dest,
+                            entry.digest,
+                            entry.size_bytes,
+                            *is_executable,
+                        ),
+                        _ => unreachable!("only Real and cas_pinned StagedFile enter parallel_jobs"),
+                    };
+                    if res.is_err() {
+                        abort.store(true, Ordering::Release);
+                    }
+                    *slots[idx].lock().expect("materialization slot mutex poisoned") = Some(res);
                 });
+            }
+        });
+
+        for slot in slots {
+            match slot
+                .into_inner()
+                .expect("materialization slot mutex poisoned")
+            {
+                None => {}
+                Some(Err(err)) => return Err(err),
+                Some(Ok(info)) => materialized_outputs.push(info),
             }
         }
     }
@@ -4503,6 +4719,325 @@ mod tests {
         assert_eq!(
             fs::symlink_metadata(&a_path).unwrap().modified().unwrap(),
             a_meta_before.modified().unwrap()
+        );
+    }
+
+    #[test]
+    fn materialize_remote_outputs_parallel_cas_pinned_and_real_preserves_order_and_modes() {
+        #[cfg(unix)]
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        struct ExpectedOutput {
+            rel_path: String,
+            bytes: Vec<u8>,
+            digest: String,
+            is_executable: bool,
+            #[cfg(unix)]
+            cas_src: Option<(PathBuf, u32, u64)>,
+        }
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let src_root = dir.path().join("src");
+        let emit_root = dir.path().join("emit");
+        let cas_dir = dir.path().join("cas");
+        let stage_dir = dir.path().join("stage");
+        let dag_store = DagStore::new(dir.path().join("dag"));
+        fs::create_dir_all(&src_root).unwrap();
+        fs::create_dir_all(&emit_root).unwrap();
+        fs::create_dir_all(&cas_dir).unwrap();
+        fs::create_dir_all(&stage_dir).unwrap();
+
+        struct Fixture {
+            cas_dir: PathBuf,
+            outputs: Vec<OutputFile>,
+            expected: Vec<ExpectedOutput>,
+            output_blobs: HashMap<String, Vec<u8>>,
+            staged_output_files: HashMap<String, PathBuf>,
+            cas_pinned_digests: HashSet<String>,
+        }
+
+        impl Fixture {
+            fn add_cas_pinned(&mut self, idx: usize, subdir: &str, is_executable: bool) {
+                let rel_path = format!("{subdir}/pinned_{idx}.dwo");
+                let bytes = format!("cas-pinned-payload-{idx}-exec-{is_executable}").into_bytes();
+                let digest = blake3::hash(&bytes).to_hex().to_string();
+                let src_path = self.cas_dir.join(format!("cas_{idx}.blob"));
+                fs::write(&src_path, &bytes).unwrap();
+                #[cfg(unix)]
+                let cas_src = {
+                    let expected_src_mode = if is_executable { 0o555 } else { 0o444 };
+                    fs::set_permissions(&src_path, fs::Permissions::from_mode(expected_src_mode))
+                        .unwrap();
+                    let src_ino = fs::symlink_metadata(&src_path).unwrap().ino();
+                    Some((src_path.clone(), expected_src_mode, src_ino))
+                };
+
+                self.cas_pinned_digests.insert(digest.clone());
+                self.staged_output_files.insert(digest.clone(), src_path);
+                self.outputs.push(OutputFile {
+                    rel_path: rel_path.clone(),
+                    digest: digest.clone(),
+                    size_bytes: bytes.len() as u64,
+                    is_executable,
+                });
+                self.expected.push(ExpectedOutput {
+                    rel_path,
+                    bytes,
+                    digest,
+                    is_executable,
+                    #[cfg(unix)]
+                    cas_src,
+                });
+            }
+
+            fn add_real(&mut self, rel_path: &str, bytes: Vec<u8>, is_executable: bool) {
+                let digest = blake3::hash(&bytes).to_hex().to_string();
+                self.output_blobs.insert(digest.clone(), bytes.clone());
+                self.outputs.push(OutputFile {
+                    rel_path: rel_path.to_string(),
+                    digest: digest.clone(),
+                    size_bytes: bytes.len() as u64,
+                    is_executable,
+                });
+                self.expected.push(ExpectedOutput {
+                    rel_path: rel_path.to_string(),
+                    bytes,
+                    digest,
+                    is_executable,
+                    #[cfg(unix)]
+                    cas_src: None,
+                });
+            }
+        }
+
+        let mut fx = Fixture {
+            cas_dir,
+            outputs: Vec::new(),
+            expected: Vec::new(),
+            output_blobs: HashMap::new(),
+            staged_output_files: HashMap::new(),
+            cas_pinned_digests: HashSet::new(),
+        };
+
+        // Interleave 12 cas_pinned StagedFiles (including executables), 3 Real blobs (including a `.d` file),
+        // and 1 non-cas_pinned StagedFile across two subdirectories (`sub_a` and `sub_b`).
+        for i in 0..4 {
+            fx.add_cas_pinned(i, "sub_a", i % 2 == 0);
+        }
+        fx.add_real("sub_a/inline_exec", b"#!/bin/sh\necho real\n".to_vec(), true);
+        for i in 4..8 {
+            fx.add_cas_pinned(i, "sub_b", i % 3 == 0);
+        }
+        fx.add_real(
+            "sub_b/unit.d",
+            b"sub_b/unit.d: src/lib.rs\n".to_vec(),
+            false,
+        );
+
+        let non_pinned_bytes = b"non-pinned-renamed-staging-payload".to_vec();
+        let non_pinned_digest = blake3::hash(&non_pinned_bytes).to_hex().to_string();
+        let non_pinned_stage_path = stage_dir.join("non_pinned.tmp");
+        fs::write(&non_pinned_stage_path, &non_pinned_bytes).unwrap();
+        fx.staged_output_files
+            .insert(non_pinned_digest.clone(), non_pinned_stage_path.clone());
+        fx.outputs.push(OutputFile {
+            rel_path: "sub_a/renamed_bin".to_string(),
+            digest: non_pinned_digest.clone(),
+            size_bytes: non_pinned_bytes.len() as u64,
+            is_executable: true,
+        });
+        fx.expected.push(ExpectedOutput {
+            rel_path: "sub_a/renamed_bin".to_string(),
+            bytes: non_pinned_bytes,
+            digest: non_pinned_digest,
+            is_executable: true,
+            #[cfg(unix)]
+            cas_src: None,
+        });
+
+        for i in 8..12 {
+            fx.add_cas_pinned(i, if i % 2 == 0 { "sub_a" } else { "sub_b" }, i == 10);
+        }
+        fx.add_real("sub_b/inline_data.rlib", b"inline-rlib-bytes".to_vec(), false);
+
+        let Fixture {
+            outputs,
+            expected,
+            output_blobs,
+            staged_output_files,
+            cas_pinned_digests,
+            ..
+        } = fx;
+
+        assert_eq!(outputs.len(), 16);
+
+        let result = ActionResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            outputs,
+            linked_glibc: None,
+            orig_compile_ms: 0,
+            orig_worker_speed_score: 0.0,
+            embeds_canonical_src_path: false,
+            embeds_canonical_out_path: false,
+        };
+        let mapping = PathMapping {
+            src_root: src_root.clone(),
+            out_dir_root: None,
+            emit_root: emit_root.clone(),
+            dep_dirs: Vec::new(),
+            native_dirs: Vec::new(),
+            canonical_manifest_dir: None,
+            canonical_ws_root: None,
+            ws_manifest_host_path: None,
+            clippy_conf_root: None,
+            synthetic_clippy_conf_dir: None,
+            emit_renames: Vec::new(),
+        };
+
+        let (out, materialized) = materialize_remote_outputs_with_cas_pins_inner(
+            &result,
+            &output_blobs,
+            &staged_output_files,
+            &cas_pinned_digests,
+            &HashSet::new(),
+            &mapping,
+            &HashMap::new(),
+            &dag_store,
+            &[],
+            None,
+            false,
+            false,
+            None,
+            false,
+            false,
+            false,
+            false,
+            &[],
+            None,
+            None,
+            None,
+        )
+        .unwrap_or_else(|e| panic!("parallel materialization failed: {}", describe_materialize_err(&e)));
+
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(materialized.len(), expected.len());
+        assert!(!non_pinned_stage_path.exists());
+
+        for (info, exp) in materialized.iter().zip(expected.iter()) {
+            assert_eq!(info.dest_path, emit_root.join(&exp.rel_path));
+            assert_eq!(info.digest, exp.digest);
+            assert_eq!(info.size_bytes, exp.bytes.len() as u64);
+            assert_eq!(info.is_executable, exp.is_executable);
+            assert_eq!(fs::read(&info.dest_path).unwrap(), exp.bytes);
+
+            #[cfg(unix)]
+            {
+                let dest_meta = fs::symlink_metadata(&info.dest_path).unwrap();
+                let expected_dest_mode = if exp.is_executable { 0o755 } else { 0o644 };
+                assert_eq!(dest_meta.permissions().mode() & 0o777, expected_dest_mode);
+                if let Some((ref cas_src, expected_src_mode, src_ino_before)) = exp.cas_src {
+                    let src_meta_after = fs::symlink_metadata(cas_src).unwrap();
+                    assert_eq!(src_meta_after.ino(), src_ino_before);
+                    assert_eq!(
+                        src_meta_after.permissions().mode() & 0o777,
+                        expected_src_mode
+                    );
+                    assert_ne!(dest_meta.ino(), src_ino_before);
+                }
+            }
+        }
+
+        // Duplicate destination paths (>= 8 eligible outputs) must safely fall back to
+        // sequential execution without racing.
+        let emit_root_dup = dir.path().join("emit_dup");
+        fs::create_dir_all(&emit_root_dup).unwrap();
+        let mut dup_outputs = Vec::new();
+        let mut dup_blobs = HashMap::new();
+        for i in 0..8 {
+            let bytes = format!("unique-dup-check-{i}").into_bytes();
+            let digest = blake3::hash(&bytes).to_hex().to_string();
+            dup_blobs.insert(digest.clone(), bytes.clone());
+            dup_outputs.push(OutputFile {
+                rel_path: format!("dup_sub/item_{i}.bin"),
+                digest,
+                size_bytes: bytes.len() as u64,
+                is_executable: false,
+            });
+        }
+        let first_dup_bytes = b"first-duplicate-dest-payload".to_vec();
+        let first_dup_digest = blake3::hash(&first_dup_bytes).to_hex().to_string();
+        dup_blobs.insert(first_dup_digest.clone(), first_dup_bytes.clone());
+        dup_outputs.push(OutputFile {
+            rel_path: "dup_sub/shared_dest.bin".to_string(),
+            digest: first_dup_digest,
+            size_bytes: first_dup_bytes.len() as u64,
+            is_executable: false,
+        });
+        let second_dup_bytes = b"second-duplicate-dest-payload".to_vec();
+        let second_dup_digest = blake3::hash(&second_dup_bytes).to_hex().to_string();
+        dup_blobs.insert(second_dup_digest.clone(), second_dup_bytes.clone());
+        dup_outputs.push(OutputFile {
+            rel_path: "dup_sub/shared_dest.bin".to_string(),
+            digest: second_dup_digest.clone(),
+            size_bytes: second_dup_bytes.len() as u64,
+            is_executable: true,
+        });
+        let dup_result = ActionResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            outputs: dup_outputs,
+            linked_glibc: None,
+            orig_compile_ms: 0,
+            orig_worker_speed_score: 0.0,
+            embeds_canonical_src_path: false,
+            embeds_canonical_out_path: false,
+        };
+        let dup_mapping = PathMapping {
+            src_root,
+            out_dir_root: None,
+            emit_root: emit_root_dup.clone(),
+            dep_dirs: Vec::new(),
+            native_dirs: Vec::new(),
+            canonical_manifest_dir: None,
+            canonical_ws_root: None,
+            ws_manifest_host_path: None,
+            clippy_conf_root: None,
+            synthetic_clippy_conf_dir: None,
+            emit_renames: Vec::new(),
+        };
+        let (_dup_out, dup_mat) = materialize_remote_outputs_with_cas_pins_inner(
+            &dup_result,
+            &dup_blobs,
+            &HashMap::new(),
+            &HashSet::new(),
+            &HashSet::new(),
+            &dup_mapping,
+            &HashMap::new(),
+            &dag_store,
+            &[],
+            None,
+            false,
+            false,
+            None,
+            false,
+            false,
+            false,
+            false,
+            &[],
+            None,
+            None,
+            None,
+        )
+        .unwrap_or_else(|e| panic!("duplicate-dest fallback failed: {}", describe_materialize_err(&e)));
+
+        assert_eq!(dup_mat.len(), 10);
+        assert_eq!(dup_mat[9].digest, second_dup_digest);
+        assert_eq!(
+            fs::read(emit_root_dup.join("dup_sub/shared_dest.bin")).unwrap(),
+            second_dup_bytes
         );
     }
 }

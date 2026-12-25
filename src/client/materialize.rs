@@ -53,7 +53,7 @@ pub(crate) fn reflink_or_copy_to_dest_atomic(
                         | libc::EACCES
                 )
             ) {
-                std::io::copy(&mut src, &mut tmp)?;
+                std::io::copy(&mut src, tmp.as_file_mut())?;
                 tmp.as_file().flush()?;
             } else {
                 return Err(err.into());
@@ -176,7 +176,7 @@ fn streaming_copy_to_dest_atomic(
 ) -> anyhow::Result<bool> {
     let mut src = fs::File::open(src_path)?;
     let mut tmp = tempfile::NamedTempFile::new_in(dest_parent)?;
-    std::io::copy(&mut src, &mut tmp)?;
+    std::io::copy(&mut src, tmp.as_file_mut())?;
     tmp.as_file().flush()?;
     let mode = if is_executable { 0o755 } else { 0o644 };
     crate::platform::set_file_unix_mode(tmp.as_file(), mode)?;
