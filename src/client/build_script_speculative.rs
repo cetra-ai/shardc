@@ -385,7 +385,7 @@ impl SpeculativeBuildScriptManager {
     }
 
     /// Starts a speculative background `build.rs` helper process for `canonical_out_dir`,
-    /// cancelling and reaping any pre-existing job for the same `OUT_DIR` first.
+    /// cancelling any pre-existing job for the same `OUT_DIR` first.
     #[allow(clippy::too_many_arguments)]
     pub fn start_job(
         self: &Arc<Self>,
@@ -560,17 +560,6 @@ impl SpeculativeBuildScriptManager {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if entry.outcome_tx.borrow().is_some() || entry.cancelled.load(Ordering::Acquire) {
-                if !matches!(
-                    *entry.outcome_tx.borrow(),
-                    Some(SpeculativeJobOutcome::VerifiedOk)
-                ) {
-                    invalidate_cargo_build_script_output(&canonical_out_dir);
-                }
-                if entry.outcome_tx.borrow().is_none() {
-                    entry
-                        .outcome_tx
-                        .send_replace(Some(SpeculativeJobOutcome::Cancelled));
-                }
                 return;
             }
 
