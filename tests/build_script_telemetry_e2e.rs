@@ -216,6 +216,7 @@ fn stub_meta(
     host_profile_dir: &Path,
 ) -> BuildScriptStubMetadata {
     BuildScriptStubMetadata {
+        barrier_only: false,
         real_sibling_filename: format!("build_script_build-{crate_name}.shardc-real"),
         original_real_abs_path: format!(
             "/tmp/target/debug/build/{crate_name}/build_script_build.shardc-real"

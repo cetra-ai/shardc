@@ -665,6 +665,8 @@ pub const MAX_BUILD_SCRIPT_STUB_BYTES: usize = 16 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BuildScriptStubMetadata {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub barrier_only: bool,
     pub real_sibling_filename: String,
     pub original_real_abs_path: String,
     pub real_binary_digest: String,
@@ -710,8 +712,10 @@ fn validate_build_script_stub_metadata(meta: &BuildScriptStubMetadata) -> anyhow
         meta.original_real_abs_path
     );
     CasStore::validate_digest(&meta.real_binary_digest)?;
-    CasStore::validate_digest(&meta.build_script_compile_digest)?;
-    CasStore::validate_digest(&meta.package_sha256)?;
+    if !meta.barrier_only {
+        CasStore::validate_digest(&meta.build_script_compile_digest)?;
+        CasStore::validate_digest(&meta.package_sha256)?;
+    }
     Ok(())
 }
 
@@ -2057,6 +2061,7 @@ mod tests {
         let shebang = std::path::PathBuf::from("/usr/local/bin/shardc-exec-stub");
 
         let meta = BuildScriptStubMetadata {
+            barrier_only: false,
             real_sibling_filename: "build_script_build-1234.shardc-real".to_string(),
             original_real_abs_path: "/tmp/ws/target/debug/build/pkg-abc/build_script_build-1234"
                 .to_string(),
@@ -2185,5 +2190,61 @@ mod tests {
             },
         ];
         assert_eq!(binary_cache_policy_output_bytes(&outputs), 62);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn barrier_only_build_script_stub_roundtrips_and_legacy_v1_defaults_false() {
+        let dir = TempDir::new().unwrap();
+        let stub_path = dir.path().join("build-script-barrier");
+        let shebang = std::path::PathBuf::from("/usr/local/bin/shardc-exec-stub");
+
+        let meta = BuildScriptStubMetadata {
+            barrier_only: true,
+            real_sibling_filename: "build_script_build-9999.shardc-real".to_string(),
+            original_real_abs_path: "/tmp/ws/target/debug/build/local-pkg/build_script_build-9999.shardc-real"
+                .to_string(),
+            real_binary_digest: sample_digest(b"barrier-real-binary"),
+            build_script_compile_digest: String::new(),
+            package_sha256: String::new(),
+            crate_name: "local-pkg".to_string(),
+            crate_version: "0.1.0".to_string(),
+            rustc_release: String::new(),
+            rustc_commit_hash: String::new(),
+            host_triple: String::new(),
+            host_target_profile_dir: String::new(),
+            rustc_sysroot: None,
+        };
+
+        write_build_script_stub_atomic(&stub_path, &shebang, &meta).unwrap();
+        assert!(has_build_script_stub_header(&stub_path));
+        assert_eq!(
+            read_build_script_stub_file(&stub_path).unwrap(),
+            Some(meta.clone())
+        );
+
+        // Legacy V1 JSON without `"barrier_only"` deserializes to `barrier_only: false`.
+        let legacy_json = serde_json::json!({
+            "real_sibling_filename": "build_script_build-1234.shardc-real",
+            "original_real_abs_path": "/tmp/ws/target/debug/build/pkg-abc/build_script_build-1234.shardc-real",
+            "real_binary_digest": sample_digest(b"legacy-real"),
+            "build_script_compile_digest": sample_digest(b"legacy-compile"),
+            "package_sha256": sample_digest(b"legacy-pkg"),
+            "crate_name": "pkg",
+            "crate_version": "1.0.0",
+            "rustc_release": "1.86.0",
+            "rustc_commit_hash": "05f9846f893b09a1be1fc8560e33fc3c815cfecb",
+            "host_triple": "x86_64-unknown-linux-gnu",
+            "host_target_profile_dir": "/tmp/ws/target/debug",
+            "rustc_sysroot": null
+        })
+        .to_string();
+        let legacy_cs = compute_build_script_stub_checksum(&legacy_json);
+        let legacy_stub = format!(
+            "#!{}\n{BUILD_SCRIPT_STUB_HEADER}\n# payload={legacy_json}\n# checksum={legacy_cs}\n",
+            shebang.display()
+        );
+        let parsed = parse_build_script_stub_bytes(legacy_stub.as_bytes()).unwrap();
+        assert!(!parsed.barrier_only);
     }
 }

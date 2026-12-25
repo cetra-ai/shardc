@@ -406,6 +406,7 @@ mod tests {
 
     fn sample_meta() -> BuildScriptStubMetadata {
         BuildScriptStubMetadata {
+            barrier_only: false,
             real_sibling_filename: "build-script-build.real".to_string(),
             original_real_abs_path: "/tmp/target/debug/build/tikv-jemalloc-sys-abc/build-script-build".to_string(),
             real_binary_digest: "bin-digest-1".to_string(),

@@ -449,6 +449,7 @@ pub struct ClientConfig {
     pub local_overlay_hydration: bool,
     pub thin_binaries: ThinBinariesMode,
     pub cache_build_scripts: bool,
+    pub speculative_build_scripts: bool,
     pub transparent_thinlto: bool,
     pub thinlto_scope: ThinLtoScope,
     pub thinlto_crates: Vec<String>,
@@ -510,6 +511,7 @@ impl Default for ClientConfig {
             local_overlay_hydration: true,
             thin_binaries: ThinBinariesMode::default(),
             cache_build_scripts: true,
+            speculative_build_scripts: true,
             transparent_thinlto: true,
             thinlto_scope: ThinLtoScope::default(),
             thinlto_crates: Vec::new(),
@@ -1287,6 +1289,10 @@ impl Config {
             && parse_env_bool("SHARDC_DISABLE_BUILD_SCRIPT_CACHE", &val)?
         {
             config.client.cache_build_scripts = false;
+        }
+        if let Some(val) = env("SHARDC_SPECULATIVE_BUILD_SCRIPTS") {
+            config.client.speculative_build_scripts =
+                parse_env_bool("SHARDC_SPECULATIVE_BUILD_SCRIPTS", &val)?;
         }
         if let Some(val) = env("SHARDC_TRANSPARENT_THINLTO") {
             config.client.transparent_thinlto =
@@ -7643,6 +7649,42 @@ thinlto_crates = ["arrow-arith", "databend_common", "arrow_arith", " "]
         assert!(
             err.to_string().contains("SHARDC_SPLIT_DEBUGINFO"),
             "expected error to mention SHARDC_SPLIT_DEBUGINFO, got: {err}"
+        );
+    }
+
+    #[test]
+    fn speculative_build_scripts_defaults_true_and_honors_env_override() {
+        let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
+        assert!(default_cfg.client.speculative_build_scripts);
+
+        let disabled_env = Config::load_with_env(None, &|k| match k {
+            "SHARDC_SPECULATIVE_BUILD_SCRIPTS" => Some("0".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(!disabled_env.client.speculative_build_scripts);
+
+        let mut toml_file = tempfile::NamedTempFile::new().unwrap();
+        writeln!(toml_file, "[client]\nspeculative_build_scripts = false\n").unwrap();
+        let toml_disabled = Config::load_with_env(Some(toml_file.path()), &|_| None).unwrap();
+        assert!(!toml_disabled.client.speculative_build_scripts);
+
+        let env_enabled = Config::load_with_env(Some(toml_file.path()), &|k| match k {
+            "SHARDC_SPECULATIVE_BUILD_SCRIPTS" => Some("true".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(env_enabled.client.speculative_build_scripts);
+
+        let err = Config::load_with_env(None, &|k| match k {
+            "SHARDC_SPECULATIVE_BUILD_SCRIPTS" => Some("notabool".to_string()),
+            _ => None,
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("SHARDC_SPECULATIVE_BUILD_SCRIPTS"),
+            "expected error to mention SHARDC_SPECULATIVE_BUILD_SCRIPTS, got: {err}"
         );
     }
 }

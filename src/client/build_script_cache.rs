@@ -5737,6 +5737,7 @@ mod tests {
 
     fn sample_stub_meta(crate_name: &str, compile_digest: &str) -> BuildScriptStubMetadata {
         BuildScriptStubMetadata {
+            barrier_only: false,
             real_sibling_filename: "build_script_build-abc123.shardc-real".to_string(),
             original_real_abs_path: "/tmp/target/debug/build/demo-abc123/build_script_build-abc123.shardc-real".to_string(),
             real_binary_digest: "11".repeat(32),
