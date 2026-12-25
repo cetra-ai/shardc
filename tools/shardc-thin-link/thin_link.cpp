@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <system_error>
@@ -56,7 +57,8 @@ int run_thin_link_and_emit(const ThinLinkManifest &manifest,
                            unsigned num_threads,
                            std::string &err,
                            ThinLinkStats *stats,
-                           bool verify_parallel_import) {
+                           bool verify_parallel_import,
+                           bool skip_teardown_on_ok) {
   err.clear();
   if (stats) {
     *stats = ThinLinkStats{};
@@ -74,9 +76,12 @@ int run_thin_link_and_emit(const ThinLinkManifest &manifest,
   // Stage 1: Sequential summary loading into ModuleSummaryIndex.
   // MemoryBuffers were already read in parallel in Stage 1 of resolve_link_inputs.
   const Clock::time_point t_summary_start = Clock::now();
-  llvm::ModuleSummaryIndex CombinedIndex(/*HaveGVs=*/false);
-  llvm::DenseMap<llvm::StringRef, llvm::GVSummaryMapTy>
-      ModuleToDefinedGVSummaries;
+  auto CombinedIndexPtr =
+      std::make_unique<llvm::ModuleSummaryIndex>(/*HaveGVs=*/false);
+  auto &CombinedIndex = *CombinedIndexPtr;
+  auto ModuleToDefinedPtr = std::make_unique<
+      llvm::DenseMap<llvm::StringRef, llvm::GVSummaryMapTy>>();
+  auto &ModuleToDefinedGVSummaries = *ModuleToDefinedPtr;
   ModuleToDefinedGVSummaries.reserve(num_modules);
   bool any_uncached_fallback = false;
   std::vector<const char *> mod_interned_ptrs(num_modules, nullptr);
@@ -216,15 +221,18 @@ int run_thin_link_and_emit(const ThinLinkManifest &manifest,
     }
   }
 
-  llvm::DenseMap<llvm::GlobalValue::GUID, const char *> prevailing_mod_ptr;
+  auto prevailing_mod_ptr_up =
+      std::make_unique<llvm::DenseMap<llvm::GlobalValue::GUID, const char *>>();
+  auto &prevailing_mod_ptr = *prevailing_mod_ptr_up;
   prevailing_mod_ptr.reserve(resolved.prevailing_module_by_guid.size());
   for (const auto &[guid, mod_idx] : resolved.prevailing_module_by_guid) {
     if (mod_interned_ptrs[mod_idx] != nullptr) {
       prevailing_mod_ptr.try_emplace(guid, mod_interned_ptrs[mod_idx]);
     }
   }
-  llvm::DenseSet<std::pair<llvm::GlobalValue::GUID, const char *>>
-      prevailing_overflow;
+  auto prevailing_overflow_up = std::make_unique<
+      llvm::DenseSet<std::pair<llvm::GlobalValue::GUID, const char *>>>();
+  auto &prevailing_overflow = *prevailing_overflow_up;
   for (const auto &[guid, mod_idx] : resolved.prevailing_guid_collisions) {
     if (mod_interned_ptrs[mod_idx] != nullptr) {
       prevailing_overflow.insert({guid, mod_interned_ptrs[mod_idx]});
@@ -255,9 +263,11 @@ int run_thin_link_and_emit(const ThinLinkManifest &manifest,
     return llvm::PrevailingType::Unknown;
   };
 
-  ParallelImportLists ImportLists;
-  llvm::DenseMap<llvm::StringRef, llvm::FunctionImporter::ExportSetTy>
-      ExportLists;
+  auto ImportListsPtr = std::make_unique<ParallelImportLists>();
+  auto &ImportLists = *ImportListsPtr;
+  auto ExportListsPtr = std::make_unique<
+      llvm::DenseMap<llvm::StringRef, llvm::FunctionImporter::ExportSetTy>>();
+  auto &ExportLists = *ExportListsPtr;
 
   auto isExported = [&](llvm::StringRef ModuleIdentifier, llvm::ValueInfo VI) {
     auto It = ExportLists.find(ModuleIdentifier);
@@ -271,13 +281,16 @@ int run_thin_link_and_emit(const ThinLinkManifest &manifest,
   auto recordNewLinkage = [](llvm::StringRef, llvm::GlobalValue::GUID,
                              llvm::GlobalValue::LinkageTypes) {};
 
+  const Clock::time_point t_dead_start = Clock::now();
   llvm::computeDeadSymbolsWithConstProp(CombinedIndex, resolved.preserved_guids,
                                         isPrevailingType,
                                         /*ImportEnabled=*/true);
+  const Clock::time_point t_import_start = Clock::now();
   compute_cross_module_import_parallel(CombinedIndex,
                                        ModuleToDefinedGVSummaries,
                                        isPrevailingSummary, workers,
                                        ImportLists, ExportLists);
+  const Clock::time_point t_import_end = Clock::now();
   if (verify_parallel_import) {
     llvm::FunctionImporter::ImportListsTy RefImportLists(num_modules);
     llvm::DenseMap<llvm::StringRef, llvm::FunctionImporter::ExportSetTy>
@@ -345,6 +358,7 @@ int run_thin_link_and_emit(const ThinLinkManifest &manifest,
       return kExitError;
     }
   }
+  const Clock::time_point t_post_start = Clock::now();
   llvm::thinLTOInternalizeAndPromoteInIndex(CombinedIndex, isExported,
                                             isPrevailingSummary);
   llvm::thinLTOResolvePrevailingInIndex(LtoCfg, CombinedIndex,
@@ -366,7 +380,8 @@ int run_thin_link_and_emit(const ThinLinkManifest &manifest,
     return kExitError;
   }
 
-  std::vector<DistJob> jobs(num_modules);
+  auto jobs_ptr = std::make_unique<std::vector<DistJob>>(num_modules);
+  auto &jobs = *jobs_ptr;
 
   std::atomic<bool> has_error{false};
   std::mutex err_mu;
@@ -476,7 +491,34 @@ int run_thin_link_and_emit(const ThinLinkManifest &manifest,
   if (stats) {
     stats->summary_ms = elapsed_ms(t_summary_start, t_summary_end);
     stats->analyze_ms = elapsed_ms(t_analyze_start, t_analyze_end);
+    stats->dead_ms = elapsed_ms(t_dead_start, t_import_start);
+    stats->import_ms = elapsed_ms(t_import_start, t_import_end);
+    stats->post_ms = elapsed_ms(t_post_start, t_analyze_end);
     stats->emit_ms = elapsed_ms(t_emit_start, t_emit_end);
+  }
+
+  if (skip_teardown_on_ok) {
+#if !defined(__SANITIZE_ADDRESS__)
+#if defined(__has_feature)
+#if !__has_feature(address_sanitizer) && !__has_feature(leak_sanitizer)
+    CombinedIndexPtr.release();
+    ModuleToDefinedPtr.release();
+    prevailing_mod_ptr_up.release();
+    prevailing_overflow_up.release();
+    ImportListsPtr.release();
+    ExportListsPtr.release();
+    jobs_ptr.release();
+#endif
+#else
+    CombinedIndexPtr.release();
+    ModuleToDefinedPtr.release();
+    prevailing_mod_ptr_up.release();
+    prevailing_overflow_up.release();
+    ImportListsPtr.release();
+    ExportListsPtr.release();
+    jobs_ptr.release();
+#endif
+#endif
   }
 
   return kExitOk;

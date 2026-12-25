@@ -10,10 +10,12 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <filesystem>
 #include <string>
 #include <system_error>
 #include <thread>
+#include <unistd.h>
 
 namespace {
 
@@ -201,7 +203,8 @@ int main(int argc, char **argv) {
   shardc::ThinLinkStats tl_stats;
   rc = shardc::run_thin_link_and_emit(manifest, resolved, opts.num_threads, err,
                                       opts.stats ? &tl_stats : nullptr,
-                                      opts.verify_parallel_import);
+                                      opts.verify_parallel_import,
+                                      /*skip_teardown_on_ok=*/true);
   if (rc != shardc::kExitOk) {
     llvm::errs() << "shardc-thin-link: " << err << "\n";
     return rc;
@@ -222,11 +225,26 @@ int main(int argc, char **argv) {
                  << " resolve_ms=" << llvm::format("%.2f", resolve_only_ms)
                  << " summary_ms=" << llvm::format("%.2f", tl_stats.summary_ms)
                  << " analyze_ms=" << llvm::format("%.2f", tl_stats.analyze_ms)
+                 << " dead_ms=" << llvm::format("%.2f", tl_stats.dead_ms)
+                 << " import_ms=" << llvm::format("%.2f", tl_stats.import_ms)
+                 << " post_ms=" << llvm::format("%.2f", tl_stats.post_ms)
                  << " emit_ms=" << llvm::format("%.2f", tl_stats.emit_ms)
                  << " cache_hits=" << resolved.summary_cache_hits
                  << " cache_misses=" << resolved.summary_cache_misses
                  << "\n";
   }
 
+  llvm::outs().flush();
+  llvm::errs().flush();
+  std::fflush(nullptr);
+#if !defined(__SANITIZE_ADDRESS__)
+#if defined(__has_feature)
+#if !__has_feature(address_sanitizer) && !__has_feature(leak_sanitizer)
+  ::_exit(shardc::kExitOk);
+#endif
+#else
+  ::_exit(shardc::kExitOk);
+#endif
+#endif
   return shardc::kExitOk;
 }

@@ -10,6 +10,9 @@ namespace shardc {
 struct ThinLinkStats {
   double summary_ms = 0.0;
   double analyze_ms = 0.0;
+  double dead_ms = 0.0;
+  double import_ms = 0.0;
+  double post_ms = 0.0;
   double emit_ms = 0.0;
 };
 
@@ -24,6 +27,7 @@ int run_thin_link_and_emit(const ThinLinkManifest &manifest,
                            unsigned num_threads,
                            std::string &err,
                            ThinLinkStats *stats = nullptr,
-                           bool verify_parallel_import = false);
+                           bool verify_parallel_import = false,
+                           bool skip_teardown_on_ok = false);
 
 } // namespace shardc
