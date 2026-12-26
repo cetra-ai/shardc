@@ -1018,9 +1018,18 @@ impl RsEnvScanState {
         let Some(decl_path) = candidate else {
             return HashSet::new();
         };
-        let Ok(bytes) = fs::read(&decl_path) else {
+        let Ok(file) = fs::File::open(&decl_path) else {
             return HashSet::new();
         };
+        let mut bytes = Vec::new();
+        if file
+            .take((MAX_ENV_SCAN_BYTES as u64).saturating_add(1))
+            .read_to_end(&mut bytes)
+            .is_err()
+            || bytes.len() > MAX_ENV_SCAN_BYTES
+        {
+            return HashSet::new();
+        }
         find_cfg_test_only_submodules(&bytes)
     }
 
@@ -1082,7 +1091,7 @@ impl RsEnvScanState {
     }
 }
 
-fn strip_rust_comments_preserving_newlines(src: &str) -> String {
+fn strip_rust_comments_and_literals_preserving_newlines(src: &str) -> String {
     let bytes = src.as_bytes();
     let mut out = String::with_capacity(src.len());
     let mut i = 0usize;
@@ -1115,6 +1124,118 @@ fn strip_rust_comments_preserving_newlines(src: &str) -> String {
             i += 2;
             continue;
         }
+        // Raw string literals: r"...", r#"..."#, br"...", br#"..."#, cr"...", cr#"..."#
+        let raw_r_pos = if bytes[i] == b'r' {
+            Some(i)
+        } else if i + 1 < bytes.len()
+            && (bytes[i] == b'b' || bytes[i] == b'c')
+            && bytes[i + 1] == b'r'
+        {
+            Some(i + 1)
+        } else {
+            None
+        };
+        if let Some(r_pos) = raw_r_pos {
+            let prev_is_ident = i > 0
+                && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            if !prev_is_ident {
+                let mut j = r_pos + 1;
+                while j < bytes.len() && bytes[j] == b'#' {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'"' {
+                    let hashes = j - (r_pos + 1);
+                    j += 1;
+                    out.push_str("\"\"");
+                    while j < bytes.len() {
+                        if bytes[j] == b'\n' {
+                            out.push('\n');
+                        }
+                        if bytes[j] == b'"' {
+                            let mut h = 0;
+                            while h < hashes && j + 1 + h < bytes.len() && bytes[j + 1 + h] == b'#' {
+                                h += 1;
+                            }
+                            if h == hashes {
+                                j += 1 + hashes;
+                                break;
+                            }
+                        }
+                        j += 1;
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        // Normal / byte / c string literals: "...", b"...", c"..."
+        let str_quote_pos = if bytes[i] == b'"' {
+            Some(i)
+        } else if i + 1 < bytes.len()
+            && (bytes[i] == b'b' || bytes[i] == b'c')
+            && bytes[i + 1] == b'"'
+            && !(i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+        {
+            Some(i + 1)
+        } else {
+            None
+        };
+        if let Some(q_pos) = str_quote_pos {
+            let mut j = q_pos + 1;
+            out.push_str("\"\"");
+            while j < bytes.len() {
+                if bytes[j] == b'\\' {
+                    if j + 1 < bytes.len() && bytes[j + 1] == b'\n' {
+                        out.push('\n');
+                    }
+                    j = (j + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[j] == b'\n' {
+                    out.push('\n');
+                }
+                if bytes[j] == b'"' {
+                    j += 1;
+                    break;
+                }
+                j += 1;
+            }
+            i = j;
+            continue;
+        }
+        // Char / byte char literals (avoid confusing lifetimes like `'a` or `'static`):
+        let char_quote_pos = if bytes[i] == b'\'' {
+            Some(i)
+        } else if i + 1 < bytes.len()
+            && bytes[i] == b'b'
+            && bytes[i + 1] == b'\''
+            && !(i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+        {
+            Some(i + 1)
+        } else {
+            None
+        };
+        if let Some(q_pos) = char_quote_pos {
+            if q_pos + 1 < bytes.len() && bytes[q_pos + 1] == b'\\' {
+                let mut j = q_pos + 2;
+                while j < bytes.len() && bytes[j] != b'\'' && bytes[j] != b'\n' {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'\'' {
+                    out.push_str("''");
+                    i = j + 1;
+                    continue;
+                }
+            } else if q_pos + 1 < bytes.len() && bytes[q_pos + 1] != b'\n' {
+                let ch = src[q_pos + 1..].chars().next().unwrap();
+                let end = q_pos + 1 + ch.len_utf8();
+                if end < bytes.len() && bytes[end] == b'\'' {
+                    out.push_str("''");
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
         let ch = src[i..].chars().next().unwrap();
         out.push(ch);
         i += ch.len_utf8();
@@ -1137,28 +1258,39 @@ fn strip_rust_visibility(mut s: &str) -> &str {
     s
 }
 
-/// Conservatively identifies external submodule names (`mod <name>;`) that are
+/// Conservatively identifies top-level external submodule names (`mod <name>;`) that are
 /// declared *only* under an immediately preceding `#[cfg(test)]` attribute in `src`.
-/// Returns an empty set if `#[path = ...]` or `include!(` appears anywhere in `src`.
+/// Returns an empty set if `#[path = ...]` / `cfg_attr(..., path = ...)` or `include!`
+/// appears anywhere in `src` (outside comments and literals).
 fn find_cfg_test_only_submodules(src: &[u8]) -> HashSet<String> {
     let Ok(text) = std::str::from_utf8(src) else {
         return HashSet::new();
     };
-    let cleaned = strip_rust_comments_preserving_newlines(text);
-    if cleaned.contains("#[path")
-        || cleaned.contains("#[ path")
-        || cleaned.contains("include!(")
-        || cleaned.contains("include! (")
-    {
+    let cleaned = strip_rust_comments_and_literals_preserving_newlines(text);
+    if cleaned.contains("include!") {
         return HashSet::new();
     }
     let mut cfg_test_mods: HashSet<String> = HashSet::new();
     let mut non_test_mods: HashSet<String> = HashSet::new();
     let mut pending_cfg_test = false;
+    let mut brace_depth: usize = 0;
 
     for raw_line in cleaned.lines() {
+        let line_start_depth = brace_depth;
+        for b in raw_line.bytes() {
+            match b {
+                b'{' => brace_depth = brace_depth.saturating_add(1),
+                b'}' => brace_depth = brace_depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+
         let mut rest = raw_line.trim();
         if rest.is_empty() {
+            continue;
+        }
+        if line_start_depth > 0 {
+            pending_cfg_test = false;
             continue;
         }
         while let Some(after_hash) = rest.strip_prefix("#[") {
@@ -1171,6 +1303,9 @@ fn find_cfg_test_only_submodules(src: &[u8]) -> HashSet<String> {
                 .chars()
                 .filter(|c| !c.is_whitespace())
                 .collect();
+            if attr_body.starts_with("path=") || attr_body.contains("path=") {
+                return HashSet::new();
+            }
             if attr_body == "cfg(test)" {
                 pending_cfg_test = true;
             }
@@ -5063,5 +5198,59 @@ const UNRELATED: &str = my_include_str!("../../ignored_macro.md");
             );
             assert_eq!(reused.rs_scan_completed, fresh.rs_scan_completed);
         }
+    }
+
+    #[test]
+    fn find_cfg_test_only_submodules_handles_literals_braces_and_bailouts() {
+        // String literal with "/*" must not swallow subsequent `mod foo;`.
+        let src_glob = br#"
+            #[cfg(test)]
+            mod foo;
+            const MIME: &str = "text/*";
+            #[cfg(not(test))]
+            mod foo;
+            #[cfg(test)]
+            #[allow(dead_code)]
+            mod only_test;
+        "#;
+        let mods = find_cfg_test_only_submodules(src_glob);
+        assert!(!mods.contains("foo"));
+        assert!(mods.contains("only_test"));
+
+        // Inline `mod inner { #[cfg(test)] mod util; }` must not skip sibling `util`.
+        let src_inline = br#"
+            mod inner {
+                #[cfg(test)]
+                mod util;
+            }
+            #[cfg(test)]
+            mod top_test;
+        "#;
+        let mods = find_cfg_test_only_submodules(src_inline);
+        assert!(!mods.contains("util"));
+        assert!(mods.contains("top_test"));
+
+        // `include!{...}` and `#[cfg_attr(..., path = "...")]` bail out conservatively.
+        let src_inc = br#"
+            #[cfg(test)]
+            mod a;
+            include! { "extra.rs" }
+        "#;
+        assert!(find_cfg_test_only_submodules(src_inc).is_empty());
+
+        let src_cfg_path = br#"
+            #[cfg(test)]
+            mod a;
+            #[cfg_attr(unix, path = "other.rs")]
+            mod b;
+        "#;
+        assert!(find_cfg_test_only_submodules(src_cfg_path).is_empty());
+
+        // `#[cfg(any(test, feature = "x"))]` is NOT test-only.
+        let src_any = br#"
+            #[cfg(any(test, feature = "x"))]
+            mod maybe_prod;
+        "#;
+        assert!(!find_cfg_test_only_submodules(src_any).contains("maybe_prod"));
     }
 }
