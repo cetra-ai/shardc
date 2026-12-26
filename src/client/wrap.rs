@@ -5887,6 +5887,33 @@ async fn run_wrap_traced_inner(
     let clippy_env_options = is_clippy.then_some(ClippyEnvOptions {
         canonical_clippy_conf_dir,
     });
+fn args_enable_cfg_test(args: &[String]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--test" || arg.starts_with('@') {
+            return true;
+        }
+        if arg == "--cfg" {
+            if let Some(val) = args.get(i + 1).map(String::as_str)
+                && (val == "test" || val.starts_with("test="))
+            {
+                return true;
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--cfg=")
+            && (val == "test" || val.starts_with("test="))
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+    let skip_cfg_test_modules = !args_enable_cfg_test(args);
     let initial_canon_mdir = canonical_manifest_dir_for_ws_rel(initial_ws_rel.as_deref());
     let env_result = collect_normalized_env_with_clippy_options(
         client_env,
@@ -5901,6 +5928,7 @@ async fn run_wrap_traced_inner(
             preserve_manifest_env_paths,
             preserve_out_dir_env_path,
             canonical_manifest_dir: initial_canon_mdir.as_deref(),
+            skip_cfg_test_modules,
             ..Default::default()
         },
         clippy_env_options,
@@ -6237,6 +6265,7 @@ async fn run_wrap_traced_inner(
                         preserve_manifest_env_paths,
                         preserve_out_dir_env_path,
                         canonical_manifest_dir: canon_mdir.as_deref(),
+                        skip_cfg_test_modules,
                         ..Default::default()
                     },
                     clippy_env_options,
@@ -7250,6 +7279,7 @@ async fn run_wrap_traced_inner(
                                     preserve_manifest_env_paths: true,
                                     preserve_out_dir_env_path,
                                     canonical_manifest_dir: None,
+                                    skip_cfg_test_modules,
                                     ..Default::default()
                                 },
                                 clippy_env_options,
@@ -7365,6 +7395,7 @@ async fn run_wrap_traced_inner(
                                     preserve_manifest_env_paths,
                                     preserve_out_dir_env_path: true,
                                     canonical_manifest_dir: canon_mdir.as_deref(),
+                                    skip_cfg_test_modules,
                                     ..Default::default()
                                 },
                                 clippy_env_options,
@@ -7475,6 +7506,7 @@ async fn run_wrap_traced_inner(
                                     preserve_manifest_env_paths: true,
                                     preserve_out_dir_env_path,
                                     canonical_manifest_dir: None,
+                                    skip_cfg_test_modules,
                                     ..Default::default()
                                 },
                                 clippy_env_options,
@@ -7611,6 +7643,7 @@ async fn run_wrap_traced_inner(
                                         preserve_manifest_env_paths,
                                         preserve_out_dir_env_path,
                                         canonical_manifest_dir: canon_mdir.as_deref(),
+                                        skip_cfg_test_modules,
                                         ..Default::default()
                                     },
                                     clippy_env_options,

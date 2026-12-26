@@ -5407,6 +5407,64 @@ async fn upload_dtlto_transient_files(
     }
 }
 
+async fn pull_dtlto_output_with_retry(
+    cas_pool: &Arc<WorkerCasPool>,
+    sandbox_mgr: &Arc<SandboxManager>,
+    digest: &str,
+    cancel: Option<&crate::worker::executor::DtltoCancelToken>,
+) -> Result<Vec<PinGuard>, String> {
+    const BACKOFF_MS: [u64; 2] = [150, 400];
+    let mut attempt = 0usize;
+    loop {
+        if cancel.is_some_and(crate::worker::executor::DtltoCancelToken::is_cancelled) {
+            return Err("DTLTO materialization cancelled".to_string());
+        }
+        let pull_res = if let Some(tok) = cancel {
+            tokio::select! {
+                biased;
+                _ = tok.cancelled() => {
+                    return Err("DTLTO materialization cancelled".to_string());
+                }
+                res = pull_digests_into_cas_singleflight(
+                    cas_pool,
+                    sandbox_mgr,
+                    [digest.to_string()],
+                ) => res,
+            }
+        } else {
+            pull_digests_into_cas_singleflight(cas_pool, sandbox_mgr, [digest.to_string()]).await
+        };
+        match pull_res {
+            Ok(pins) => return Ok(pins),
+            Err(err) => {
+                if attempt >= BACKOFF_MS.len() {
+                    return Err(format!("failed downloading DTLTO output {digest}: {err:#}"));
+                }
+                let delay_ms = BACKOFF_MS[attempt];
+                attempt += 1;
+                tracing::warn!(
+                    digest = %digest,
+                    attempt,
+                    delay_ms,
+                    error = %format!("{err:#}"),
+                    "retrying transient DTLTO output CAS download"
+                );
+                if let Some(tok) = cancel {
+                    tokio::select! {
+                        biased;
+                        _ = tok.cancelled() => {
+                            return Err("DTLTO materialization cancelled".to_string());
+                        }
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => {}
+                    }
+                } else {
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                }
+            }
+        }
+    }
+}
+
 async fn fetch_dtlto_output_object_from_cas(
     cas_pool: &Arc<WorkerCasPool>,
     sandbox_mgr: &Arc<SandboxManager>,
@@ -5423,9 +5481,7 @@ async fn fetch_dtlto_output_object_from_cas(
             "invalid DTLTO output expected_raw_size {expected_raw_size}"
         ));
     }
-    let pins = pull_digests_into_cas_singleflight(cas_pool, sandbox_mgr, [digest.to_string()])
-        .await
-        .map_err(|e| format!("failed downloading DTLTO output {digest}: {e:#}"))?;
+    let pins = pull_dtlto_output_with_retry(cas_pool, sandbox_mgr, digest, None).await?;
     let sandbox_mgr_c = Arc::clone(sandbox_mgr);
     let digest_owned = digest.to_string();
     tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
@@ -6048,19 +6104,13 @@ impl DtltoHostBridge for GrpcDtltoHostBridge {
                 "unsupported DTLTO target triple for streaming materialization: {target_triple:?}"
             ));
         }
-        let pins = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => {
-                return Err("DTLTO materialization cancelled".to_string());
-            }
-            res = pull_digests_into_cas_singleflight(
-                &self.cas_pool,
-                &self.sandbox_mgr,
-                [digest.to_string()],
-            ) => {
-                res.map_err(|e| format!("failed downloading DTLTO output {digest}: {e:#}"))?
-            }
-        };
+        let pins = pull_dtlto_output_with_retry(
+            &self.cas_pool,
+            &self.sandbox_mgr,
+            digest,
+            Some(&cancel),
+        )
+        .await?;
         if cancel.is_cancelled() {
             return Err("DTLTO materialization cancelled".to_string());
         }
@@ -6224,19 +6274,13 @@ impl DtltoHostBridge for GrpcDtltoHostBridge {
                 "unsupported DTLTO target triple for CAS materialization: {target_triple:?}"
             ));
         }
-        let pins = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => {
-                return Err("DTLTO materialization cancelled".to_string());
-            }
-            res = pull_digests_into_cas_singleflight(
-                &self.cas_pool,
-                &self.sandbox_mgr,
-                [digest.to_string()],
-            ) => {
-                res.map_err(|e| format!("failed downloading DTLTO output {digest}: {e:#}"))?
-            }
-        };
+        let pins = pull_dtlto_output_with_retry(
+            &self.cas_pool,
+            &self.sandbox_mgr,
+            digest,
+            Some(&cancel),
+        )
+        .await?;
         if cancel.is_cancelled() {
             return Err("DTLTO materialization cancelled".to_string());
         }

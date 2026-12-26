@@ -2217,6 +2217,7 @@ pub(crate) async fn run_rustdoc_test_wrapper(
                 canonical_manifest_dir: canon_mdir.as_deref(),
                 scan_doc_comments: true,
                 strip_rustc_bootstrap: true,
+                ..Default::default()
             },
         );
         for k in &env_result.blocked_secret_keys {
@@ -2462,6 +2463,7 @@ pub(crate) async fn run_rustdoc_test_wrapper(
                                         canonical_manifest_dir: canon_mdir.as_deref(),
                                         scan_doc_comments: true,
                                         strip_rustc_bootstrap: true,
+                                        ..Default::default()
                                     },
                                 );
                                 if updated.env_vars != req.normalized_env {
@@ -2577,6 +2579,7 @@ pub(crate) async fn run_rustdoc_test_wrapper(
                                     canonical_manifest_dir: canon_mdir.as_deref(),
                                     scan_doc_comments: true,
                                     strip_rustc_bootstrap: true,
+                                    ..Default::default()
                                 },
                             );
                             let remap_args = if rustdoc_supports_remap {
@@ -2663,6 +2666,7 @@ pub(crate) async fn run_rustdoc_test_wrapper(
                                     canonical_manifest_dir: None,
                                     scan_doc_comments: true,
                                     strip_rustc_bootstrap: true,
+                                    ..Default::default()
                                 },
                             );
                             let remap_args = if rustdoc_supports_remap {

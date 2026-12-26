@@ -910,6 +910,8 @@ struct RsEnvScanState {
     need_bin_exe: bool,
     need_tmpdir: bool,
     scan_doc_comments: bool,
+    skip_cfg_test_modules: bool,
+    input_rs_norm: PathBuf,
     flags: RsByteScanFlags,
     discovered_keys: HashSet<String>,
     files_scanned: usize,
@@ -992,10 +994,41 @@ impl RsEnvScanState {
         }
     }
 
+    fn cfg_test_only_submodules_for_dir(&self, dir: &Path) -> HashSet<String> {
+        if !self.skip_cfg_test_modules {
+            return HashSet::new();
+        }
+        let mod_rs = dir.join("mod.rs");
+        let candidate = if fs::symlink_metadata(&mod_rs).is_ok_and(|m| m.file_type().is_file()) {
+            Some(mod_rs)
+        } else if self.input_rs_norm.parent() == Some(&lexical_normalize(dir))
+            && fs::symlink_metadata(&self.input_rs_norm).is_ok_and(|m| m.file_type().is_file())
+        {
+            Some(self.input_rs_norm.clone())
+        } else if let Some(stem) = dir.file_name().and_then(|n| n.to_str()) {
+            let sibling_rs = dir.with_file_name(format!("{stem}.rs"));
+            if fs::symlink_metadata(&sibling_rs).is_ok_and(|m| m.file_type().is_file()) {
+                Some(sibling_rs)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let Some(decl_path) = candidate else {
+            return HashSet::new();
+        };
+        let Ok(bytes) = fs::read(&decl_path) else {
+            return HashSet::new();
+        };
+        find_cfg_test_only_submodules(&bytes)
+    }
+
     fn scan_rs_dir(&mut self, dir: &Path) {
         if self.should_stop_traversal() {
             return;
         }
+        let skip_mods = self.cfg_test_only_submodules_for_dir(dir);
         let Ok(read_dir) = fs::read_dir(dir) else {
             self.scan_incomplete = true;
             return;
@@ -1021,6 +1054,25 @@ impl RsEnvScanState {
                 continue;
             }
             let path = entry.path();
+            if !skip_mods.is_empty() && lexical_normalize(&path) != self.input_rs_norm {
+                if ft.is_dir() {
+                    if path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|name| skip_mods.contains(name))
+                    {
+                        continue;
+                    }
+                } else if ft.is_file()
+                    && path.extension().and_then(|e| e.to_str()) == Some("rs")
+                    && path
+                        .file_stem()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|stem| skip_mods.contains(stem))
+                {
+                    continue;
+                }
+            }
             if ft.is_dir() {
                 self.scan_rs_dir(&path);
             } else if ft.is_file() && path.extension().and_then(|e| e.to_str()) == Some("rs") {
@@ -1028,6 +1080,133 @@ impl RsEnvScanState {
             }
         }
     }
+}
+
+fn strip_rust_comments_preserving_newlines(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0usize;
+    let mut block_depth = 0usize;
+    while i < bytes.len() {
+        if block_depth > 0 {
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                block_depth += 1;
+                i += 2;
+            } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                block_depth -= 1;
+                i += 2;
+            } else {
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            block_depth = 1;
+            i += 2;
+            continue;
+        }
+        let ch = src[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn strip_rust_visibility(mut s: &str) -> &str {
+    s = s.trim_start();
+    if let Some(after_pub) = s.strip_prefix("pub") {
+        let rest = after_pub.trim_start();
+        if let Some(after_paren) = rest.strip_prefix('(') {
+            if let Some(close) = after_paren.find(')') {
+                return after_paren[close + 1..].trim_start();
+            }
+        } else if after_pub.starts_with(char::is_whitespace) {
+            return rest;
+        }
+    }
+    s
+}
+
+/// Conservatively identifies external submodule names (`mod <name>;`) that are
+/// declared *only* under an immediately preceding `#[cfg(test)]` attribute in `src`.
+/// Returns an empty set if `#[path = ...]` or `include!(` appears anywhere in `src`.
+fn find_cfg_test_only_submodules(src: &[u8]) -> HashSet<String> {
+    let Ok(text) = std::str::from_utf8(src) else {
+        return HashSet::new();
+    };
+    let cleaned = strip_rust_comments_preserving_newlines(text);
+    if cleaned.contains("#[path")
+        || cleaned.contains("#[ path")
+        || cleaned.contains("include!(")
+        || cleaned.contains("include! (")
+    {
+        return HashSet::new();
+    }
+    let mut cfg_test_mods: HashSet<String> = HashSet::new();
+    let mut non_test_mods: HashSet<String> = HashSet::new();
+    let mut pending_cfg_test = false;
+
+    for raw_line in cleaned.lines() {
+        let mut rest = raw_line.trim();
+        if rest.is_empty() {
+            continue;
+        }
+        while let Some(after_hash) = rest.strip_prefix("#[") {
+            let Some(end) = after_hash.find(']') else {
+                pending_cfg_test = false;
+                rest = "";
+                break;
+            };
+            let attr_body: String = after_hash[..end]
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            if attr_body == "cfg(test)" {
+                pending_cfg_test = true;
+            }
+            rest = after_hash[end + 1..].trim_start();
+        }
+        if rest.is_empty() {
+            continue;
+        }
+        let after_vis = strip_rust_visibility(rest);
+        if let Some(after_mod) = after_vis.strip_prefix("mod ") {
+            let after_mod = after_mod.trim_start();
+            let ident_len = after_mod
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                .count();
+            if ident_len > 0 {
+                let ident = &after_mod[..ident_len];
+                let tail = after_mod[ident_len..].trim_start();
+                if tail.starts_with(';') {
+                    if pending_cfg_test {
+                        cfg_test_mods.insert(ident.to_string());
+                    } else {
+                        non_test_mods.insert(ident.to_string());
+                    }
+                } else {
+                    non_test_mods.insert(ident.to_string());
+                }
+            }
+        }
+        pending_cfg_test = false;
+    }
+
+    cfg_test_mods
+        .into_iter()
+        .filter(|m| !non_test_mods.contains(m))
+        .collect()
 }
 
 struct RsScanOutcome {
@@ -1074,6 +1253,31 @@ fn scan_crate_rs_for_env_with_limits(
     max_files: usize,
     max_bytes: usize,
 ) -> RsScanOutcome {
+    scan_crate_rs_for_env_impl(
+        manifest_dir,
+        input_rs,
+        has_bin_exe_env,
+        has_tmpdir_env,
+        collect_general_keys,
+        scan_doc_comments,
+        false,
+        max_files,
+        max_bytes,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_crate_rs_for_env_impl(
+    manifest_dir: Option<&Path>,
+    input_rs: Option<&Path>,
+    has_bin_exe_env: bool,
+    has_tmpdir_env: bool,
+    collect_general_keys: bool,
+    scan_doc_comments: bool,
+    skip_cfg_test_modules: bool,
+    max_files: usize,
+    max_bytes: usize,
+) -> RsScanOutcome {
     let Some(rs_path) = input_rs else {
         return RsScanOutcome {
             include_bin_exe: has_bin_exe_env,
@@ -1109,6 +1313,8 @@ fn scan_crate_rs_for_env_with_limits(
         need_bin_exe: has_bin_exe_env,
         need_tmpdir: has_tmpdir_env,
         scan_doc_comments,
+        skip_cfg_test_modules,
+        input_rs_norm: lexical_normalize(rs_path),
         flags: RsByteScanFlags::default(),
         discovered_keys: HashSet::new(),
         files_scanned: 0,
@@ -1621,6 +1827,9 @@ pub struct EnvDiscoveryOptions<'a> {
     pub canonical_manifest_dir: Option<&'a str>,
     pub scan_doc_comments: bool,
     pub strip_rustc_bootstrap: bool,
+    /// When `true` (non-`--test` / non-`--cfg test` compilations), skip scanning
+    /// submodule files declared strictly under `#[cfg(test)] mod <name>;`.
+    pub skip_cfg_test_modules: bool,
 }
 
 /// Path-safe real `CARGO_MANIFEST_DIR` bind-mount check for ANY crate (including
@@ -1857,13 +2066,16 @@ pub fn collect_normalized_env_with_clippy_options(
 
     let has_bin_exe_env = client_env.keys().any(|k| k.starts_with("CARGO_BIN_EXE_"));
     let has_tmpdir_env = client_env.contains_key("CARGO_TARGET_TMPDIR");
-    let rs_scan = scan_crate_rs_for_env(
+    let rs_scan = scan_crate_rs_for_env_impl(
         manifest_dir,
         options.input_rs,
         has_bin_exe_env,
         has_tmpdir_env,
         options.auto_discovery,
         options.scan_doc_comments,
+        options.skip_cfg_test_modules,
+        MAX_ENV_SCAN_FILES,
+        MAX_ENV_SCAN_BYTES,
     );
 
     let uses_canonical_path_env_macro = rs_scan.discovered_keys.contains("CARGO_MANIFEST_DIR")
@@ -4644,5 +4856,94 @@ const UNRELATED: &str = my_include_str!("../../ignored_macro.md");
         );
         assert!(!res_outside.rs_scan_completed);
         assert!(!res_outside.proves_crate_source_does_not_read_out_dir());
+    }
+
+    #[test]
+    fn skip_cfg_test_modules_ignores_test_only_manifest_dir_env_macro() {
+        let dir = tempfile::tempdir().unwrap();
+        let mdir = dir.path();
+        fs::create_dir_all(mdir.join("src/query")).unwrap();
+        let lib_rs = mdir.join("src/lib.rs");
+        fs::write(&lib_rs, "pub mod query;\n").unwrap();
+        fs::write(
+            mdir.join("src/query/mod.rs"),
+            "pub mod real;\n#[cfg(test)]\nmod seek_danger_tests;\n",
+        )
+        .unwrap();
+        fs::write(mdir.join("src/query/real.rs"), "pub fn ok() -> u32 { 1 }\n").unwrap();
+        fs::write(
+            mdir.join("src/query/seek_danger_tests.rs"),
+            "#[test]\nfn t() { let _ = env!(\"CARGO_MANIFEST_DIR\"); }\n",
+        )
+        .unwrap();
+
+        let mut env = HashMap::new();
+        env.insert(
+            "CARGO_MANIFEST_DIR".to_string(),
+            mdir.to_string_lossy().into_owned(),
+        );
+
+        let with_skip = collect_normalized_env_with_options(
+            &env,
+            Some(mdir),
+            None,
+            &[],
+            &EnvDiscoveryOptions {
+                input_rs: Some(&lib_rs),
+                auto_discovery: true,
+                skip_cfg_test_modules: true,
+                ..Default::default()
+            },
+        );
+        assert!(!with_skip.uses_canonical_path_env_macro);
+        assert!(with_skip.rs_scan_completed);
+
+        let without_skip = collect_normalized_env_with_options(
+            &env,
+            Some(mdir),
+            None,
+            &[],
+            &EnvDiscoveryOptions {
+                input_rs: Some(&lib_rs),
+                auto_discovery: true,
+                skip_cfg_test_modules: false,
+                ..Default::default()
+            },
+        );
+        assert!(without_skip.uses_canonical_path_env_macro);
+    }
+
+    #[test]
+    fn skip_cfg_test_modules_keeps_dual_declared_and_real_modules() {
+        let dir = tempfile::tempdir().unwrap();
+        let mdir = dir.path();
+        fs::create_dir_all(mdir.join("src")).unwrap();
+        let lib_rs = mdir.join("src/lib.rs");
+        fs::write(
+            &lib_rs,
+            "#[cfg(test)]\nmod dual;\n#[cfg(not(test))]\nmod dual;\nmod real;\n",
+        )
+        .unwrap();
+        fs::write(
+            mdir.join("src/dual.rs"),
+            "pub const P: &str = env!(\"CARGO_MANIFEST_DIR\");\n",
+        )
+        .unwrap();
+        fs::write(mdir.join("src/real.rs"), "pub fn ok() {}\n").unwrap();
+
+        let env = HashMap::new();
+        let res = collect_normalized_env_with_options(
+            &env,
+            Some(mdir),
+            None,
+            &[],
+            &EnvDiscoveryOptions {
+                input_rs: Some(&lib_rs),
+                auto_discovery: true,
+                skip_cfg_test_modules: true,
+                ..Default::default()
+            },
+        );
+        assert!(res.uses_canonical_path_env_macro);
     }
 }
