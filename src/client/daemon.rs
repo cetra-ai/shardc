@@ -120,6 +120,8 @@ const BG_BS_PUT_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_QUEUED_BG_LOCAL_AC_PUTS: usize = 256;
 const BG_LOCAL_AC_PUT_FINISH_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const BG_LOCAL_AC_PUT_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+const LOCAL_AC_TOUCH_BATCH_DELAY: Duration = Duration::from_millis(250);
+const MAX_PENDING_LOCAL_AC_TOUCHES: usize = 8192;
 const BUILD_TELEMETRY_RPC_TIMEOUT: Duration = Duration::from_secs(2);
 const BUILD_TELEMETRY_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const IMPLICIT_BUILD_IDLE_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
@@ -4615,6 +4617,8 @@ struct DaemonState {
     bg_local_ac_puts_in_flight: Arc<AtomicUsize>,
     bg_local_ac_puts_notify: Arc<tokio::sync::Notify>,
     bg_local_ac_put_queue_sem: Arc<tokio::sync::Semaphore>,
+    local_ac_touch_queue: Arc<std::sync::Mutex<Vec<(String, String, String, String)>>>,
+    local_ac_touch_flusher_active: Arc<AtomicBool>,
     tree_cache: Arc<TreeBundleCache>,
     batch_cas_unsupported: Arc<std::sync::Mutex<HashMap<String, u64>>>,
     session_leases: Arc<Mutex<HashMap<String, CoordinatorSessionLease>>>,
@@ -4737,6 +4741,50 @@ impl DaemonState {
             }
         })
         .await;
+    }
+
+    fn enqueue_local_ac_touch_hit(
+        &self,
+        local_ac: Arc<crate::client::local_ac::LocalActionCache>,
+        coordinator_url: String,
+        tenant_scope: String,
+        workspace_key: String,
+        action_key: String,
+    ) {
+        let should_spawn = {
+            let mut q = self
+                .local_ac_touch_queue
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if q.len() < MAX_PENDING_LOCAL_AC_TOUCHES {
+                q.push((coordinator_url, tenant_scope, workspace_key, action_key));
+            }
+            self.local_ac_touch_flusher_active
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        };
+        if should_spawn {
+            let queue = Arc::clone(&self.local_ac_touch_queue);
+            let flusher_active = Arc::clone(&self.local_ac_touch_flusher_active);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(LOCAL_AC_TOUCH_BATCH_DELAY).await;
+                    let batch = {
+                        let mut q = queue.lock().unwrap_or_else(|p| p.into_inner());
+                        if q.is_empty() {
+                            flusher_active.store(false, Ordering::Release);
+                            break;
+                        }
+                        std::mem::take(&mut *q)
+                    };
+                    let lac_batch = Arc::clone(&local_ac);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = lac_batch.touch_hit_batch(&batch);
+                    })
+                    .await;
+                }
+            });
+        }
     }
 
     async fn drain_background_telemetry(&self, timeout: Duration) {
@@ -7365,6 +7413,8 @@ pub async fn run_daemon_with_shutdown(
         bg_local_ac_puts_in_flight: Arc::new(AtomicUsize::new(0)),
         bg_local_ac_puts_notify: Arc::new(tokio::sync::Notify::new()),
         bg_local_ac_put_queue_sem: Arc::new(tokio::sync::Semaphore::new(MAX_QUEUED_BG_LOCAL_AC_PUTS)),
+        local_ac_touch_queue: Arc::new(std::sync::Mutex::new(Vec::new())),
+        local_ac_touch_flusher_active: Arc::new(AtomicBool::new(false)),
         tree_cache: Arc::new(TreeBundleCache::new(
             TREE_BUNDLE_META_CACHE_MAX_ENTRIES,
             TREE_BUNDLE_BYTE_CACHE_MAX_BYTES,
@@ -14265,33 +14315,43 @@ async fn execute_remote_pipeline_with_delta(
         && !state.is_verify_and_pin_unsupported(coordinator_url, current_channel_gen)
     {
         let tenant_scope = state.transport.tenant_scope();
-        let local_ac_lookup = Arc::clone(local_ac);
-        let coord_owned = coordinator_url.to_string();
-        let tenant_owned = tenant_scope.clone();
-        let ak_owned = action_key.to_string();
-        let sec_owned = secondary_action_key.clone();
-        let bc_owned = bitcode_action_key.clone();
         let lookup_res: Option<(
             crate::client::local_ac::LocalAcEntry,
             crate::client::local_ac::ScopeMeta,
-        )> = tokio::task::spawn_blocking(move || {
-            let entry = local_ac_lookup
-                .get(
-                    &coord_owned,
-                    &tenant_owned,
-                    &ak_owned,
-                    sec_owned.as_deref(),
-                    bc_owned.as_deref(),
-                )
-                .ok()??;
-            let scope_meta = local_ac_lookup
-                .get_scope_meta(&coord_owned, &tenant_owned)
-                .ok()??;
-            Some((entry, scope_meta))
-        })
-        .await
-        .ok()
-        .flatten();
+        )> = if !local_ac.might_contain_any(
+            coordinator_url,
+            &tenant_scope,
+            action_key,
+            secondary_action_key.as_deref(),
+            bitcode_action_key.as_deref(),
+        ) {
+            None
+        } else {
+            let local_ac_lookup = Arc::clone(local_ac);
+            let coord_owned = coordinator_url.to_string();
+            let tenant_owned = tenant_scope.clone();
+            let ak_owned = action_key.to_string();
+            let sec_owned = secondary_action_key.clone();
+            let bc_owned = bitcode_action_key.clone();
+            tokio::task::spawn_blocking(move || {
+                let entry = local_ac_lookup
+                    .get(
+                        &coord_owned,
+                        &tenant_owned,
+                        &ak_owned,
+                        sec_owned.as_deref(),
+                        bc_owned.as_deref(),
+                    )
+                    .ok()??;
+                let scope_meta = local_ac_lookup
+                    .get_scope_meta(&coord_owned, &tenant_owned)
+                    .ok()??;
+                Some((entry, scope_meta))
+            })
+            .await
+            .ok()
+            .flatten()
+        };
         if let Some((entry, scope_meta)) = lookup_res
             && linked_glibc_compatible_for_request(&req, &entry.result)
             && (!is_linked_binary
@@ -14480,19 +14540,13 @@ async fn execute_remote_pipeline_with_delta(
                     stats.output_files = entry.result.outputs.len() as u32;
                     stats.orig_compile_ms = entry.result.orig_compile_ms;
                     stats.orig_worker_speed_score = entry.result.orig_worker_speed_score;
-                    let local_ac_touch = Arc::clone(local_ac);
-                    let coord_touch = coordinator_url.to_string();
-                    let tenant_touch = tenant_scope.clone();
-                    let ws_touch = workspace_key.clone();
-                    let ak_touch = entry.matched_action_key.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        let _ = local_ac_touch.touch_hit(
-                            &coord_touch,
-                            &tenant_touch,
-                            &ws_touch,
-                            &ak_touch,
-                        );
-                    });
+                    state.enqueue_local_ac_touch_hit(
+                        Arc::clone(local_ac),
+                        coordinator_url.to_string(),
+                        tenant_scope.clone(),
+                        workspace_key.clone(),
+                        entry.matched_action_key.clone(),
+                    );
                     state.mark_remote_digests_known(
                         coordinator_url,
                         required_remote,
@@ -23648,6 +23702,8 @@ esac
             bg_local_ac_puts_in_flight: Arc::new(AtomicUsize::new(0)),
             bg_local_ac_puts_notify: Arc::new(tokio::sync::Notify::new()),
             bg_local_ac_put_queue_sem: Arc::new(tokio::sync::Semaphore::new(MAX_QUEUED_BG_LOCAL_AC_PUTS)),
+            local_ac_touch_queue: Arc::new(std::sync::Mutex::new(Vec::new())),
+            local_ac_touch_flusher_active: Arc::new(AtomicBool::new(false)),
             tree_cache: Arc::new(TreeBundleCache::new(
                 TREE_BUNDLE_META_CACHE_MAX_ENTRIES,
                 TREE_BUNDLE_BYTE_CACHE_MAX_BYTES,
@@ -23804,6 +23860,8 @@ esac
             bg_local_ac_puts_in_flight: Arc::new(AtomicUsize::new(0)),
             bg_local_ac_puts_notify: Arc::new(tokio::sync::Notify::new()),
             bg_local_ac_put_queue_sem: Arc::new(tokio::sync::Semaphore::new(MAX_QUEUED_BG_LOCAL_AC_PUTS)),
+            local_ac_touch_queue: Arc::new(std::sync::Mutex::new(Vec::new())),
+            local_ac_touch_flusher_active: Arc::new(AtomicBool::new(false)),
             tree_cache: Arc::new(TreeBundleCache::new(
                 TREE_BUNDLE_META_CACHE_MAX_ENTRIES,
                 TREE_BUNDLE_BYTE_CACHE_MAX_BYTES,
@@ -24034,6 +24092,8 @@ esac
             bg_local_ac_puts_in_flight: Arc::new(AtomicUsize::new(0)),
             bg_local_ac_puts_notify: Arc::new(tokio::sync::Notify::new()),
             bg_local_ac_put_queue_sem: Arc::new(tokio::sync::Semaphore::new(MAX_QUEUED_BG_LOCAL_AC_PUTS)),
+            local_ac_touch_queue: Arc::new(std::sync::Mutex::new(Vec::new())),
+            local_ac_touch_flusher_active: Arc::new(AtomicBool::new(false)),
             tree_cache: Arc::new(TreeBundleCache::new(
                 TREE_BUNDLE_META_CACHE_MAX_ENTRIES,
                 TREE_BUNDLE_BYTE_CACHE_MAX_BYTES,
@@ -25228,6 +25288,8 @@ esac
             bg_local_ac_puts_in_flight: Arc::new(AtomicUsize::new(0)),
             bg_local_ac_puts_notify: Arc::new(tokio::sync::Notify::new()),
             bg_local_ac_put_queue_sem: Arc::new(tokio::sync::Semaphore::new(MAX_QUEUED_BG_LOCAL_AC_PUTS)),
+            local_ac_touch_queue: Arc::new(std::sync::Mutex::new(Vec::new())),
+            local_ac_touch_flusher_active: Arc::new(AtomicBool::new(false)),
             tree_cache: Arc::new(TreeBundleCache::new(
                 TREE_BUNDLE_META_CACHE_MAX_ENTRIES,
                 TREE_BUNDLE_BYTE_CACHE_MAX_BYTES,
@@ -44866,6 +44928,8 @@ esac
                 bg_local_ac_puts_in_flight: Arc::new(AtomicUsize::new(0)),
                 bg_local_ac_puts_notify: Arc::new(tokio::sync::Notify::new()),
                 bg_local_ac_put_queue_sem: Arc::new(tokio::sync::Semaphore::new(MAX_QUEUED_BG_LOCAL_AC_PUTS)),
+                local_ac_touch_queue: Arc::new(std::sync::Mutex::new(Vec::new())),
+                local_ac_touch_flusher_active: Arc::new(AtomicBool::new(false)),
                 tree_cache: Arc::new(TreeBundleCache::new(
                     TREE_BUNDLE_META_CACHE_MAX_ENTRIES,
                     TREE_BUNDLE_BYTE_CACHE_MAX_BYTES,
@@ -50586,6 +50650,90 @@ esac
     }
 
     #[tokio::test]
+    async fn local_ac_enqueue_touch_hit_batches_and_flushes() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = make_daemon_state_for_test(dir.path());
+        let lac = Arc::clone(state.local_ac.as_ref().unwrap());
+        let coord = "http://coord.touch-batch-test:50051";
+        let scope = "tenant-a";
+        lac.set_scope_meta(coord, scope, "ep-1", 1024).unwrap();
+
+        let d1 = blake3::hash(b"remote-artifact-1").to_hex().to_string();
+        let d2 = blake3::hash(b"remote-artifact-2").to_hex().to_string();
+
+        let make_res = |rel_path: &str, digest: &str| ActionResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            outputs: vec![OutputFile {
+                rel_path: rel_path.to_string(),
+                digest: digest.to_string(),
+                size_bytes: 17,
+                is_executable: false,
+            }],
+            linked_glibc: None,
+            orig_compile_ms: 10,
+            orig_worker_speed_score: 1.0,
+            embeds_canonical_src_path: false,
+            embeds_canonical_out_path: false,
+        };
+
+        assert!(
+            lac.put_if_epoch_matches(
+                coord,
+                scope,
+                "ws-origin",
+                "ep-1",
+                "ak-1",
+                &make_res("deps/libone.rlib", &d1),
+                &HashMap::new(),
+            )
+            .unwrap()
+        );
+        assert!(
+            lac.put_if_epoch_matches(
+                coord,
+                scope,
+                "ws-origin",
+                "ep-1",
+                "ak-2",
+                &make_res("deps/libtwo.rlib", &d2),
+                &HashMap::new(),
+            )
+            .unwrap()
+        );
+
+        for ak in ["ak-1", "ak-2", "ak-1", "ak-2", "ak-1"] {
+            state.enqueue_local_ac_touch_hit(
+                Arc::clone(&lac),
+                coord.to_string(),
+                scope.to_string(),
+                "ws-hit".to_string(),
+                ak.to_string(),
+            );
+        }
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let digests = lac
+                .recent_remote_digests_for_workspace(coord, scope, "ws-hit", 10)
+                .unwrap();
+            let active = state.local_ac_touch_flusher_active.load(Ordering::Acquire);
+            if digests.len() == 2 && !active {
+                let got: HashSet<String> = digests.into_iter().collect();
+                assert_eq!(got, HashSet::from([d1, d2]));
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!(
+                    "timed out waiting for touch_hit batch flush (digests={digests:?}, flusher_active={active})"
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    #[tokio::test]
     async fn bg_local_ac_put_drains_on_finish_build_and_reads_small_blobs_before_return() {
         use tokio::net::UnixListener;
 
@@ -51483,6 +51631,8 @@ esac
             bg_local_ac_puts_in_flight: Arc::new(AtomicUsize::new(0)),
             bg_local_ac_puts_notify: Arc::new(tokio::sync::Notify::new()),
             bg_local_ac_put_queue_sem: Arc::new(tokio::sync::Semaphore::new(MAX_QUEUED_BG_LOCAL_AC_PUTS)),
+            local_ac_touch_queue: Arc::new(std::sync::Mutex::new(Vec::new())),
+            local_ac_touch_flusher_active: Arc::new(AtomicBool::new(false)),
             tree_cache: Arc::new(TreeBundleCache::new(
                 TREE_BUNDLE_META_CACHE_MAX_ENTRIES,
                 TREE_BUNDLE_BYTE_CACHE_MAX_BYTES,
@@ -51809,6 +51959,8 @@ esac
                 bg_local_ac_puts_in_flight: Arc::new(AtomicUsize::new(0)),
                 bg_local_ac_puts_notify: Arc::new(tokio::sync::Notify::new()),
                 bg_local_ac_put_queue_sem: Arc::new(tokio::sync::Semaphore::new(MAX_QUEUED_BG_LOCAL_AC_PUTS)),
+                local_ac_touch_queue: Arc::new(std::sync::Mutex::new(Vec::new())),
+                local_ac_touch_flusher_active: Arc::new(AtomicBool::new(false)),
                 tree_cache: Arc::clone(&base_state.tree_cache),
                 batch_cas_unsupported: Arc::new(std::sync::Mutex::new(HashMap::new())),
                 session_leases: Arc::new(Mutex::new(HashMap::new())),
@@ -52236,6 +52388,8 @@ esac
                 bg_local_ac_puts_in_flight: Arc::new(AtomicUsize::new(0)),
                 bg_local_ac_puts_notify: Arc::new(tokio::sync::Notify::new()),
                 bg_local_ac_put_queue_sem: Arc::new(tokio::sync::Semaphore::new(MAX_QUEUED_BG_LOCAL_AC_PUTS)),
+                local_ac_touch_queue: Arc::new(std::sync::Mutex::new(Vec::new())),
+                local_ac_touch_flusher_active: Arc::new(AtomicBool::new(false)),
                 tree_cache: Arc::clone(&base_state.tree_cache),
                 batch_cas_unsupported: Arc::new(std::sync::Mutex::new(HashMap::new())),
                 session_leases: Arc::new(Mutex::new(HashMap::new())),
@@ -52870,6 +53024,8 @@ esac
                 bg_local_ac_puts_in_flight: Arc::new(AtomicUsize::new(0)),
                 bg_local_ac_puts_notify: Arc::new(tokio::sync::Notify::new()),
                 bg_local_ac_put_queue_sem: Arc::new(tokio::sync::Semaphore::new(MAX_QUEUED_BG_LOCAL_AC_PUTS)),
+                local_ac_touch_queue: Arc::new(std::sync::Mutex::new(Vec::new())),
+                local_ac_touch_flusher_active: Arc::new(AtomicBool::new(false)),
                 tree_cache: Arc::clone(&base_state.tree_cache),
                 batch_cas_unsupported: Arc::new(std::sync::Mutex::new(HashMap::new())),
                 session_leases: Arc::new(Mutex::new(HashMap::new())),
@@ -53328,6 +53484,8 @@ esac
             bg_local_ac_puts_in_flight: Arc::new(AtomicUsize::new(0)),
             bg_local_ac_puts_notify: Arc::new(tokio::sync::Notify::new()),
             bg_local_ac_put_queue_sem: Arc::new(tokio::sync::Semaphore::new(MAX_QUEUED_BG_LOCAL_AC_PUTS)),
+            local_ac_touch_queue: Arc::new(std::sync::Mutex::new(Vec::new())),
+            local_ac_touch_flusher_active: Arc::new(AtomicBool::new(false)),
             tree_cache: Arc::clone(&base_state.tree_cache),
             batch_cas_unsupported: Arc::new(std::sync::Mutex::new(HashMap::new())),
             session_leases: Arc::new(Mutex::new(HashMap::new())),
