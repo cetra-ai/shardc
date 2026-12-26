@@ -65,6 +65,27 @@ pub struct RlibPair {
     pub digest: String,
 }
 
+pub const DAG_BUNDLE_VERSION: u32 = 2;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DagBundle {
+    pub v: u32,
+    pub deps: Vec<DepEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub native_libs: Vec<NativeLibSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rmeta_pair: Option<RmetaPair>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rlib_pair: Option<RlibPair>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_glibc: Option<(u32, u32)>,
+}
+
+enum LoadedDagFile {
+    V1Deps(Vec<DepEntry>),
+    V2Bundle(DagBundle),
+}
+
 fn is_valid_dep_filename(filename: &str) -> bool {
     !filename.is_empty()
         && filename != "."
@@ -771,6 +792,17 @@ impl DagReadCache {
         guard.insert(key, val);
     }
 
+    fn remove_map<V>(
+        lock: &RwLock<HashMap<(PathBuf, String), V>>,
+        root: &Path,
+        digest: &str,
+    ) {
+        let key = (root.to_path_buf(), digest.to_string());
+        lock.write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+    }
+
     fn contains_set(
         lock: &RwLock<HashSet<(PathBuf, String)>>,
         root: &Path,
@@ -870,8 +902,84 @@ impl DagStore {
         Ok(())
     }
 
+    fn validate_bundle_pairs(bundle: &DagBundle) -> anyhow::Result<()> {
+        if let Some(ref pair) = bundle.rmeta_pair {
+            CasStore::validate_digest(&pair.digest)?;
+            anyhow::ensure!(
+                is_valid_rmeta_filename(&pair.filename),
+                "invalid rmeta pair filename: {:?}",
+                pair.filename
+            );
+        }
+        if let Some(ref pair) = bundle.rlib_pair {
+            CasStore::validate_digest(&pair.digest)?;
+            anyhow::ensure!(
+                is_valid_rlib_filename(&pair.filename),
+                "invalid rlib pair filename: {:?}",
+                pair.filename
+            );
+        }
+        Ok(())
+    }
+
+    fn load_entry_file(&self, output_digest: &str) -> anyhow::Result<Option<LoadedDagFile>> {
+        let path = self.entry_path(output_digest)?;
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let first_non_ws = bytes.iter().copied().find(|b| !b.is_ascii_whitespace());
+        match first_non_ws {
+            Some(b'[') => {
+                let deps: Vec<DepEntry> = serde_json::from_slice(&bytes)?;
+                Ok(Some(LoadedDagFile::V1Deps(deps)))
+            }
+            Some(b'{') => {
+                let bundle: DagBundle = serde_json::from_slice(&bytes)?;
+                if bundle.v != DAG_BUNDLE_VERSION {
+                    return Ok(None);
+                }
+                Ok(Some(LoadedDagFile::V2Bundle(bundle)))
+            }
+            _ => {
+                let deps: Vec<DepEntry> = serde_json::from_slice(&bytes)?;
+                Ok(Some(LoadedDagFile::V1Deps(deps)))
+            }
+        }
+    }
+
+    /// Atomically persists a coalesced V2 `DagBundle` to `<output_digest>.json`.
+    pub fn record_bundle(&self, output_digest: &str, bundle: &DagBundle) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            bundle.v == DAG_BUNDLE_VERSION,
+            "unexpected DagBundle version: {}",
+            bundle.v
+        );
+        let stripped;
+        let to_write = if self.skip_bidirectional_pair_writes
+            && (bundle.rmeta_pair.is_some() || bundle.rlib_pair.is_some())
+        {
+            stripped = DagBundle {
+                rmeta_pair: None,
+                rlib_pair: None,
+                ..bundle.clone()
+            };
+            &stripped
+        } else {
+            bundle
+        };
+        Self::validate_bundle_pairs(to_write)?;
+        let final_path = self.entry_path(output_digest)?;
+        Self::write_json_atomic(&final_path, to_write)
+    }
+
     pub fn record(&self, output_digest: &str, deps: &[DepEntry]) -> anyhow::Result<()> {
         let final_path = self.entry_path(output_digest)?;
+        if let Ok(Some(LoadedDagFile::V2Bundle(mut b))) = self.load_entry_file(output_digest) {
+            b.deps = deps.to_vec();
+            return Self::write_json_atomic(&final_path, &b);
+        }
         Self::write_json_atomic(&final_path, &deps)
     }
 
@@ -881,7 +989,7 @@ impl DagStore {
         {
             return Ok(Some(cached));
         }
-        self.load_uncached(output_digest)
+        self.load_from_disk(output_digest, false)
     }
 
     /// Reads `<output_digest>.json` directly from disk, bypassing `DagReadCache`,
@@ -892,22 +1000,80 @@ impl DagStore {
     /// (e.g. `SHARDC_NO_CACHE=1` Run 1A followed by cloud-AC-hit Run 1D in the same
     /// daemon), making `DagReadCache.deps` stale until refreshed.
     pub fn load_uncached(&self, output_digest: &str) -> anyhow::Result<Option<Vec<DepEntry>>> {
-        let path = self.entry_path(output_digest)?;
-        match fs::read(&path) {
-            Ok(bytes) => {
-                let entries: Vec<DepEntry> = serde_json::from_slice(&bytes)?;
+        self.load_from_disk(output_digest, true)
+    }
+
+    fn load_from_disk(
+        &self,
+        output_digest: &str,
+        refresh_stale: bool,
+    ) -> anyhow::Result<Option<Vec<DepEntry>>> {
+        match self.load_entry_file(output_digest)? {
+            None => Ok(None),
+            Some(LoadedDagFile::V1Deps(deps)) => {
                 if let Some(ref cache) = self.cache {
                     DagReadCache::insert_map(
                         &cache.deps,
                         &self.root,
                         output_digest,
-                        entries.clone(),
+                        deps.clone(),
                     );
                 }
-                Ok(Some(entries))
+                Ok(Some(deps))
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e.into()),
+            Some(LoadedDagFile::V2Bundle(b)) => {
+                if let Some(ref cache) = self.cache {
+                    DagReadCache::insert_map(
+                        &cache.deps,
+                        &self.root,
+                        output_digest,
+                        b.deps.clone(),
+                    );
+                    DagReadCache::insert_map(
+                        &cache.native_libs,
+                        &self.root,
+                        output_digest,
+                        b.native_libs,
+                    );
+                    if let Some(pair) = b.rmeta_pair.filter(|p| {
+                        CasStore::validate_digest(&p.digest).is_ok()
+                            && is_valid_rmeta_filename(&p.filename)
+                    }) {
+                        DagReadCache::insert_map(
+                            &cache.rmeta_pairs,
+                            &self.root,
+                            output_digest,
+                            pair,
+                        );
+                    } else if refresh_stale {
+                        DagReadCache::remove_map(&cache.rmeta_pairs, &self.root, output_digest);
+                    }
+                    if let Some(pair) = b.rlib_pair.filter(|p| {
+                        CasStore::validate_digest(&p.digest).is_ok()
+                            && is_valid_rlib_filename(&p.filename)
+                    }) {
+                        DagReadCache::insert_map(
+                            &cache.rlib_pairs,
+                            &self.root,
+                            output_digest,
+                            pair,
+                        );
+                    } else if refresh_stale {
+                        DagReadCache::remove_map(&cache.rlib_pairs, &self.root, output_digest);
+                    }
+                    if let Some(ver) = b.linked_glibc {
+                        DagReadCache::insert_map(
+                            &cache.linked_glibc,
+                            &self.root,
+                            output_digest,
+                            ver,
+                        );
+                    } else if refresh_stale {
+                        DagReadCache::remove_map(&cache.linked_glibc, &self.root, output_digest);
+                    }
+                }
+                Ok(Some(b.deps))
+            }
         }
     }
 
@@ -938,6 +1104,11 @@ impl DagStore {
             filename: rmeta_filename.to_string(),
             digest: rmeta_digest.to_string(),
         };
+        if let Ok(Some(LoadedDagFile::V2Bundle(mut b))) = self.load_entry_file(rlib_digest) {
+            let entry_path = self.entry_path(rlib_digest)?;
+            b.rmeta_pair = Some(pair);
+            return Self::write_json_atomic(&entry_path, &b);
+        }
         Self::write_json_atomic(&final_path, &pair)
     }
 
@@ -946,6 +1117,21 @@ impl DagStore {
             && let Some(cached) = DagReadCache::get_map(&cache.rmeta_pairs, &self.root, rlib_digest)
         {
             return Ok(Some(cached));
+        }
+        if let Some(LoadedDagFile::V2Bundle(b)) = self.load_entry_file(rlib_digest)?
+            && let Some(pair) = b.rmeta_pair
+            && CasStore::validate_digest(&pair.digest).is_ok()
+            && is_valid_rmeta_filename(&pair.filename)
+        {
+            if let Some(ref cache) = self.cache {
+                DagReadCache::insert_map(
+                    &cache.rmeta_pairs,
+                    &self.root,
+                    rlib_digest,
+                    pair.clone(),
+                );
+            }
+            return Ok(Some(pair));
         }
         let path = self.rmeta_pair_path(rlib_digest)?;
         let bytes = match fs::read(&path) {
@@ -997,6 +1183,11 @@ impl DagStore {
             filename: rlib_filename.to_string(),
             digest: rlib_digest.to_string(),
         };
+        if let Ok(Some(LoadedDagFile::V2Bundle(mut b))) = self.load_entry_file(rmeta_digest) {
+            let entry_path = self.entry_path(rmeta_digest)?;
+            b.rlib_pair = Some(pair);
+            return Self::write_json_atomic(&entry_path, &b);
+        }
         Self::write_json_atomic(&final_path, &pair)
     }
 
@@ -1009,24 +1200,50 @@ impl DagStore {
         self.load_rlib_pair_uncached(rmeta_digest)
     }
 
-    /// Reads `<rmeta_digest>.rlib.json` directly from disk, bypassing `DagReadCache`,
-    /// and updates the cache with the latest mapping if present.
+    /// Reads `<rmeta_digest>.json` (V2 bundle) or `<rmeta_digest>.rlib.json` directly from disk,
+    /// bypassing `DagReadCache`, and updates the cache with the latest mapping if present.
     ///
     /// Needed because a deterministic `.rmeta` digest can be paired with a newer `.rlib`
     /// digest across builds (e.g., `SHARDC_NO_CACHE=1` or speculative `fast-rmeta` Phase A
     /// followed by Phase B overwriting `<rmeta_digest>.rlib.json`) while the daemon's
     /// `DagReadCache` still holds the previous build's `RlibPair`.
     pub fn load_rlib_pair_uncached(&self, rmeta_digest: &str) -> anyhow::Result<Option<RlibPair>> {
+        let mut saw_v2_bundle = false;
+        if let Some(LoadedDagFile::V2Bundle(b)) = self.load_entry_file(rmeta_digest)? {
+            saw_v2_bundle = true;
+            if let Some(pair) = b.rlib_pair
+                && CasStore::validate_digest(&pair.digest).is_ok()
+                && is_valid_rlib_filename(&pair.filename)
+            {
+                if let Some(ref cache) = self.cache {
+                    DagReadCache::insert_map(
+                        &cache.rlib_pairs,
+                        &self.root,
+                        rmeta_digest,
+                        pair.clone(),
+                    );
+                }
+                return Ok(Some(pair));
+            }
+        }
         let path = self.rlib_pair_path(rmeta_digest)?;
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if saw_v2_bundle && let Some(ref cache) = self.cache {
+                    DagReadCache::remove_map(&cache.rlib_pairs, &self.root, rmeta_digest);
+                }
+                return Ok(None);
+            }
             Err(e) => return Err(e.into()),
         };
         let pair: RlibPair = serde_json::from_slice(&bytes)?;
         if CasStore::validate_digest(&pair.digest).is_err()
             || !is_valid_rlib_filename(&pair.filename)
         {
+            if saw_v2_bundle && let Some(ref cache) = self.cache {
+                DagReadCache::remove_map(&cache.rlib_pairs, &self.root, rmeta_digest);
+            }
             return Ok(None);
         }
         if let Some(ref cache) = self.cache {
@@ -1051,11 +1268,17 @@ impl DagStore {
             .join(format!("{digest}.glibc.json")))
     }
 
-    /// Atomically persists `<digest>.glibc.json` recording the glibc version `(major, minor)`
-    /// against which a `.so` artifact (`digest`) was linked (`G_built`).
+    /// Atomically persists `<digest>.glibc.json` (or updates an existing V2 `<digest>.json`)
+    /// recording the glibc version `(major, minor)` against which a `.so` artifact (`digest`)
+    /// was linked (`G_built`).
     /// Automatically covered by `prune_expired_dag_files` (which sweeps all `*.json` files).
     pub fn record_linked_glibc(&self, digest: &str, glibc: (u32, u32)) -> anyhow::Result<()> {
         let final_path = self.linked_glibc_path(digest)?;
+        if let Ok(Some(LoadedDagFile::V2Bundle(mut b))) = self.load_entry_file(digest) {
+            let entry_path = self.entry_path(digest)?;
+            b.linked_glibc = Some(glibc);
+            return Self::write_json_atomic(&entry_path, &b);
+        }
         let record = LinkedGlibcRecord {
             major: glibc.0,
             minor: glibc.1,
@@ -1069,6 +1292,14 @@ impl DagStore {
             && let Some(cached) = DagReadCache::get_map(&cache.linked_glibc, &self.root, digest)
         {
             return Ok(Some(cached));
+        }
+        if let Some(LoadedDagFile::V2Bundle(b)) = self.load_entry_file(digest)?
+            && let Some(ver) = b.linked_glibc
+        {
+            if let Some(ref cache) = self.cache {
+                DagReadCache::insert_map(&cache.linked_glibc, &self.root, digest, ver);
+            }
+            return Ok(Some(ver));
         }
         let path = self.linked_glibc_path(digest)?;
         let bytes = match fs::read(&path) {
@@ -1095,7 +1326,8 @@ impl DagStore {
             .join(format!("{digest}.libs.json")))
     }
 
-    /// Atomically persists `<output_digest>.libs.json` recording path-independent `-l` specs.
+    /// Atomically persists `<output_digest>.libs.json` (or updates an existing V2 `<output_digest>.json`)
+    /// recording path-independent `-l` specs.
     /// Automatically covered by `prune_expired_dag_files` (which sweeps all `*.json` files).
     pub fn record_native_libs(
         &self,
@@ -1103,6 +1335,11 @@ impl DagStore {
         libs: &[NativeLibSpec],
     ) -> anyhow::Result<()> {
         let final_path = self.native_libs_path(output_digest)?;
+        if let Ok(Some(LoadedDagFile::V2Bundle(mut b))) = self.load_entry_file(output_digest) {
+            let entry_path = self.entry_path(output_digest)?;
+            b.native_libs = libs.to_vec();
+            return Self::write_json_atomic(&entry_path, &b);
+        }
         Self::write_json_atomic(&final_path, &libs)
     }
 
@@ -1112,6 +1349,17 @@ impl DagStore {
             && let Some(cached) = DagReadCache::get_map(&cache.native_libs, &self.root, digest)
         {
             return Ok(Some(cached));
+        }
+        if let Some(LoadedDagFile::V2Bundle(b)) = self.load_entry_file(digest)? {
+            if let Some(ref cache) = self.cache {
+                DagReadCache::insert_map(
+                    &cache.native_libs,
+                    &self.root,
+                    digest,
+                    b.native_libs.clone(),
+                );
+            }
+            return Ok(Some(b.native_libs));
         }
         let path = self.native_libs_path(digest)?;
         let bytes = match fs::read(&path) {
@@ -5133,5 +5381,333 @@ mod tests {
         let roundtripped = ResolvedDeps::from(decoded_wire);
 
         assert_eq!(roundtripped, original);
+    }
+
+    #[test]
+    fn v2_bundle_roundtrip_populates_all_fields_and_empty_native_libs_is_some() {
+        let tmp = TempDir::new().unwrap();
+        let dag_root = tmp.path().join("dag");
+        let cache = Arc::new(DagReadCache::default());
+        let dag = DagStore::with_read_cache(dag_root.clone(), cache.clone());
+
+        let out_digest = blake3::hash(b"out").to_hex().to_string();
+        let dep_digest = blake3::hash(b"dep").to_hex().to_string();
+        let rmeta_digest = blake3::hash(b"rmeta").to_hex().to_string();
+        let rlib_digest = blake3::hash(b"rlib").to_hex().to_string();
+
+        let bundle = DagBundle {
+            v: DAG_BUNDLE_VERSION,
+            deps: vec![DepEntry {
+                filename: "libdep-111.rlib".to_string(),
+                digest: dep_digest,
+                artifact_kind: ArtifactKind::Rlib,
+            }],
+            native_libs: Vec::new(),
+            rmeta_pair: Some(RmetaPair {
+                filename: "libout-222.rmeta".to_string(),
+                digest: rmeta_digest.clone(),
+            }),
+            rlib_pair: Some(RlibPair {
+                filename: "libout-222.rlib".to_string(),
+                digest: rlib_digest.clone(),
+            }),
+            linked_glibc: Some((2, 35)),
+        };
+
+        dag.record_bundle(&out_digest, &bundle).unwrap();
+
+        let entry_path = dag.entry_path(&out_digest).unwrap();
+        assert!(entry_path.is_file());
+        assert!(!dag.native_libs_path(&out_digest).unwrap().exists());
+        assert!(!dag.rmeta_pair_path(&out_digest).unwrap().exists());
+        assert!(!dag.rlib_pair_path(&out_digest).unwrap().exists());
+        assert!(!dag.linked_glibc_path(&out_digest).unwrap().exists());
+
+        // Single disk read via load() populates all DagReadCache maps.
+        assert_eq!(dag.load(&out_digest).unwrap().as_ref(), Some(&bundle.deps));
+        assert_eq!(
+            DagReadCache::get_map(&cache.deps, &dag_root, &out_digest).as_ref(),
+            Some(&bundle.deps)
+        );
+        assert_eq!(
+            DagReadCache::get_map(&cache.native_libs, &dag_root, &out_digest),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            DagReadCache::get_map(&cache.rmeta_pairs, &dag_root, &out_digest),
+            bundle.rmeta_pair
+        );
+        assert_eq!(
+            DagReadCache::get_map(&cache.rlib_pairs, &dag_root, &out_digest),
+            bundle.rlib_pair
+        );
+        assert_eq!(
+            DagReadCache::get_map(&cache.linked_glibc, &dag_root, &out_digest),
+            Some((2, 35))
+        );
+
+        // Remove the file on disk and verify all load* methods serve from DagReadCache.
+        fs::remove_file(&entry_path).unwrap();
+        assert_eq!(dag.load_native_libs(&out_digest).unwrap(), Some(Vec::new()));
+        assert_eq!(dag.load_rmeta_pair(&out_digest).unwrap(), bundle.rmeta_pair);
+        assert_eq!(dag.load_rlib_pair(&out_digest).unwrap(), bundle.rlib_pair);
+        assert_eq!(dag.load_linked_glibc(&out_digest).unwrap(), Some((2, 35)));
+    }
+
+    #[test]
+    fn v2_bundle_respects_skip_bidirectional_pair_writes() {
+        let tmp = TempDir::new().unwrap();
+        let dag = DagStore::new(tmp.path().join("dag")).with_skip_bidirectional_pair_writes(true);
+
+        let out_digest = blake3::hash(b"skip-pairs").to_hex().to_string();
+        let dep_digest = blake3::hash(b"dep").to_hex().to_string();
+        let rmeta_digest = blake3::hash(b"rmeta").to_hex().to_string();
+        let rlib_digest = blake3::hash(b"rlib").to_hex().to_string();
+
+        let bundle = DagBundle {
+            v: DAG_BUNDLE_VERSION,
+            deps: vec![DepEntry {
+                filename: "libdep-111.rlib".to_string(),
+                digest: dep_digest,
+                artifact_kind: ArtifactKind::Rlib,
+            }],
+            native_libs: vec![NativeLibSpec {
+                kind: NativeLibKind::Dylib,
+                name: "z".to_string(),
+                verbatim: false,
+                bundle: true,
+            }],
+            rmeta_pair: Some(RmetaPair {
+                filename: "libout-222.rmeta".to_string(),
+                digest: rmeta_digest,
+            }),
+            rlib_pair: Some(RlibPair {
+                filename: "libout-222.rlib".to_string(),
+                digest: rlib_digest,
+            }),
+            linked_glibc: Some((2, 31)),
+        };
+
+        dag.record_bundle(&out_digest, &bundle).unwrap();
+
+        assert_eq!(dag.load(&out_digest).unwrap().as_ref(), Some(&bundle.deps));
+        assert_eq!(
+            dag.load_native_libs(&out_digest).unwrap().as_ref(),
+            Some(&bundle.native_libs)
+        );
+        assert_eq!(dag.load_linked_glibc(&out_digest).unwrap(), Some((2, 31)));
+        assert_eq!(dag.load_rmeta_pair(&out_digest).unwrap(), None);
+        assert_eq!(dag.load_rlib_pair(&out_digest).unwrap(), None);
+    }
+
+    #[test]
+    fn v2_bundle_refresh_on_mismatch_updates_stale_rlib_pair_and_deps() {
+        let tmp = TempDir::new().unwrap();
+        let cache = Arc::new(DagReadCache::default());
+        let dag = DagStore::with_read_cache(tmp.path().join("dag"), cache);
+
+        let rmeta_digest = blake3::hash(b"rmeta-v1").to_hex().to_string();
+        let dep_v1 = blake3::hash(b"dep-v1").to_hex().to_string();
+        let dep_v2 = blake3::hash(b"dep-v2").to_hex().to_string();
+        let rlib_v1 = blake3::hash(b"rlib-v1").to_hex().to_string();
+        let rlib_v2 = blake3::hash(b"rlib-v2").to_hex().to_string();
+
+        let bundle_v1 = DagBundle {
+            v: DAG_BUNDLE_VERSION,
+            deps: vec![DepEntry {
+                filename: "libdep-111.rlib".to_string(),
+                digest: dep_v1,
+                artifact_kind: ArtifactKind::Rlib,
+            }],
+            native_libs: Vec::new(),
+            rmeta_pair: None,
+            rlib_pair: Some(RlibPair {
+                filename: "libfoo-111.rlib".to_string(),
+                digest: rlib_v1.clone(),
+            }),
+            linked_glibc: None,
+        };
+        dag.record_bundle(&rmeta_digest, &bundle_v1).unwrap();
+
+        // Warm DagReadCache with v1.
+        assert_eq!(
+            dag.load(&rmeta_digest).unwrap().as_ref(),
+            Some(&bundle_v1.deps)
+        );
+        assert_eq!(
+            dag.load_rlib_pair(&rmeta_digest).unwrap(),
+            bundle_v1.rlib_pair
+        );
+
+        // Overwrite <digest>.json with v2 (new deps and new rlib_pair).
+        let bundle_v2 = DagBundle {
+            v: DAG_BUNDLE_VERSION,
+            deps: vec![DepEntry {
+                filename: "libdep-222.rlib".to_string(),
+                digest: dep_v2,
+                artifact_kind: ArtifactKind::Rlib,
+            }],
+            native_libs: Vec::new(),
+            rmeta_pair: None,
+            rlib_pair: Some(RlibPair {
+                filename: "libfoo-222.rlib".to_string(),
+                digest: rlib_v2.clone(),
+            }),
+            linked_glibc: None,
+        };
+        dag.record_bundle(&rmeta_digest, &bundle_v2).unwrap();
+
+        // Cached reads still see v1 until uncached refresh is triggered.
+        assert_eq!(
+            dag.load(&rmeta_digest).unwrap().as_ref(),
+            Some(&bundle_v1.deps)
+        );
+        assert_eq!(
+            dag.load_rlib_pair(&rmeta_digest).unwrap(),
+            bundle_v1.rlib_pair
+        );
+
+        // Uncached refresh returns v2 and updates DagReadCache.
+        assert_eq!(
+            dag.load_uncached(&rmeta_digest).unwrap().as_ref(),
+            Some(&bundle_v2.deps)
+        );
+        assert_eq!(
+            dag.load_rlib_pair_uncached(&rmeta_digest).unwrap(),
+            bundle_v2.rlib_pair
+        );
+        assert_eq!(
+            dag.load(&rmeta_digest).unwrap().as_ref(),
+            Some(&bundle_v2.deps)
+        );
+        assert_eq!(
+            dag.load_rlib_pair(&rmeta_digest).unwrap(),
+            bundle_v2.rlib_pair
+        );
+    }
+
+    #[test]
+    fn v1_legacy_files_still_load_cleanly() {
+        let tmp = TempDir::new().unwrap();
+        let cache = Arc::new(DagReadCache::default());
+        let dag = DagStore::with_read_cache(tmp.path().join("dag"), cache);
+
+        let digest = blake3::hash(b"legacy-v1").to_hex().to_string();
+        let dep_digest = blake3::hash(b"legacy-dep").to_hex().to_string();
+        let rmeta_digest = blake3::hash(b"legacy-rmeta").to_hex().to_string();
+        let rlib_digest = blake3::hash(b"legacy-rlib").to_hex().to_string();
+
+        let deps = vec![DepEntry {
+            filename: "liblegacy-111.rlib".to_string(),
+            digest: dep_digest,
+            artifact_kind: ArtifactKind::Rlib,
+        }];
+        let libs = vec![NativeLibSpec {
+            kind: NativeLibKind::Static,
+            name: "ssl".to_string(),
+            verbatim: false,
+            bundle: false,
+        }];
+
+        dag.record(&digest, &deps).unwrap();
+        dag.record_native_libs(&digest, &libs).unwrap();
+        dag.record_rmeta_pair(&digest, "liblegacy-222.rmeta", &rmeta_digest)
+            .unwrap();
+        dag.record_rlib_pair(&digest, "liblegacy-222.rlib", &rlib_digest)
+            .unwrap();
+        dag.record_linked_glibc(&digest, (2, 34)).unwrap();
+
+        assert!(dag.entry_path(&digest).unwrap().is_file());
+        assert!(dag.native_libs_path(&digest).unwrap().is_file());
+        assert!(dag.rmeta_pair_path(&digest).unwrap().is_file());
+        assert!(dag.rlib_pair_path(&digest).unwrap().is_file());
+        assert!(dag.linked_glibc_path(&digest).unwrap().is_file());
+
+        assert_eq!(dag.load(&digest).unwrap(), Some(deps));
+        assert_eq!(dag.load_native_libs(&digest).unwrap(), Some(libs));
+        assert_eq!(
+            dag.load_rmeta_pair(&digest).unwrap(),
+            Some(RmetaPair {
+                filename: "liblegacy-222.rmeta".to_string(),
+                digest: rmeta_digest,
+            })
+        );
+        assert_eq!(
+            dag.load_rlib_pair(&digest).unwrap(),
+            Some(RlibPair {
+                filename: "liblegacy-222.rlib".to_string(),
+                digest: rlib_digest,
+            })
+        );
+        assert_eq!(dag.load_linked_glibc(&digest).unwrap(), Some((2, 34)));
+    }
+
+    #[test]
+    fn v2_standalone_record_methods_update_bundle_in_place() {
+        let tmp = TempDir::new().unwrap();
+        let dag = DagStore::new(tmp.path().join("dag"));
+
+        let digest = blake3::hash(b"v2-inplace").to_hex().to_string();
+        let dep1 = blake3::hash(b"dep1").to_hex().to_string();
+        let dep2 = blake3::hash(b"dep2").to_hex().to_string();
+        let rmeta_digest = blake3::hash(b"rmeta").to_hex().to_string();
+        let rlib_digest = blake3::hash(b"rlib").to_hex().to_string();
+
+        let initial = DagBundle {
+            v: DAG_BUNDLE_VERSION,
+            deps: vec![DepEntry {
+                filename: "libdep1.rlib".to_string(),
+                digest: dep1,
+                artifact_kind: ArtifactKind::Rlib,
+            }],
+            native_libs: Vec::new(),
+            rmeta_pair: None,
+            rlib_pair: None,
+            linked_glibc: None,
+        };
+        dag.record_bundle(&digest, &initial).unwrap();
+
+        let new_deps = vec![DepEntry {
+            filename: "libdep2.rlib".to_string(),
+            digest: dep2,
+            artifact_kind: ArtifactKind::Rlib,
+        }];
+        let new_libs = vec![NativeLibSpec {
+            kind: NativeLibKind::Dylib,
+            name: "m".to_string(),
+            verbatim: false,
+            bundle: true,
+        }];
+
+        dag.record(&digest, &new_deps).unwrap();
+        dag.record_native_libs(&digest, &new_libs).unwrap();
+        dag.record_rmeta_pair(&digest, "libout.rmeta", &rmeta_digest)
+            .unwrap();
+        dag.record_rlib_pair(&digest, "libout.rlib", &rlib_digest)
+            .unwrap();
+        dag.record_linked_glibc(&digest, (2, 36)).unwrap();
+
+        assert!(!dag.native_libs_path(&digest).unwrap().exists());
+        assert!(!dag.rmeta_pair_path(&digest).unwrap().exists());
+        assert!(!dag.rlib_pair_path(&digest).unwrap().exists());
+        assert!(!dag.linked_glibc_path(&digest).unwrap().exists());
+
+        assert_eq!(dag.load(&digest).unwrap(), Some(new_deps));
+        assert_eq!(dag.load_native_libs(&digest).unwrap(), Some(new_libs));
+        assert_eq!(
+            dag.load_rmeta_pair(&digest).unwrap(),
+            Some(RmetaPair {
+                filename: "libout.rmeta".to_string(),
+                digest: rmeta_digest,
+            })
+        );
+        assert_eq!(
+            dag.load_rlib_pair(&digest).unwrap(),
+            Some(RlibPair {
+                filename: "libout.rlib".to_string(),
+                digest: rlib_digest,
+            })
+        );
+        assert_eq!(dag.load_linked_glibc(&digest).unwrap(), Some((2, 36)));
     }
 }
