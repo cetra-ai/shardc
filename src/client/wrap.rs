@@ -6084,6 +6084,7 @@ async fn run_wrap_traced_inner(
                 output: WrapOutput,
                 pipelined_learned_hints: PipelinedLearnedHints,
                 materialized_outputs: Vec<MaterializedOutputInfo>,
+                fast_rmeta_mismatch: bool,
             },
             RetryWithoutTreeBundles,
             Fallback {
@@ -6419,7 +6420,7 @@ async fn run_wrap_traced_inner(
                 real_ws_manifest_root,
                 thinlto_mode,
                 delta_base_digest: String::new(),
-                disable_fast_rmeta: false,
+                disable_fast_rmeta: should_disable_fast_rmeta(client_env),
             };
 
             let effective_ws_root = if !is_workspace_crate {
@@ -6650,6 +6651,7 @@ async fn run_wrap_traced_inner(
                                         output,
                                         pipelined_learned_hints,
                                         materialized_outputs,
+                                        fast_rmeta_mismatch,
                                     } => {
                                         if let Some(tx) = hedge_cancel_tx.take() {
                                             let _ = tx.send(());
@@ -6661,6 +6663,7 @@ async fn run_wrap_traced_inner(
                                             output,
                                             pipelined_learned_hints,
                                             materialized_outputs,
+                                            fast_rmeta_mismatch,
                                         };
                                     }
                                     FinalizeRemoteOutcome::RetryWithoutTreeBundles
@@ -6827,6 +6830,7 @@ async fn run_wrap_traced_inner(
                                                                 pipelined_learned_hints:
                                                                     PipelinedLearnedHints::default(),
                                                                 materialized_outputs: Vec::new(),
+                                                                fast_rmeta_mismatch: false,
                                                             };
                                                         }
                                                         Err(err) => {
@@ -6923,6 +6927,7 @@ async fn run_wrap_traced_inner(
                                                     pipelined_learned_hints:
                                                         PipelinedLearnedHints::default(),
                                                     materialized_outputs: Vec::new(),
+                                                    fast_rmeta_mismatch: false,
                                                 };
                                             }
                                             Err(err) => {
@@ -7049,11 +7054,13 @@ async fn run_wrap_traced_inner(
                                         output,
                                         pipelined_learned_hints,
                                         materialized_outputs,
+                                        fast_rmeta_mismatch,
                                     } => {
                                         break AttemptOutcome::Completed {
                                             output,
                                             pipelined_learned_hints,
                                             materialized_outputs,
+                                            fast_rmeta_mismatch,
                                         };
                                     }
                                     FinalizeRemoteOutcome::RetryWithoutTreeBundles
@@ -7117,9 +7124,10 @@ async fn run_wrap_traced_inner(
 
                 match inner_outcome {
                     AttemptOutcome::Completed {
-                        output,
+                        mut output,
                         pipelined_learned_hints,
                         materialized_outputs,
+                        fast_rmeta_mismatch,
                     } => {
                         let mut keys = Vec::new();
                         if let Some(key) = pipelined_learned_hints.manifest_env_key
@@ -7160,10 +7168,32 @@ async fn run_wrap_traced_inner(
                         if !keys.is_empty() {
                             let _ = dc.record_learned_env(&learned_env_key, &keys).await;
                         }
+                        if fast_rmeta_mismatch {
+                            if let Some(bid) = client_env
+                                .get("SHARDC_BUILD_ID")
+                                .map(String::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                && let Err(err) =
+                                    dc.mark_fast_rmeta_mismatch_retry(bid.to_string()).await
+                            {
+                                tracing::warn!(
+                                    error = %err,
+                                    "failed to mark fast-rmeta mismatch retry on daemon"
+                                );
+                            }
+                            let crate_name =
+                                classified.crate_name.as_deref().unwrap_or("<unknown>");
+                            eprintln!(
+                                "shardc: fast-rmeta mismatch on {crate_name}; retrying cleanly with stock rustc"
+                            );
+                            output.exit_code = 1;
+                        }
                         break 'reactive AttemptOutcome::Completed {
                             output,
                             pipelined_learned_hints,
                             materialized_outputs,
+                            fast_rmeta_mismatch,
                         };
                     }
                     AttemptOutcome::RetryWithoutTreeBundles => {
@@ -7951,7 +7981,7 @@ async fn run_wrap_traced_inner(
         real_ws_manifest_root: String::new(),
         thinlto_mode: 0,
         delta_base_digest: String::new(),
-        disable_fast_rmeta: false,
+        disable_fast_rmeta: true,
     };
 
     let emit_renames = build_extra_filename_emit_renames(
@@ -8320,6 +8350,22 @@ pub struct LocalCargoStatusJson {
     pub local_rustc: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub local_rustc_supported: Option<bool>,
+}
+
+fn fast_rmeta_disabled_by_env(env: &HashMap<String, String>) -> bool {
+    env.get("SHARDC_FAST_RMETA").is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        )
+    })
+}
+
+fn should_disable_fast_rmeta(client_env: &HashMap<String, String>) -> bool {
+    fast_rmeta_disabled_by_env(client_env)
+        || client_env
+            .get("SHARDC_BUILD_ID")
+            .is_none_or(|v| v.trim().is_empty())
 }
 
 #[derive(Debug, Clone)]
@@ -17946,6 +17992,7 @@ mod tests {
                 cas_retained: false,
                 stats: Default::default(),
                 disk_skipped_rel_paths: HashSet::new(),
+                fast_rmeta_mismatch: false,
             }),
             &mapping,
             Some(&src_root),
@@ -18014,6 +18061,7 @@ mod tests {
                 cas_retained: false,
                 stats: Default::default(),
                 disk_skipped_rel_paths: HashSet::new(),
+                fast_rmeta_mismatch: false,
             }),
             &mapping,
             Some(&src_root),
@@ -18139,6 +18187,7 @@ mod tests {
                 cas_retained: false,
                 stats: Default::default(),
                 disk_skipped_rel_paths: HashSet::new(),
+                fast_rmeta_mismatch: false,
             }),
             &mapping,
             Some(&src_root),
@@ -18199,6 +18248,7 @@ mod tests {
                 cas_retained: false,
                 stats: Default::default(),
                 disk_skipped_rel_paths: HashSet::new(),
+                fast_rmeta_mismatch: false,
             }),
             &mapping,
             Some(&src_root),
@@ -18554,6 +18604,7 @@ mod tests {
                 cas_retained: false,
                 stats: Default::default(),
                 disk_skipped_rel_paths: HashSet::new(),
+                fast_rmeta_mismatch: false,
             }),
             &mapping,
             Some(&src_root),
@@ -18608,6 +18659,7 @@ mod tests {
                 cas_retained: false,
                 stats: Default::default(),
                 disk_skipped_rel_paths: HashSet::new(),
+                fast_rmeta_mismatch: false,
             }),
             &mapping,
             Some(&src_root),
@@ -21309,6 +21361,7 @@ mod tests {
                     cas_retained: false,
                     stats: Default::default(),
                     disk_skipped_rel_paths: HashSet::new(),
+                fast_rmeta_mismatch: false,
                 })
             };
 
@@ -21543,6 +21596,7 @@ mod tests {
                 cas_retained: false,
                 stats: Default::default(),
                 disk_skipped_rel_paths: HashSet::new(),
+                fast_rmeta_mismatch: false,
             })
         };
 
@@ -21640,6 +21694,7 @@ mod tests {
                 cas_retained: false,
                 stats: Default::default(),
                 disk_skipped_rel_paths: HashSet::new(),
+                fast_rmeta_mismatch: false,
             }),
             &mapping,
             Some(&src_root),
@@ -21776,6 +21831,7 @@ mod tests {
                 cas_retained: false,
                 stats: Default::default(),
                 disk_skipped_rel_paths: HashSet::new(),
+                fast_rmeta_mismatch: false,
             })
         };
 
@@ -21916,6 +21972,7 @@ mod tests {
                 cas_retained: false,
                 stats: Default::default(),
                 disk_skipped_rel_paths: HashSet::new(),
+                fast_rmeta_mismatch: false,
             }),
             &mapping,
             Some(&src_root),
@@ -31005,5 +31062,202 @@ exec "{real_rustc}" "$@"
             .expect("read_stub_file")
             .expect("should decode stub");
         assert_eq!(read_back.digest, expected_digest);
+    }
+
+    #[test]
+    fn fast_rmeta_disabled_when_env_zero_or_build_id_missing() {
+        let mut env = HashMap::new();
+        assert!(!fast_rmeta_disabled_by_env(&env));
+        assert!(should_disable_fast_rmeta(&env));
+
+        env.insert("SHARDC_BUILD_ID".to_string(), "   ".to_string());
+        assert!(should_disable_fast_rmeta(&env));
+
+        env.insert("SHARDC_BUILD_ID".to_string(), "bld-123".to_string());
+        assert!(!should_disable_fast_rmeta(&env));
+
+        for falsy in ["0", "false", "FALSE", "no", "NO", "off", "Off", " 0 "] {
+            env.insert("SHARDC_FAST_RMETA".to_string(), falsy.to_string());
+            assert!(
+                fast_rmeta_disabled_by_env(&env),
+                "expected {falsy:?} to disable fast-rmeta"
+            );
+            assert!(should_disable_fast_rmeta(&env));
+        }
+
+        for enabled in ["1", "true", "yes", ""] {
+            env.insert("SHARDC_FAST_RMETA".to_string(), enabled.to_string());
+            assert!(
+                !fast_rmeta_disabled_by_env(&env),
+                "expected {enabled:?} to keep fast-rmeta enabled"
+            );
+            assert!(!should_disable_fast_rmeta(&env));
+        }
+    }
+
+    #[test]
+    fn fast_rmeta_mismatch_overwrites_rmeta_only_when_pipelined_emitted() {
+        let tmp = TempDir::new().unwrap();
+        let src_root = tmp.path().join("src");
+        let emit_root = tmp.path().join("emit");
+        fs::create_dir_all(&src_root).unwrap();
+        fs::create_dir_all(&emit_root).unwrap();
+
+        let dag_store = DagStore::new(tmp.path().join("dag"));
+        let fast_rmeta_bytes = b"speculative-fast-rmeta".to_vec();
+        let stock_rmeta_bytes = b"canonical-stock-rmeta".to_vec();
+        let stock_rlib_bytes = b"canonical-stock-rlib".to_vec();
+
+        let fast_digest = blake3::hash(&fast_rmeta_bytes).to_hex().to_string();
+        let stock_rmeta_digest = blake3::hash(&stock_rmeta_bytes).to_hex().to_string();
+        let stock_rlib_digest = blake3::hash(&stock_rlib_bytes).to_hex().to_string();
+
+        let rmeta_emit_path = emit_root.join("libmismatched.rmeta");
+        fs::write(&rmeta_emit_path, &fast_rmeta_bytes).unwrap();
+        let pipelined_emitted = EmittedPipelinedMetadata {
+            rel_path: PathBuf::from("libmismatched.rmeta"),
+            digest: fast_digest,
+            rewritten_artifact_path: rmeta_emit_path.display().to_string(),
+            local_fallback_remap_args: Vec::new(),
+            forced_split_debuginfo: None,
+            stripped_user_remap_prefixes: Vec::new(),
+        };
+
+        let mut output_blobs = HashMap::new();
+        output_blobs.insert(stock_rmeta_digest.clone(), stock_rmeta_bytes.clone());
+        output_blobs.insert(stock_rlib_digest.clone(), stock_rlib_bytes.clone());
+
+        let mapping = PathMapping {
+            src_root: src_root.clone(),
+            out_dir_root: None,
+            emit_root: emit_root.clone(),
+            dep_dirs: Vec::new(),
+            native_dirs: Vec::new(),
+            canonical_manifest_dir: None,
+            canonical_ws_root: None,
+            ws_manifest_host_path: None,
+            clippy_conf_root: None,
+            synthetic_clippy_conf_dir: None,
+            emit_renames: Vec::new(),
+        };
+        let client_env = HashMap::new();
+
+        let make_remote_res = || {
+            Ok(RemoteDaemonOutcome::Completed {
+                result: ActionResult {
+                    exit_code: 0,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    outputs: vec![
+                        OutputFile {
+                            rel_path: "libmismatched.rmeta".to_string(),
+                            digest: stock_rmeta_digest.clone(),
+                            size_bytes: stock_rmeta_bytes.len() as u64,
+                            is_executable: false,
+                        },
+                        OutputFile {
+                            rel_path: "libmismatched.rlib".to_string(),
+                            digest: stock_rlib_digest.clone(),
+                            size_bytes: stock_rlib_bytes.len() as u64,
+                            is_executable: false,
+                        },
+                    ],
+                    linked_glibc: None,
+                    orig_compile_ms: 0,
+                    orig_worker_speed_score: 0.0,
+                    embeds_canonical_src_path: false,
+                    embeds_canonical_out_path: false,
+                },
+                output_blobs: output_blobs.clone(),
+                staged_output_files: HashMap::new(),
+                cas_pinned_digests: HashSet::new(),
+                uds_claim_guard: None,
+                from_action_cache: false,
+                was_sharded: false,
+                cas_retained: false,
+                stats: Default::default(),
+                disk_skipped_rel_paths: HashSet::new(),
+                fast_rmeta_mismatch: true,
+            })
+        };
+
+        // 1. When pipelined_emitted is None (deferred), fast_rmeta_mismatch stays false.
+        let deferred = try_finalize_remote(
+            make_remote_res(),
+            &mapping,
+            Some(&src_root),
+            &src_root,
+            &client_env,
+            &dag_store,
+            &[],
+            &[],
+            None,
+            false,
+            false,
+            None,
+            false,
+            false,
+            false,
+            false,
+            false,
+            None,
+            None,
+            false,
+            &HashMap::new(),
+            None,
+            None,
+        );
+        match deferred {
+            FinalizeRemoteOutcome::Completed {
+                output,
+                fast_rmeta_mismatch,
+                ..
+            } => {
+                assert_eq!(output.exit_code, 0);
+                assert!(!fast_rmeta_mismatch);
+                assert_eq!(fs::read(&rmeta_emit_path).unwrap(), stock_rmeta_bytes);
+            }
+            _ => panic!("expected Completed when deferred"),
+        }
+
+        // 2. When pipelined_emitted is Some, .rmeta is overwritten with stock and mismatch is true.
+        fs::write(&rmeta_emit_path, &fast_rmeta_bytes).unwrap();
+        let emitted = try_finalize_remote(
+            make_remote_res(),
+            &mapping,
+            Some(&src_root),
+            &src_root,
+            &client_env,
+            &dag_store,
+            &[],
+            &[],
+            Some(&pipelined_emitted),
+            false,
+            false,
+            None,
+            false,
+            false,
+            false,
+            false,
+            false,
+            None,
+            None,
+            false,
+            &HashMap::new(),
+            None,
+            None,
+        );
+        match emitted {
+            FinalizeRemoteOutcome::Completed {
+                output,
+                fast_rmeta_mismatch,
+                ..
+            } => {
+                assert_eq!(output.exit_code, 0);
+                assert!(fast_rmeta_mismatch);
+                assert_eq!(fs::read(&rmeta_emit_path).unwrap(), stock_rmeta_bytes);
+            }
+            _ => panic!("expected Completed when pipelined_emitted is Some"),
+        }
     }
 }

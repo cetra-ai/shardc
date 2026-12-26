@@ -2822,6 +2822,7 @@ pub async fn run_cargo(
     }
     let mut dtlto_summary: Option<crate::client::trace::DtltoTelemetry> = None;
     let mut speculative_mismatch_retry_needed = false;
+    let mut fast_rmeta_mismatch_retry_needed = false;
     if let (Some(dc), Some(build_id), Some(started)) =
         (daemon.as_ref(), active_build_id, build_started)
     {
@@ -2838,17 +2839,31 @@ pub async fn run_cargo(
         .unwrap_or_default();
         dtlto_summary = finish_outcome.dtlto_summary;
         speculative_mismatch_retry_needed = finish_outcome.speculative_mismatch_retry_needed;
+        fast_rmeta_mismatch_retry_needed = finish_outcome.fast_rmeta_mismatch_retry_needed;
     }
     drop(build_lease);
 
     if exit_code != 0
-        && speculative_mismatch_retry_needed
+        && (speculative_mismatch_retry_needed || fast_rmeta_mismatch_retry_needed)
         && !crate::platform::exit_status_signal_killed(&last_status)
         && let (Some(dc), Some(tpl)) = (daemon.as_ref(), build_start_template.as_ref())
     {
-        eprintln!(
-            "shardc: build.rs speculation mismatch detected; retrying cargo cleanly once..."
-        );
+        let retry_msg = match (
+            speculative_mismatch_retry_needed,
+            fast_rmeta_mismatch_retry_needed,
+        ) {
+            (true, true) => {
+                "shardc: build.rs speculation and fast-rmeta mismatches detected; retrying cargo cleanly once..."
+            }
+            (true, false) => {
+                "shardc: build.rs speculation mismatch detected; retrying cargo cleanly once..."
+            }
+            (false, true) => {
+                "shardc: fast-rmeta mismatch detected; retrying cargo cleanly once..."
+            }
+            (false, false) => unreachable!(),
+        };
+        eprintln!("{retry_msg}");
         let (retry_build_id, retry_started) = tpl.start_build(dc).await;
         let retry_lease = tokio::time::timeout(
             Duration::from_millis(200),
@@ -2858,7 +2873,12 @@ pub async fn run_cargo(
         .ok()
         .and_then(Result::ok);
         cmd.env("SHARDC_BUILD_ID", &retry_build_id);
-        cmd.env("SHARDC_SPECULATIVE_BUILD_SCRIPTS", "0");
+        if speculative_mismatch_retry_needed {
+            cmd.env("SHARDC_SPECULATIVE_BUILD_SCRIPTS", "0");
+        }
+        if fast_rmeta_mismatch_retry_needed {
+            cmd.env("SHARDC_FAST_RMETA", "0");
+        }
         if hydration_run_id.is_some() {
             let retry_run_id = uuid::Uuid::new_v4().to_string();
             cmd.env(HYDRATION_RUN_ID_ENV, &retry_run_id);
@@ -2868,7 +2888,7 @@ pub async fn run_cargo(
         let retry_status = cmd
             .status()
             .await
-            .context("failed to execute cargo on speculative build-script mismatch retry")?;
+            .context("failed to execute cargo on mismatch retry")?;
         exit_code = exit_code_from_status(retry_status);
         let retry_wall_ms = u64::try_from(retry_started.elapsed().as_millis())
             .unwrap_or(u64::MAX)

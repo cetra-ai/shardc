@@ -1576,6 +1576,7 @@ pub(crate) enum FinalizeRemoteOutcome {
         output: WrapOutput,
         pipelined_learned_hints: PipelinedLearnedHints,
         materialized_outputs: Vec<MaterializedOutputInfo>,
+        fast_rmeta_mismatch: bool,
     },
     RetryWithoutTreeBundles,
     Fallback {
@@ -1631,6 +1632,7 @@ pub(crate) fn try_finalize_remote(
             cas_retained,
             stats,
             disk_skipped_rel_paths,
+            fast_rmeta_mismatch,
         }) => {
             if let Some(t) = trace.as_deref_mut() {
                 t.merge_remote_stats(&stats);
@@ -1741,6 +1743,8 @@ pub(crate) fn try_finalize_remote(
                             output: out,
                             pipelined_learned_hints,
                             materialized_outputs,
+                            fast_rmeta_mismatch: fast_rmeta_mismatch
+                                && pipelined_emitted.is_some(),
                         };
                     }
                     Err(MaterializeError::EnvDepMismatch(mismatch)) => {
@@ -1929,6 +1933,7 @@ pub(crate) fn try_finalize_remote(
                         },
                         pipelined_learned_hints: PipelinedLearnedHints::default(),
                         materialized_outputs: Vec::new(),
+                        fast_rmeta_mismatch: false,
                     };
                 }
             }
@@ -2002,6 +2007,7 @@ pub(crate) fn try_finalize_remote(
                 output: missing_stub_wrap_output(&missing_stubs, dag_store, stream_stdio),
                 pipelined_learned_hints: PipelinedLearnedHints::default(),
                 materialized_outputs: Vec::new(),
+                fast_rmeta_mismatch: false,
             };
         }
         Err(err) => {
