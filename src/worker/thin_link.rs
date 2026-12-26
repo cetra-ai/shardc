@@ -2157,7 +2157,7 @@ pub fn is_valid_sha256_hex(hex: &str) -> bool {
     hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn sha256_hex_reader<R: Read>(reader: &mut R) -> std::io::Result<String> {
+pub(crate) fn sha256_hex_reader<R: Read>(reader: &mut R) -> std::io::Result<String> {
     use sha2::Digest as _;
     use std::fmt::Write as _;
 
@@ -2339,7 +2339,7 @@ fn download_s3_via_imdsv2_curl(uri: &str, dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn download_s3_object_to_path(uri: &str, dest: &Path, aws_bin: &Path) -> Result<(), String> {
+pub(crate) fn download_s3_object_to_path(uri: &str, dest: &Path, aws_bin: &Path) -> Result<(), String> {
     match Command::new(aws_bin)
         .args([
             "s3",

@@ -9,6 +9,7 @@ pub mod discovery_cache;
 pub mod doctest_capture;
 pub mod erofs_store;
 pub mod executor;
+pub mod fast_rmeta;
 pub mod firecracker;
 pub mod guest_client;
 pub mod guest_verify;

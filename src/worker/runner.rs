@@ -7767,6 +7767,9 @@ async fn run_worker_inner(
     )?);
 
     let bootstrap_work_dir = sandbox_mgr.work_dir.clone();
+    let fast_rmeta_bundle_dir = config.worker.fast_rmeta_bundle_dir.clone();
+    let fast_rmeta_bundle_s3_uri = config.worker.fast_rmeta_bundle_s3_uri.clone();
+    let fast_rmeta_bundle_s3_sha256 = config.worker.fast_rmeta_bundle_s3_sha256.clone();
     let _ = tokio::task::spawn_blocking(move || {
         crate::worker::thin_link::bootstrap_thin_link_bin_from_s3_if_configured(
             &bootstrap_work_dir,
@@ -7774,6 +7777,20 @@ async fn run_worker_inner(
         crate::worker::thin_link::bootstrap_bc_split_bin_from_s3_if_configured(
             &bootstrap_work_dir,
         );
+        if let Some(bundle) = crate::worker::fast_rmeta::bootstrap_fast_rmeta_bundle_if_configured(
+            &bootstrap_work_dir,
+            fast_rmeta_bundle_dir.as_deref(),
+            fast_rmeta_bundle_s3_uri.as_deref(),
+            fast_rmeta_bundle_s3_sha256.as_deref(),
+        ) {
+            tracing::info!(
+                root_dir = %bundle.root_dir.display(),
+                rustc_commit_hash = %bundle.manifest.rustc_commit_hash,
+                host_triple = %bundle.manifest.host_triple,
+                has_jemalloc = bundle.jemalloc_so.is_some(),
+                "bootstrapped fast-rmeta bundle"
+            );
+        }
     })
     .await;
 
