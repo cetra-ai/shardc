@@ -596,6 +596,7 @@ pub enum JobEvent {
         dtlto_telemetry: Option<DtltoJobTelemetry>,
         binary_delta: Option<BinaryDeltaDelivery>,
         dwo_output_lease: JobDwoOutputLease,
+        fast_rmeta_mismatch: bool,
     },
     CCompleted {
         result: crate::proto::CObjectResult,
@@ -6134,7 +6135,11 @@ impl CoordinatorState {
                 {
                     worker.last_heartbeat = Instant::now();
                 }
-                let early_release = std::mem::take(&mut job.early_release_extra_slots);
+                let early_release = if pm.defer_slot_release {
+                    0
+                } else {
+                    std::mem::take(&mut job.early_release_extra_slots)
+                };
                 let tx = if job.pipelined_sent >= MAX_PIPELINED_EVENTS_PER_JOB {
                     None
                 } else {
@@ -6447,6 +6452,7 @@ impl CoordinatorState {
                 dtlto_telemetry,
                 binary_delta,
                 dwo_output_lease: _,
+                fast_rmeta_mismatch,
             } => {
                 let validated_binary_delta = match binary_delta {
                     Some(mut bd) => {
@@ -6611,6 +6617,7 @@ impl CoordinatorState {
                     dtlto_telemetry: merged_dtlto_telemetry,
                     binary_delta: validated_binary_delta,
                     dwo_output_lease: handed_off_dwo_lease,
+                    fast_rmeta_mismatch,
                 }
             }
             other => {
@@ -16051,6 +16058,7 @@ mod tests {
                 dtlto_telemetry: None,
                 binary_delta: None,
                 dwo_output_lease: JobDwoOutputLease::default(),
+                fast_rmeta_mismatch: false,
             },
         );
         state.finish_job(
@@ -17661,6 +17669,141 @@ mod tests {
                 assert!(w.reserved_extra_slots.is_empty());
                 assert_eq!(worker_active_load(w), 0);
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn emit_pipelined_metadata_defers_slot_release_until_job_slots_released() {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            ..Config::default()
+        };
+        cfg.coordinator.parallel_frontend_threads = 6;
+        let state = CoordinatorState::open(&cfg).unwrap();
+
+        let sid = state.alloc_session_id();
+        let (tx, _rx) = mpsc::channel(32);
+        let (sd_tx, _sd_rx) = oneshot::channel();
+        let mut tc = sharding_toolchain(true);
+        tc.parallel_frontend_supported = true;
+        tc.supports_fast_rmeta = true;
+        state.register_worker(
+            sid,
+            WorkerRegister {
+                worker_id: "w-fast-rmeta".to_string(),
+                cpu_cores: 6,
+                max_concurrent_jobs: 6,
+                toolchains: vec![tc],
+                glibc_version: None,
+                auto_install_toolchains: false,
+                speed_score: 5.0,
+                rtt_ms: 0.0,
+                supports_tree_bundles: false,
+                supports_native_linking: false,
+                cas_advertise_url: String::new(),
+                supports_conditional_overlapped_upload: false,
+                supports_darwin_llvm_ar: true,
+                ..Default::default()
+            },
+            tx,
+            sd_tx,
+        );
+
+        let mut heavy_req = sharding_request();
+        heavy_req.estimated_duration_ms = 0;
+        heavy_req.is_workspace_crate = true;
+        heavy_req.source_bytes = 128 * 1024;
+        heavy_req.parallel_frontend_threads = 4;
+        heavy_req.normalized_args = vec!["-C".to_string(), "codegen-units=1".to_string()];
+
+        // Waiter reserves 1 slot (leaving 5 free, cpu_cap = 4).
+        let waiter = state.register_queue_waiter(&sharding_request(), None);
+        let mut j1 = match state.try_assign_job(&heavy_req, None) {
+            AssignDecision::Assigned(a) => {
+                assert_eq!(a.parallel_frontend_threads, 4);
+                assert_eq!(a.cpu_slots, 4);
+                a
+            }
+            other => panic!("expected Assigned, got {other:?}"),
+        };
+        {
+            let inner = state.inner.lock().unwrap();
+            let w = &inner.workers["w-fast-rmeta"];
+            assert_eq!(worker_active_load(w), 4);
+            assert_eq!(w.reserved_extra_slots.get(&j1.job_id).copied(), Some(3));
+        }
+
+        // Speculative fast-rmeta pipelined emission sets defer_slot_release=true:
+        // extra slots MUST remain held and the queued waiter MUST NOT wake yet.
+        let notified = waiter.notified_owned();
+        state.emit_pipelined_metadata(
+            sid,
+            JobPipelinedMetadata {
+                job_id: j1.job_id.clone(),
+                metadata: None,
+                json_artifact_line: Vec::new(),
+                inline_blob: None,
+                defer_slot_release: true,
+            },
+        );
+        match j1.event_rx.try_recv().unwrap() {
+            JobEvent::PipelinedMetadata(pm) => assert!(pm.defer_slot_release),
+            other => panic!("expected PipelinedMetadata, got {other:?}"),
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), notified)
+                .await
+                .is_err(),
+            "defer_slot_release=true must NOT wake queued waiter during emit_pipelined_metadata"
+        );
+        {
+            let inner = state.inner.lock().unwrap();
+            let w = &inner.workers["w-fast-rmeta"];
+            assert_eq!(w.reserved_extra_slots.get(&j1.job_id).copied(), Some(3));
+            assert_eq!(worker_active_load(w), 4);
+        }
+
+        // Subsequent JobSlotsReleased (when Phase B's frontend emits its local .rmeta)
+        // releases the held extra slots and wakes the queued waiter.
+        let notified2 = waiter.notified_owned();
+        assert_eq!(state.release_job_slots(sid, &j1.job_id, 3), 3);
+        tokio::time::timeout(Duration::from_secs(1), notified2)
+            .await
+            .expect("release_job_slots must wake queued waiter after deferred pipelined metadata");
+        {
+            let inner = state.inner.lock().unwrap();
+            let w = &inner.workers["w-fast-rmeta"];
+            assert!(!w.reserved_extra_slots.contains_key(&j1.job_id));
+            assert_eq!(worker_active_load(w), 1);
+        }
+
+        drop(waiter);
+        state.finish_job(
+            sid,
+            &j1.job_id,
+            JobEvent::Completed {
+                result: ActionResult {
+                    exit_code: 0,
+                    ..Default::default()
+                },
+                inline_outputs: Vec::new(),
+                duration_ms: 15,
+                dtlto_fallback: false,
+                dtlto_telemetry: None,
+                binary_delta: None,
+                dwo_output_lease: JobDwoOutputLease::default(),
+                fast_rmeta_mismatch: true,
+            },
+        );
+        match j1.event_rx.recv().await.unwrap() {
+            JobEvent::Completed {
+                fast_rmeta_mismatch, ..
+            } => assert!(
+                fast_rmeta_mismatch,
+                "finish_job must preserve fast_rmeta_mismatch"
+            ),
+            other => panic!("expected JobEvent::Completed, got {other:?}"),
         }
     }
 
@@ -32177,6 +32320,7 @@ mod tests {
                 dtlto_telemetry: None,
                 binary_delta: None,
                 dwo_output_lease: JobDwoOutputLease::default(),
+                fast_rmeta_mismatch: false,
             },
         );
 
@@ -32229,6 +32373,7 @@ mod tests {
                 dtlto_telemetry: None,
                 binary_delta: None,
                 dwo_output_lease: JobDwoOutputLease::default(),
+                fast_rmeta_mismatch: false,
             },
         );
         let excluded_fallback = assign_rust(&link_req, Some("w-b"), &acme_access);
@@ -32462,6 +32607,7 @@ mod tests {
                 dtlto_telemetry: None,
                 binary_delta: None,
                 dwo_output_lease: JobDwoOutputLease::default(),
+                fast_rmeta_mismatch: false,
             },
         );
 
@@ -34559,6 +34705,7 @@ mod tests {
                 dtlto_telemetry: None,
                 binary_delta: None,
                 dwo_output_lease: JobDwoOutputLease::default(),
+                fast_rmeta_mismatch: false,
             },
         );
 
@@ -35107,6 +35254,7 @@ mod tests {
                     dtlto_telemetry: None,
                     binary_delta: bd,
                     dwo_output_lease: JobDwoOutputLease::default(),
+                    fast_rmeta_mismatch: false,
                 },
             );
             match assigned.event_rx.try_recv().unwrap() {
@@ -35473,6 +35621,7 @@ mod tests {
                 dtlto_telemetry: None,
                 binary_delta: None,
                 dwo_output_lease: JobDwoOutputLease::default(),
+                fast_rmeta_mismatch: false,
             },
         );
         wait_deleted(key_no_delta).await;
@@ -36607,6 +36756,7 @@ mod tests {
                 dtlto_telemetry: None,
                 binary_delta: None,
                 dwo_output_lease: JobDwoOutputLease::default(),
+                fast_rmeta_mismatch: false,
             },
         );
 
@@ -37699,6 +37849,7 @@ mod tests {
                 dtlto_telemetry: None,
                 binary_delta: None,
                 dwo_output_lease: JobDwoOutputLease::default(),
+                fast_rmeta_mismatch: false,
             },
         );
         let handed_off_lease = match j4.event_rx.recv().await.unwrap() {
@@ -37754,6 +37905,7 @@ mod tests {
                 dtlto_telemetry: None,
                 binary_delta: None,
                 dwo_output_lease: JobDwoOutputLease::default(),
+                fast_rmeta_mismatch: false,
             },
         );
         let nonzero_lease = match j5.event_rx.recv().await.unwrap() {
@@ -38504,6 +38656,7 @@ mod tests {
                 dtlto_telemetry: None,
                 binary_delta: None,
                 dwo_output_lease: JobDwoOutputLease::default(),
+                fast_rmeta_mismatch: false,
             },
         );
         let completed_lease = match job.event_rx.recv().await.unwrap() {
