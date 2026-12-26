@@ -53,6 +53,9 @@ pub struct BwrapMountSpec<'a> {
     pub min_memory_bytes: u64,
     pub cgroup_cpu: &'a CgroupCpuController,
     pub seccomp_mode: crate::worker::seccomp::SeccompMode,
+    pub extra_ro_bind_dirs: &'a [&'a Path],
+    pub extra_ld_library_paths: &'a [&'a Path],
+    pub controlled_ld_preload: Option<&'a str>,
 }
 
 #[derive(Debug, Clone)]
@@ -1705,6 +1708,25 @@ mod imp {
         args.push(OsString::from(CANONICAL_PREFIX));
 
         let mut mounted_ro = seed_base_mounted_ro();
+        for dir in spec.extra_ro_bind_dirs {
+            let canon = std::fs::canonicalize(dir).with_context(|| {
+                format!(
+                    "failed to canonicalize extra_ro_bind_dir {}",
+                    dir.display()
+                )
+            })?;
+            anyhow::ensure!(
+                canon != Path::new("/"),
+                "extra_ro_bind_dir must not be '/': {}",
+                dir.display()
+            );
+            anyhow::ensure!(
+                canon.is_dir(),
+                "extra_ro_bind_dir must be a directory: {}",
+                dir.display()
+            );
+            maybe_mount_ro_dir(&mut args, &mut mounted_ro, &canon)?;
+        }
         maybe_mount_ro_dir(&mut args, &mut mounted_ro, spec.rustc_sysroot)?;
         if let Some(rustc_parent) = spec.rustc_bin.parent() {
             maybe_mount_ro_dir(&mut args, &mut mounted_ro, rustc_parent)?;
@@ -1999,6 +2021,7 @@ mod imp {
                 "TMPDIR"
                     | "PATH"
                     | "LD_LIBRARY_PATH"
+                    | "LD_PRELOAD"
                     | "MAKEFLAGS"
                     | "MFLAGS"
                     | "CARGO_MAKEFLAGS"
@@ -2034,12 +2057,26 @@ mod imp {
             "/usr/bin:/bin".to_string()
         };
         args.push(OsString::from(sandbox_path));
-        // Mirror rustup's shim by setting LD_LIBRARY_PATH=<sysroot>/lib so nested rustc helper
-        // tools such as `lib/rustlib/<host>/bin/rust-objcopy` (invoked for `-C strip=debuginfo`)
+        // Mirror rustup's shim by setting LD_LIBRARY_PATH=<sysroot>/lib (with any extra
+        // bundle library directories prepended) so nested rustc helper tools such as
+        // `lib/rustlib/<host>/bin/rust-objcopy` (invoked for `-C strip=debuginfo`)
         // can resolve `libLLVM.so.*` inside `<sysroot>/lib`.
+        let sysroot_lib = spec.rustc_sysroot.join("lib");
+        let ld_library_path = std::env::join_paths(
+            spec.extra_ld_library_paths
+                .iter()
+                .copied()
+                .chain(std::iter::once(sysroot_lib.as_path())),
+        )
+        .context("failed to join LD_LIBRARY_PATH entries")?;
         args.push(OsString::from("--setenv"));
         args.push(OsString::from("LD_LIBRARY_PATH"));
-        args.push(spec.rustc_sysroot.join("lib").into_os_string());
+        args.push(ld_library_path);
+        if let Some(preload) = spec.controlled_ld_preload.filter(|s| !s.is_empty()) {
+            args.push(OsString::from("--setenv"));
+            args.push(OsString::from("LD_PRELOAD"));
+            args.push(OsString::from(preload));
+        }
 
         let seccomp_guard = prepare_seccomp_arg(&mut args, spec.seccomp_mode)?;
 
@@ -3171,6 +3208,9 @@ exit 0
                 min_memory_bytes: 0,
                 cgroup_cpu: &CgroupCpuController::Disabled,
                 seccomp_mode: crate::worker::seccomp::SeccompMode::Enforce,
+                extra_ro_bind_dirs: &[],
+                extra_ld_library_paths: &[],
+                controlled_ld_preload: None,
             };
             build_bwrap_rustc_command(&spec)
         };
@@ -3462,6 +3502,9 @@ fn main() {
                 min_memory_bytes: 0,
                 cgroup_cpu: &CgroupCpuController::Disabled,
                 seccomp_mode: crate::worker::seccomp::SeccompMode::Enforce,
+                extra_ro_bind_dirs: &[],
+                extra_ld_library_paths: &[],
+                controlled_ld_preload: None,
             };
             build_bwrap_rustc_command(&spec)
         };
@@ -3912,6 +3955,9 @@ fn main() {{
                 min_memory_bytes: 0,
                 cgroup_cpu,
                 seccomp_mode: crate::worker::seccomp::SeccompMode::Enforce,
+                extra_ro_bind_dirs: &[],
+                extra_ld_library_paths: &[],
+                controlled_ld_preload: None,
             };
             let (mut cmd, _cg_guard, _seccomp_guard) =
                 build_bwrap_rustc_command(&spec).unwrap();
@@ -3975,6 +4021,9 @@ fn main() {{
             min_memory_bytes: 0,
             cgroup_cpu: &CgroupCpuController::Disabled,
             seccomp_mode: crate::worker::seccomp::SeccompMode::Off,
+            extra_ro_bind_dirs: &[],
+            extra_ld_library_paths: &[],
+            controlled_ld_preload: None,
         };
         let (cmd_off, _, seccomp_guard_off) = build_bwrap_rustc_command(&spec_off).unwrap();
         assert!(seccomp_guard_off.is_none());
@@ -4071,6 +4120,9 @@ fn main() {{
             min_memory_bytes: 0,
             cgroup_cpu: &CgroupCpuController::Disabled,
             seccomp_mode: crate::worker::seccomp::SeccompMode::Enforce,
+            extra_ro_bind_dirs: &[],
+            extra_ld_library_paths: &[],
+            controlled_ld_preload: None,
         };
         let (cmd, _, _seccomp_guard) = build_bwrap_rustc_command(&spec).unwrap();
         let argv: Vec<String> = cmd
@@ -4166,6 +4218,9 @@ fn main() {{
             min_memory_bytes: 0,
             cgroup_cpu: &CgroupCpuController::Disabled,
             seccomp_mode: crate::worker::seccomp::SeccompMode::Enforce,
+            extra_ro_bind_dirs: &[],
+            extra_ld_library_paths: &[],
+            controlled_ld_preload: None,
         };
         let (cmd, _, _seccomp_guard) = build_bwrap_rustc_command(&spec).unwrap();
         let argv: Vec<String> = cmd
@@ -4240,6 +4295,9 @@ fn main() {{
             min_memory_bytes: 0,
             cgroup_cpu: &CgroupCpuController::Disabled,
             seccomp_mode: crate::worker::seccomp::SeccompMode::Enforce,
+            extra_ro_bind_dirs: &[],
+            extra_ld_library_paths: &[],
+            controlled_ld_preload: None,
         };
         let (cmd, _, _seccomp_guard) = build_bwrap_rustc_command(&spec).unwrap();
         let argv: Vec<String> = cmd
@@ -4468,6 +4526,9 @@ pub const GEN: &str = include_str!(concat!(env!("OUT_DIR"), "/gen.txt"));
                 min_memory_bytes: 0,
                 cgroup_cpu: &CgroupCpuController::Disabled,
                 seccomp_mode: crate::worker::seccomp::SeccompMode::Enforce,
+                extra_ro_bind_dirs: &[],
+                extra_ld_library_paths: &[],
+                controlled_ld_preload: None,
             };
             build_bwrap_rustc_command(&spec)
         };
@@ -4553,6 +4614,9 @@ pub const GEN: &str = include_str!(concat!(env!("OUT_DIR"), "/gen.txt"));
                 min_memory_bytes: 0,
                 cgroup_cpu: &CgroupCpuController::Disabled,
                 seccomp_mode: crate::worker::seccomp::SeccompMode::Enforce,
+                extra_ro_bind_dirs: &[],
+                extra_ld_library_paths: &[],
+                controlled_ld_preload: None,
             };
             let (cmd, _, _seccomp_guard) = build_bwrap_rustc_command(&spec).unwrap();
             cmd.as_std()
@@ -4729,6 +4793,9 @@ pub const GEN: &str = include_str!(concat!(env!("OUT_DIR"), "/gen.txt"));
                 min_memory_bytes: 0,
                 cgroup_cpu: &CgroupCpuController::Disabled,
                 seccomp_mode: crate::worker::seccomp::SeccompMode::Enforce,
+                extra_ro_bind_dirs: &[],
+                extra_ld_library_paths: &[],
+                controlled_ld_preload: None,
             };
             let (cmd, _, _) = build_bwrap_rustc_command(&spec)?;
             Ok(cmd
@@ -4891,6 +4958,9 @@ pub const GEN: &str = include_str!(concat!(env!("OUT_DIR"), "/gen.txt"));
                 min_memory_bytes: 0,
                 cgroup_cpu: &CgroupCpuController::Disabled,
                 seccomp_mode: crate::worker::seccomp::SeccompMode::Enforce,
+                extra_ro_bind_dirs: &[],
+                extra_ld_library_paths: &[],
+                controlled_ld_preload: None,
             };
             let (cmd, _, _) = build_bwrap_rustc_command(&spec)?;
             Ok(cmd
@@ -5529,6 +5599,9 @@ pub const GEN: &str = include_str!(concat!(env!("OUT_DIR"), "/gen.txt"));
             min_memory_bytes: 0,
             cgroup_cpu: &CgroupCpuController::Disabled,
             seccomp_mode: crate::worker::seccomp::SeccompMode::Off,
+            extra_ro_bind_dirs: &[],
+            extra_ld_library_paths: &[],
+            controlled_ld_preload: None,
         };
         let (cmd, _, _) = build_bwrap_rustc_command(&spec).unwrap();
         let argv: Vec<String> = cmd
@@ -5665,6 +5738,9 @@ exit 0
             min_memory_bytes: 0,
             cgroup_cpu: &CgroupCpuController::Disabled,
             seccomp_mode: crate::worker::seccomp::SeccompMode::Off,
+            extra_ro_bind_dirs: &[],
+            extra_ld_library_paths: &[],
+            controlled_ld_preload: None,
         };
         let (mut cmd, _cg, _sec) = build_bwrap_rustc_command(&spec).unwrap();
         let out = cmd.output().await.unwrap();
@@ -5678,5 +5754,164 @@ exit 0
         assert_eq!(cache_mode, 0o444, "host cache inode mode must stay 0o444");
         assert_eq!(std::fs::read(&cache_file).unwrap(), b"cached-bitcode-payload");
         assert!(!dtlto_dir.join("new.bc").exists());
+    }
+
+    #[test]
+    fn bwrap_extra_ro_bind_ld_library_path_and_controlled_ld_preload() {
+        let dir = TempDir::new().unwrap();
+        let fake_tc = dir.path().join("fake-tc");
+        let rustc_sysroot = fake_tc.join("sysroot");
+        std::fs::create_dir_all(&rustc_sysroot).unwrap();
+
+        let bundle_dir = dir.path().join("fast-rmeta-bundle");
+        let bundle_bin_dir = bundle_dir.join("bin");
+        let bundle_lib_dir = bundle_dir.join("lib");
+        let bundle_rustc = bundle_bin_dir.join("rustc");
+        std::fs::create_dir_all(&bundle_bin_dir).unwrap();
+        std::fs::create_dir_all(&bundle_lib_dir).unwrap();
+        std::fs::write(&bundle_rustc, b"#!/bin/sh\n").unwrap();
+
+        let job_dir = dir.path().join("job");
+        let ctl_dir = dir.path().join("ctl");
+        let args: Vec<String> = Vec::new();
+        let env: Vec<(String, String)> = vec![
+            ("LD_PRELOAD".to_string(), "/untrusted/evil.so".to_string()),
+            ("LD_LIBRARY_PATH".to_string(), "/untrusted/lib".to_string()),
+            ("RUSTC_LOG".to_string(), "info".to_string()),
+        ];
+
+        let extra_ro = [bundle_dir.as_path()];
+        let extra_ld = [bundle_lib_dir.as_path()];
+        let controlled_preload = "/bundle/lib/libjemalloc.so.2:/bundle/lib/libdet_getrandom.so";
+
+        let spec = BwrapMountSpec {
+            bwrap_bin: Path::new("/usr/bin/bwrap"),
+            job_dir: &job_dir,
+            ctl_dir: &ctl_dir,
+            rustc_bin: &bundle_rustc,
+            rustc_sysroot: &rustc_sysroot,
+            lld_driver_host_exe: None,
+            lld_bin_host: None,
+            dsymutil_bin_host: None,
+            bc_objs_host_dir: None,
+            bc_lld_sock_host_path: None,
+            lld_boost_sock_host_path: None,
+            dtlto_host_dir: None,
+            dtlto_read_only: false,
+            dtlto_sock_host_path: None,
+            mount_emit_dir: true,
+            doctest_capture_host_exe: None,
+            doctest_capture_host_dir: None,
+            cargo_locate_host_exe: None,
+            env_vars: &env,
+            jobserver_fifo_in_sandbox: None,
+            in_sandbox_cwd: "/__shardc__/src",
+            in_sandbox_args: &args,
+            max_job_fsize_bytes: crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
+            real_manifest_dir_mount: None,
+            real_out_dir_mount: None,
+            real_ws_manifest_root: None,
+            canonical_ws_rel_dir: None,
+            cpu_slots: 1,
+            min_memory_bytes: 0,
+            cgroup_cpu: &CgroupCpuController::Disabled,
+            seccomp_mode: crate::worker::seccomp::SeccompMode::Off,
+            extra_ro_bind_dirs: &extra_ro,
+            extra_ld_library_paths: &extra_ld,
+            controlled_ld_preload: Some(controlled_preload),
+        };
+        let (cmd, _, _) = build_bwrap_rustc_command(&spec).unwrap();
+        let argv: Vec<String> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+
+        let canon_bundle = std::fs::canonicalize(&bundle_dir)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let canon_bundle_bin = std::fs::canonicalize(&bundle_bin_dir)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            argv.windows(3)
+                .any(|w| w == ["--ro-bind", canon_bundle.as_str(), canon_bundle.as_str()]),
+            "expected --ro-bind for bundle dir in {argv:?}"
+        );
+        assert!(
+            !argv
+                .windows(3)
+                .any(|w| w == ["--ro-bind", canon_bundle_bin.as_str(), canon_bundle_bin.as_str()]),
+            "bundle/bin must be deduplicated under bundle root mount in {argv:?}"
+        );
+
+        let expected_ld_lib = format!(
+            "{}:{}",
+            bundle_lib_dir.display(),
+            rustc_sysroot.join("lib").display()
+        );
+        assert!(
+            argv.windows(3)
+                .any(|w| w == ["--setenv", "LD_LIBRARY_PATH", expected_ld_lib.as_str()]),
+            "expected LD_LIBRARY_PATH={expected_ld_lib} in {argv:?}"
+        );
+        assert!(
+            !argv
+                .windows(3)
+                .any(|w| w == ["--setenv", "LD_PRELOAD", "/untrusted/evil.so"]),
+            "untrusted LD_PRELOAD from env_vars must be stripped: {argv:?}"
+        );
+        assert!(
+            argv.windows(3)
+                .any(|w| w == ["--setenv", "LD_PRELOAD", controlled_preload]),
+            "expected controlled LD_PRELOAD in {argv:?}"
+        );
+        assert!(
+            argv.windows(3)
+                .any(|w| w == ["--setenv", "RUSTC_LOG", "info"]),
+            "unrelated env var should still be forwarded: {argv:?}"
+        );
+
+        // Empty controlled_ld_preload must omit --setenv LD_PRELOAD while still stripping env_vars.
+        let empty_preload_spec = BwrapMountSpec {
+            controlled_ld_preload: Some(""),
+            ..spec
+        };
+        let (empty_cmd, _, _) = build_bwrap_rustc_command(&empty_preload_spec).unwrap();
+        let empty_argv: Vec<String> = empty_cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !empty_argv
+                .windows(2)
+                .any(|w| w == ["--setenv", "LD_PRELOAD"]),
+            "empty controlled_ld_preload must not emit --setenv LD_PRELOAD: {empty_argv:?}"
+        );
+
+        // Reject `/` in extra_ro_bind_dirs.
+        let root_ro = [Path::new("/")];
+        let root_spec = BwrapMountSpec {
+            extra_ro_bind_dirs: &root_ro,
+            ..spec
+        };
+        assert!(
+            build_bwrap_rustc_command(&root_spec).is_err(),
+            "extra_ro_bind_dirs must reject '/'"
+        );
+
+        // Reject non-directory file in extra_ro_bind_dirs.
+        let file_ro = [bundle_rustc.as_path()];
+        let file_spec = BwrapMountSpec {
+            extra_ro_bind_dirs: &file_ro,
+            ..spec
+        };
+        assert!(
+            build_bwrap_rustc_command(&file_spec).is_err(),
+            "extra_ro_bind_dirs must reject non-directory paths"
+        );
     }
 }
