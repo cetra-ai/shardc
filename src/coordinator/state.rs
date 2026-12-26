@@ -801,6 +801,8 @@ fn clamp_toolchains_for_sandbox(toolchains: &mut [ToolchainInfo], sandbox_mode: 
             tc.supports_bundled_rust_lld && tc.supports_sysroot_lld_linking;
         tc.supports_dtlto_leader =
             tc.supports_dtlto_leader && tc.supports_bundled_rust_lld && allow_dtlto_leader;
+        tc.supports_fast_rmeta =
+            tc.supports_fast_rmeta && sandbox_mode == crate::config::SANDBOX_MODE_LINUX_NS;
     }
 }
 
@@ -1986,6 +1988,7 @@ struct RustWaiterSpec {
     require_rustdoc: bool,
     require_bundled_rust_lld: bool,
     require_dtlto_leader: bool,
+    prefer_fast_rmeta: bool,
     min_job_memory_bytes: u64,
     prefer_high_memory: bool,
     sticky_link_key: Option<StickyLinkLeaderKey>,
@@ -3127,6 +3130,7 @@ impl CoordinatorState {
             require_rustdoc,
             require_bundled_rust_lld,
             require_dtlto_leader,
+            prefer_fast_rmeta: request_prefers_fast_rmeta(req),
             min_job_memory_bytes,
             prefer_high_memory,
             sticky_link_key: extract_sticky_link_leader_key(&access.namespace, req),
@@ -4673,6 +4677,7 @@ impl CoordinatorState {
         );
         let heavy_ws = is_heavy_compile_crate(req);
         let desired_pf = effective_requested_parallel_frontend_threads(&self.config, req);
+        let prefer_fast_rmeta = request_prefers_fast_rmeta(req);
         let chosen_id = free_candidates
             .iter()
             .copied()
@@ -4734,10 +4739,18 @@ impl CoordinatorState {
                 } else {
                     std::cmp::Ordering::Equal
                 };
+                let soft_fast_rmeta_ord = if prefer_fast_rmeta {
+                    let a_fast = worker_supports_fast_rmeta(a, req);
+                    let b_fast = worker_supports_fast_rmeta(b, req);
+                    b_fast.cmp(&a_fast)
+                } else {
+                    std::cmp::Ordering::Equal
+                };
                 hard_mem_ord
                     .then_with(|| warm_sticky_ord)
                     .then_with(|| soft_mem_ord)
                     .then_with(|| pf_floor_ord)
+                    .then_with(|| soft_fast_rmeta_ord)
                     .then_with(|| {
                         cmp_single_job_worker(
                             a,
@@ -10671,6 +10684,7 @@ impl CoordinatorState {
                     rustdoc_supported: bool,
                     supports_bundled_rust_lld: bool,
                     supports_dtlto_leader: bool,
+                    supports_fast_rmeta: bool,
                 }
 
                 impl CanonicalToolchainKey {
@@ -10698,6 +10712,7 @@ impl CoordinatorState {
                             rustdoc_supported: tc.rustdoc_supported,
                             supports_bundled_rust_lld: tc.supports_bundled_rust_lld,
                             supports_dtlto_leader: tc.supports_dtlto_leader,
+                            supports_fast_rmeta: tc.supports_fast_rmeta,
                         }
                     }
 
@@ -10721,7 +10736,7 @@ impl CoordinatorState {
                             rustdoc_supported: self.rustdoc_supported,
                             supports_bundled_rust_lld: self.supports_bundled_rust_lld,
                             supports_dtlto_leader: self.supports_dtlto_leader,
-                            supports_fast_rmeta: false,
+                            supports_fast_rmeta: self.supports_fast_rmeta,
                         }
                     }
                 }
@@ -14180,9 +14195,18 @@ fn reserve_waiter_slot(
             } else {
                 std::cmp::Ordering::Equal
             };
+            let soft_fast_rmeta_ord = match &waiter.kind {
+                WaiterKind::Rust(spec) if spec.prefer_fast_rmeta => {
+                    let a_fast = worker_supports_fast_rmeta_spec(a, spec);
+                    let b_fast = worker_supports_fast_rmeta_spec(b, spec);
+                    b_fast.cmp(&a_fast)
+                }
+                _ => std::cmp::Ordering::Equal,
+            };
             hard_mem_ord
                 .then_with(|| warm_sticky_ord)
                 .then_with(|| soft_mem_ord)
+                .then_with(|| soft_fast_rmeta_ord)
                 .then_with(|| {
                     cmp_single_job_worker(
                         a,
@@ -14301,6 +14325,100 @@ fn worker_supports_parallel_frontend(
             }
         })
         .is_some_and(|tc| tc.parallel_frontend_supported)
+}
+
+fn request_prefers_fast_rmeta(req: &ExecuteRequest) -> bool {
+    !req.disable_fast_rmeta
+        && req.source_bytes >= crate::config::DEFAULT_FAST_RMETA_MIN_SOURCE_BYTES
+        && req.link_mode == crate::proto::LinkMode::None as i32
+        && req.driver_kind == crate::proto::DriverKind::Rustc as i32
+        && crate::worker::executor::should_pipeline_rmeta(&req.normalized_args)
+        && crate::worker::fast_rmeta::is_fast_rmeta_eligible_opt_level(&req.normalized_args)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn worker_supports_fast_rmeta_inner(
+    worker: &WorkerSessionEntry,
+    rustc_release: &str,
+    rustc_commit_hash: &str,
+    host_triple: &str,
+    llvm_version: &str,
+    target_triple: &str,
+    link_mode: i32,
+    requires_host_abi: bool,
+    require_cranelift: bool,
+    require_bundled_rust_lld: bool,
+    require_dtlto_leader: bool,
+) -> bool {
+    if worker.sandbox_mode != crate::config::SANDBOX_MODE_LINUX_NS {
+        return false;
+    }
+    let Ok(parsed_link_mode) = crate::proto::LinkMode::try_from(link_mode) else {
+        return false;
+    };
+    let matches = |tc: &&ToolchainInfo, require_host: bool| -> bool {
+        toolchain_matches_spec(
+            tc,
+            rustc_release,
+            rustc_commit_hash,
+            host_triple,
+            llvm_version,
+            target_triple,
+            parsed_link_mode,
+            require_host,
+            false,
+            require_cranelift,
+            None,
+            false,
+            false,
+            require_bundled_rust_lld,
+            require_dtlto_leader,
+        )
+    };
+    worker
+        .toolchains
+        .iter()
+        .find(|tc| matches(tc, true))
+        .or_else(|| {
+            if requires_host_abi {
+                None
+            } else {
+                worker.toolchains.iter().find(|tc| matches(tc, false))
+            }
+        })
+        .is_some_and(|tc| tc.supports_fast_rmeta)
+}
+
+fn worker_supports_fast_rmeta(worker: &WorkerSessionEntry, req: &ExecuteRequest) -> bool {
+    worker_supports_fast_rmeta_inner(
+        worker,
+        &req.rustc_release,
+        &req.rustc_commit_hash,
+        &req.host_triple,
+        &req.llvm_version,
+        &req.target_triple,
+        req.link_mode,
+        request_requires_host_abi(req),
+        request_requires_cranelift(req),
+        crate::action_key::request_requires_bundled_rust_lld(req),
+        crate::action_key::request_requires_dtlto_leader(req),
+    )
+}
+
+fn worker_supports_fast_rmeta_spec(worker: &WorkerSessionEntry, spec: &RustWaiterSpec) -> bool {
+    worker_supports_fast_rmeta_inner(
+        worker,
+        &spec.rustc_release,
+        &spec.rustc_commit_hash,
+        &spec.host_triple,
+        &spec.llvm_version,
+        &spec.target_triple,
+        spec.link_mode,
+        spec.requires_host_abi,
+        spec.require_cranelift,
+        spec.require_bundled_rust_lld,
+        spec.require_dtlto_leader,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -27521,6 +27639,7 @@ mod tests {
             require_rustdoc: false,
             require_bundled_rust_lld: false,
             require_dtlto_leader: false,
+            prefer_fast_rmeta: false,
             min_job_memory_bytes: 0,
             prefer_high_memory: false,
             sticky_link_key: None,
@@ -28176,6 +28295,7 @@ mod tests {
             require_rustdoc: false,
             require_bundled_rust_lld: crate::action_key::request_requires_bundled_rust_lld(req),
             require_dtlto_leader: crate::action_key::request_requires_dtlto_leader(req),
+            prefer_fast_rmeta: false,
             min_job_memory_bytes: 0,
             prefer_high_memory: false,
             sticky_link_key: None,
@@ -30227,6 +30347,7 @@ mod tests {
             require_rustdoc: false,
             require_bundled_rust_lld: crate::action_key::request_requires_bundled_rust_lld(req),
             require_dtlto_leader: crate::action_key::request_requires_dtlto_leader(req),
+            prefer_fast_rmeta: false,
             min_job_memory_bytes: 0,
             prefer_high_memory: false,
             sticky_link_key: None,
@@ -40549,5 +40670,215 @@ mod tests {
             state.dtlto_s3_pins.lock().unwrap().is_empty(),
             "all batched S3 pins for .o and .dwo must decrement cleanly to empty on rollback"
         );
+    }
+
+    #[tokio::test]
+    async fn soft_affinity_prefers_fast_rmeta_worker_for_eligible_heavy_crate_and_falls_back_when_busy()
+    {
+        let dir = TempDir::new().unwrap();
+        let cfg = Config {
+            data_dir: Some(dir.path().to_path_buf()),
+            ..Config::default()
+        };
+        let state = CoordinatorState::open(&cfg).unwrap();
+
+        let make_tc = |host_triple: &str, supports_fast_rmeta: bool| ToolchainInfo {
+            host_triple: host_triple.to_string(),
+            target_triples: vec!["x86_64-unknown-linux-gnu".to_string()],
+            supports_fast_rmeta,
+            ..sharding_toolchain(false)
+        };
+
+        let register = |worker_id: &str,
+                        sandbox_mode: &str,
+                        speed_score: f64,
+                        toolchains: Vec<ToolchainInfo>| {
+            let sid = state.alloc_session_id();
+            let (tx, _rx) = mpsc::channel(32);
+            let (sd_tx, _sd_rx) = oneshot::channel();
+            state.register_worker(
+                sid,
+                WorkerRegister {
+                    worker_id: worker_id.to_string(),
+                    cpu_cores: 4,
+                    max_concurrent_jobs: 1,
+                    toolchains,
+                    glibc_version: None,
+                    auto_install_toolchains: false,
+                    speed_score,
+                    rtt_ms: 0.0,
+                    supports_tree_bundles: false,
+                    supports_native_linking: false,
+                    cas_advertise_url: String::new(),
+                    supports_conditional_overlapped_upload: false,
+                    supports_darwin_llvm_ar: false,
+                    sandbox_mode: sandbox_mode.to_string(),
+                    ..Default::default()
+                },
+                tx,
+                sd_tx,
+            );
+            sid
+        };
+
+        // Non-linux-ns worker must have supports_fast_rmeta clamped to false on registration.
+        let sid_none = register(
+            "w-none",
+            crate::config::SANDBOX_MODE_NONE,
+            10.0,
+            vec![make_tc("x86_64-unknown-linux-gnu", true)],
+        );
+        {
+            let inner = state.inner.lock().unwrap();
+            assert!(!inner.workers["w-none"].toolchains[0].supports_fast_rmeta);
+        }
+        state.unregister_worker_session("w-none", sid_none);
+
+        // Two linux-ns workers: w-plain is strictly faster, w-fast supports fast-rmeta.
+        let sid_plain = register(
+            "w-plain",
+            crate::config::SANDBOX_MODE_LINUX_NS,
+            5.0,
+            vec![make_tc("x86_64-unknown-linux-gnu", false)],
+        );
+        let sid_fast = register(
+            "w-fast",
+            crate::config::SANDBOX_MODE_LINUX_NS,
+            1.0,
+            vec![make_tc("x86_64-unknown-linux-gnu", true)],
+        );
+
+        let mut eligible_req = sharding_request();
+        eligible_req.host_triple = "x86_64-unknown-linux-gnu".to_string();
+        eligible_req.target_triple = "x86_64-unknown-linux-gnu".to_string();
+        eligible_req.source_bytes = crate::config::DEFAULT_FAST_RMETA_MIN_SOURCE_BYTES;
+        eligible_req.normalized_args = vec![
+            "--crate-type".to_string(),
+            "rlib".to_string(),
+            "--emit=dep-info,metadata,link".to_string(),
+            "--json=artifacts".to_string(),
+            "/__shardc__/src/lib.rs".to_string(),
+        ];
+
+        // 1. Eligible heavy crate prefers w-fast despite w-plain having higher speed_score.
+        let j1 = match state.try_assign_job(&eligible_req, None) {
+            AssignDecision::Assigned(a) => {
+                assert_eq!(a.worker_id, "w-fast");
+                a
+            }
+            other => panic!("expected Assigned to w-fast, got {other:?}"),
+        };
+
+        // 2. When w-fast is busy, soft affinity falls back to w-plain without stalling.
+        let j2 = match state.try_assign_job(&eligible_req, None) {
+            AssignDecision::Assigned(a) => {
+                assert_eq!(a.worker_id, "w-plain");
+                a
+            }
+            other => panic!("expected fallback Assigned to w-plain, got {other:?}"),
+        };
+
+        state.cancel_job(&j1.job_id, "done").await;
+        state.cancel_job(&j2.job_id, "done").await;
+
+        // 3. Ineligible crates (disable_fast_rmeta, small source_bytes, -Copt-level=2) do not
+        //    use fast-rmeta soft affinity and therefore pick faster w-plain.
+        let mut disabled_req = eligible_req.clone();
+        disabled_req.disable_fast_rmeta = true;
+        let j_disabled = match state.try_assign_job(&disabled_req, None) {
+            AssignDecision::Assigned(a) => {
+                assert_eq!(a.worker_id, "w-plain");
+                a
+            }
+            other => panic!("expected Assigned to w-plain, got {other:?}"),
+        };
+        state.cancel_job(&j_disabled.job_id, "done").await;
+
+        let mut small_req = eligible_req.clone();
+        small_req.source_bytes = crate::config::DEFAULT_FAST_RMETA_MIN_SOURCE_BYTES - 1;
+        let j_small = match state.try_assign_job(&small_req, None) {
+            AssignDecision::Assigned(a) => {
+                assert_eq!(a.worker_id, "w-plain");
+                a
+            }
+            other => panic!("expected Assigned to w-plain, got {other:?}"),
+        };
+        state.cancel_job(&j_small.job_id, "done").await;
+
+        let mut opt2_req = eligible_req.clone();
+        opt2_req.normalized_args.push("-Copt-level=2".to_string());
+        let j_opt2 = match state.try_assign_job(&opt2_req, None) {
+            AssignDecision::Assigned(a) => {
+                assert_eq!(a.worker_id, "w-plain");
+                a
+            }
+            other => panic!("expected Assigned to w-plain, got {other:?}"),
+        };
+        state.cancel_job(&j_opt2.job_id, "done").await;
+
+        // 4. Queued waiter wakeup (reserve_waiter_slot) also honors soft affinity and falls back.
+        let waiter = state.register_queue_waiter(&eligible_req, None);
+        {
+            let inner = state.inner.lock().unwrap();
+            let w = inner.wait_queue.values().next().expect("queued waiter");
+            let mut free_both = HashMap::from([
+                ("w-plain".to_string(), 1usize),
+                ("w-fast".to_string(), 1usize),
+            ]);
+            assert_eq!(
+                reserve_waiter_slot(
+                    &inner.workers,
+                    &mut free_both,
+                    w.clamped_est_ms,
+                    w,
+                    &inner.sticky_link_leaders,
+                    &inner.binary_delta_bases,
+                    &inner.prewarmed_rlibs,
+                )
+                .as_deref(),
+                Some("w-fast")
+            );
+            let mut free_plain_only = HashMap::from([("w-plain".to_string(), 1usize)]);
+            assert_eq!(
+                reserve_waiter_slot(
+                    &inner.workers,
+                    &mut free_plain_only,
+                    w.clamped_est_ms,
+                    w,
+                    &inner.sticky_link_leaders,
+                    &inner.binary_delta_bases,
+                    &inner.prewarmed_rlibs,
+                )
+                .as_deref(),
+                Some("w-plain")
+            );
+        }
+        drop(waiter);
+
+        // 5. Exact host_triple match takes precedence over cross-host fallback in
+        //    worker_supports_fast_rmeta.
+        let sid_mixed = register(
+            "w-mixed",
+            crate::config::SANDBOX_MODE_LINUX_NS,
+            1.0,
+            vec![
+                make_tc("x86_64-unknown-linux-gnu", false),
+                make_tc("aarch64-unknown-linux-gnu", true),
+            ],
+        );
+        {
+            let inner = state.inner.lock().unwrap();
+            assert!(!worker_supports_fast_rmeta(
+                &inner.workers["w-mixed"],
+                &eligible_req
+            ));
+            assert!(worker_supports_fast_rmeta(
+                &inner.workers["w-fast"],
+                &eligible_req
+            ));
+        }
+        state.unregister_worker_session("w-mixed", sid_mixed);
+        state.unregister_worker_session("w-plain", sid_plain);
+        state.unregister_worker_session("w-fast", sid_fast);
     }
 }
