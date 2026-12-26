@@ -3741,6 +3741,16 @@ fn handle_notification(
             }
             SyscallReply::Continue
         }
+        libc::SYS_exit_group => {
+            let (tgid, pending_tgid) = sup_cache.lookup_tgid(tid, false);
+            let exit_code = args[0] as i32;
+            if !validate_notif_or_discard(listener_fd, notif.id, state) {
+                return SyscallReply::Continue;
+            }
+            sup_cache.commit_tgid(pending_tgid);
+            state.with_lock(|s| s.observe_process_exit(tgid, exit_code));
+            SyscallReply::Continue
+        }
 
         // x86_64 legacy syscalls
         #[cfg(target_arch = "x86_64")]

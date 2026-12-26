@@ -336,6 +336,12 @@ fn main() {
         "exec_git" => {
             let _ = Command::new(&args[2]).arg("--version").status();
         }
+        "exec_git_rev_parse" => {
+            let _ = Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .expect("spawn git rev-parse");
+        }
         "double_fork_tracked" => {
             let target = &args[2];
             let mut fds = [0i32; 2];
@@ -1597,4 +1603,71 @@ fn observer_private_jobserver_pipe_provides_tokens_to_child() {
         }
         other => panic!("expected Tier1Portable for private pipe jobserver, got {other:?}"),
     }
+}
+
+#[test]
+fn e2e_failed_git_rev_parse_in_non_git_dir_stays_tier1_when_enabled() {
+    assert_supported();
+    let tc = toolchain();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut cfg = base_config(tmp.path(), &tc.probe_bin);
+    cfg.allow_failed_git_probe = true;
+
+    for ancestor in cfg.manifest_dir.ancestors() {
+        assert!(
+            matches!(
+                fs::symlink_metadata(ancestor.join(".git")),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            ),
+            "expected no .git ancestor at {}",
+            ancestor.display()
+        );
+    }
+
+    let path_env = std::env::var_os("PATH").unwrap_or_else(|| OsString::from("/usr/bin:/bin"));
+    let run = run_probe(
+        &cfg,
+        "exec_git_rev_parse",
+        &[],
+        vec![(OsString::from("PATH"), path_env)],
+    );
+    assert_eq!(run.exit_code, 0);
+    match run.outcome {
+        ObservedOutcome::Qualified { tier, external_deps } => {
+            assert_eq!(tier, ObservedTier::Tier1Portable);
+            assert!(
+                external_deps.is_empty(),
+                "expected empty external_deps for failed git rev-parse probe, got {external_deps:?}"
+            );
+        }
+        other => panic!("expected Tier1Portable for failed git rev-parse probe, got {other:?}"),
+    }
+}
+
+#[test]
+fn e2e_git_rev_parse_in_real_git_repo_disqualifies_even_when_enabled() {
+    assert_supported();
+    let tc = toolchain();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut cfg = base_config(tmp.path(), &tc.probe_bin);
+    cfg.allow_failed_git_probe = true;
+
+    fs::create_dir_all(cfg.manifest_dir.join(".git")).expect("create .git dir");
+
+    let path_env = std::env::var_os("PATH").unwrap_or_else(|| OsString::from("/usr/bin:/bin"));
+    let run = run_probe(
+        &cfg,
+        "exec_git_rev_parse",
+        &[],
+        vec![(OsString::from("PATH"), path_env)],
+    );
+    assert_eq!(run.exit_code, 0);
+    assert!(
+        matches!(
+            run.outcome,
+            ObservedOutcome::Disqualified(DisqualificationReason::VcsOrNestedCargo(_))
+        ),
+        "expected VcsOrNestedCargo when .git exists in manifest_dir, got {:?}",
+        run.outcome
+    );
 }

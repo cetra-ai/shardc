@@ -139,6 +139,7 @@ const TRAPPED_COMMON_SYSCALLS: &[libc::c_long] = &[
     libc::SYS_sendto,
     libc::SYS_sendmsg,
     libc::SYS_sendmmsg,
+    libc::SYS_exit_group,
 ];
 
 #[cfg(target_arch = "x86_64")]

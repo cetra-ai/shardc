@@ -1107,7 +1107,12 @@ impl ObserverState {
         }
 
         if self.pending_failed_git_tgids.contains(&tgid) {
-            if restricted_openat2_resolve || !matches!(kind, AccessKind::ReadOrStat { .. }) {
+            if restricted_openat2_resolve
+                || !matches!(
+                    kind,
+                    AccessKind::ReadOrStat { .. } | AccessKind::Mutation { .. }
+                )
+            {
                 self.disqualify(DisqualificationReason::VcsOrNestedCargo(format!(
                     "pending git probe performed non-read op: {}",
                     raw_path.display()
@@ -1115,10 +1120,25 @@ impl ObserverState {
                 return SyscallReply::Continue;
             }
             let joined = join_raw(base_dir, raw_path);
-            let follow_symlinks = matches!(kind, AccessKind::ReadOrStat { follow_symlinks: true });
+            let follow_symlinks = matches!(
+                kind,
+                AccessKind::ReadOrStat { follow_symlinks: true }
+                    | AccessKind::Mutation { follow_symlinks: true }
+            );
             match self.resolve_path_components(tgid, tid, &joined, follow_symlinks) {
-                ResolveOutcome::Resolved { path, .. } => {
-                    if has_git_component(&joined) || has_git_component(&path) {
+                ResolveOutcome::Resolved {
+                    path,
+                    missing_intermediate,
+                    ..
+                } => {
+                    if matches!(kind, AccessKind::Mutation { .. }) {
+                        if missing_intermediate || path != Path::new("/dev/null") {
+                            self.disqualify(DisqualificationReason::VcsOrNestedCargo(format!(
+                                "pending git probe performed non-read op: {}",
+                                path.display()
+                            )));
+                        }
+                    } else if has_git_component(&joined) || has_git_component(&path) {
                         let is_missing = matches!(
                             std::fs::symlink_metadata(&path),
                             Err(e) if e.kind() == std::io::ErrorKind::NotFound
@@ -1132,7 +1152,12 @@ impl ObserverState {
                     }
                 }
                 ResolveOutcome::NonFilesystemPseudo => {
-                    if has_git_component(&joined) {
+                    if matches!(kind, AccessKind::Mutation { .. }) {
+                        self.disqualify(DisqualificationReason::VcsOrNestedCargo(format!(
+                            "pending git probe performed non-read op: {}",
+                            joined.display()
+                        )));
+                    } else if has_git_component(&joined) {
                         self.disqualify(DisqualificationReason::VcsOrNestedCargo(format!(
                             "pending git probe accessed .git pseudo path: {}",
                             joined.display()
@@ -6610,6 +6635,21 @@ mod tests {
             assert!(!state.is_disqualified(), "unexpected disq on {probe_path:?}");
         }
 
+        // `openat("/dev/null", O_RDWR)` (Mutation) is allowed without polluting external_deps.
+        let reply = state.observe_path_op(
+            git_tgid,
+            git_tgid,
+            Path::new("/"),
+            Path::new("/dev/null"),
+            AccessKind::Mutation {
+                follow_symlinks: true,
+            },
+            false,
+            false,
+        );
+        assert_eq!(reply, SyscallReply::Continue);
+        assert!(!state.is_disqualified(), "unexpected disq on /dev/null Mutation");
+
         state.observe_process_exit(git_tgid, 128);
         assert!(state.pending_failed_git_tgids.is_empty());
 
@@ -6782,6 +6822,79 @@ mod tests {
             state.observe_process_exit(206, 128);
             assert!(matches!(
                 state.finish(0).0,
+                ObservedOutcome::Disqualified(DisqualificationReason::VcsOrNestedCargo(_))
+            ));
+        }
+
+        // 4b. Mutation via symlink to non-/dev/null and restricted_openat2_resolve /dev/null disqualify.
+        {
+            let td = tempfile::tempdir().unwrap();
+            let root = td.path();
+            let priv_tmp = root.join("private_tmp");
+            let mut cfg = base_test_config(root);
+            cfg.allow_failed_git_probe = true;
+            fs::create_dir_all(&cfg.manifest_dir).unwrap();
+            fs::create_dir_all(&cfg.out_dir).unwrap();
+            fs::create_dir_all(&priv_tmp).unwrap();
+            let git_bin = root.join("bin/git");
+            write_dummy_elf_exe(&git_bin);
+            let real_target = cfg.out_dir.join("real.txt");
+            fs::write(&real_target, b"x").unwrap();
+            let sym_null = cfg.out_dir.join("fake_null");
+            std::os::unix::fs::symlink(&real_target, &sym_null).unwrap();
+
+            let mut state = ObserverState::new(&cfg, priv_tmp.clone());
+            state.observe_exec(2061, 2061, Path::new("/"), &git_bin, Some(&cfg.manifest_dir), None);
+            state.observe_path_op(
+                2061,
+                2061,
+                Path::new("/"),
+                &sym_null,
+                AccessKind::Mutation {
+                    follow_symlinks: true,
+                },
+                false,
+                false,
+            );
+            state.observe_process_exit(2061, 128);
+            assert!(matches!(
+                state.finish(0).0,
+                ObservedOutcome::Disqualified(DisqualificationReason::VcsOrNestedCargo(_))
+            ));
+
+            let mut state_openat2 = ObserverState::new(&cfg, priv_tmp.clone());
+            state_openat2.observe_exec(2062, 2062, Path::new("/"), &git_bin, Some(&cfg.manifest_dir), None);
+            state_openat2.observe_path_op(
+                2062,
+                2062,
+                Path::new("/"),
+                Path::new("/dev/null"),
+                AccessKind::Mutation {
+                    follow_symlinks: true,
+                },
+                false,
+                true,
+            );
+            state_openat2.observe_process_exit(2062, 128);
+            assert!(matches!(
+                state_openat2.finish(0).0,
+                ObservedOutcome::Disqualified(DisqualificationReason::VcsOrNestedCargo(_))
+            ));
+
+            let mut state_dir = ObserverState::new(&cfg, priv_tmp);
+            state_dir.observe_exec(2063, 2063, Path::new("/"), &git_bin, Some(&cfg.manifest_dir), None);
+            state_dir.observe_path_op(
+                2063,
+                2063,
+                Path::new("/"),
+                &cfg.manifest_dir,
+                AccessKind::DirListing,
+                false,
+                false,
+            );
+            state_dir.observe_process_exit(2063, 128);
+            assert!(matches!(
+                state_dir.finish(0).0,
                 ObservedOutcome::Disqualified(DisqualificationReason::VcsOrNestedCargo(_))
             ));
         }

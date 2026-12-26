@@ -4425,6 +4425,24 @@ async fn capture_and_publish_build_script_run(
 }
 
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn allow_failed_git_probe_for_manifest(
+    manifest_dir: &Path,
+    env: &HashMap<String, String>,
+    max_source_bytes: u64,
+) -> bool {
+    let has_ambient_git_env = ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"]
+        .iter()
+        .any(|k| env.get(*k).is_some_and(|v| !v.is_empty()));
+    !has_ambient_git_env
+        && crate::client::collect::detect_crates_io_package_sha256(
+            manifest_dir,
+            env,
+            max_source_bytes,
+        )
+        .is_some()
+}
+
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn build_internal_run_observed_request(
     observer_cfg: &crate::client::build_script_observer::ObserverConfig,
     obs_cmd: &crate::client::build_script_observer::ObservedCommand,
@@ -4456,6 +4474,7 @@ fn build_internal_run_observed_request(
             daemon_socket_parent_dir: observer_cfg.daemon_socket_parent_dir.clone(),
             outer_path_entries: observer_cfg.outer_path_entries.clone(),
             allow_tier2: observer_cfg.allow_tier2,
+            allow_failed_git_probe: observer_cfg.allow_failed_git_probe,
             private_jobserver_tokens: observer_cfg.private_jobserver_tokens.unwrap_or(1).max(1),
             program: obs_cmd.program.clone(),
             args: args?,
@@ -5953,7 +5972,11 @@ where
             daemon_socket_parent_dir,
             outer_path_entries,
             allow_tier2: false,
-            allow_failed_git_probe: false,
+            allow_failed_git_probe: allow_failed_git_probe_for_manifest(
+                &manifest_dir,
+                &env,
+                config.client.max_source_bytes,
+            ),
             private_jobserver_tokens: Some(private_build_script_jobserver_tokens(
                 config.client.remote_c_compiles,
             )),

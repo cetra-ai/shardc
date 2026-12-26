@@ -66,6 +66,8 @@ pub struct InternalRunObservedRequest {
     pub daemon_socket_parent_dir: Option<PathBuf>,
     pub outer_path_entries: Vec<PathBuf>,
     pub allow_tier2: bool,
+    #[serde(default)]
+    pub allow_failed_git_probe: bool,
     pub private_jobserver_tokens: usize,
     pub program: PathBuf,
     pub args: Vec<String>,
@@ -191,7 +193,7 @@ pub fn run_internal_run_observed_cli(raw_args: &[OsString]) -> anyhow::Result<i3
         daemon_socket_parent_dir: req.daemon_socket_parent_dir.clone(),
         outer_path_entries: req.outer_path_entries.clone(),
         allow_tier2: req.allow_tier2,
-        allow_failed_git_probe: false,
+        allow_failed_git_probe: req.allow_failed_git_probe,
         private_jobserver_tokens: Some(req.private_jobserver_tokens.max(1)),
     };
     let cmd = ObservedCommand {
@@ -851,6 +853,7 @@ mod tests {
             daemon_socket_parent_dir: None,
             outer_path_entries: Vec::new(),
             allow_tier2: false,
+            allow_failed_git_probe: false,
             private_jobserver_tokens: 4,
             program: PathBuf::from("/bin/true"),
             args: Vec::new(),
