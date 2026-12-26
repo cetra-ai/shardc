@@ -76,6 +76,7 @@ use crate::tree_bundle::{
 };
 
 const MAX_UDS_FRAME_BYTES: usize = MAX_GRPC_MESSAGE_BYTES;
+const UDS_KEEPALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_BLOB_DIGEST_BYTES: usize = 1024;
 const MAX_BINARY_BLOB_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const FILE_HASH_CACHE_MAX_ENTRIES: usize = 50_000;
@@ -1831,9 +1832,13 @@ where
     R: AsyncRead + Unpin,
     T: serde::de::DeserializeOwned,
 {
-    read_json_frame_opt(reader)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("unexpected EOF reading UDS frame"))
+    read_json_frame_opt(reader).await?.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "unexpected EOF reading UDS frame",
+        )
+        .into()
+    })
 }
 
 async fn write_binary_blobs<W>(
@@ -7434,13 +7439,9 @@ pub async fn run_daemon_with_shutdown(
             accept_res = listener.accept() => {
                 match accept_res {
                     Ok(stream) => {
-                        let mut guard = ConnGuard::new(state.clone());
                         let conn_state = state.clone();
                         tokio::spawn(async move {
-                            if let Err(err) =
-                                handle_connection_with_guard(conn_state, stream, Some(&mut guard))
-                                    .await
-                            {
+                            if let Err(err) = handle_connection_loop(conn_state, stream, true).await {
                                 tracing::debug!(error = %err, "daemon UDS connection closed");
                             }
                         });
@@ -7557,6 +7558,8 @@ pub async fn run_daemon_with_shutdown(
         }
     }
 
+    let _ = state.rpc_shutdown_tx.send(true);
+
     state.speculative_bs.cancel_all();
 
     tokio::join!(
@@ -7624,6 +7627,25 @@ async fn serve_granted_local_permit(
     Ok(())
 }
 
+fn is_keepalive_eligible_request(req: &DaemonRequest) -> bool {
+    !matches!(
+        req,
+        DaemonRequest::AcquireLocalPermit
+            | DaemonRequest::AcquireSpeculativePermit
+            | DaemonRequest::HoldBuildLease { .. }
+            | DaemonRequest::ExecuteShards { .. }
+            | DaemonRequest::ExecuteRemote { .. }
+            | DaemonRequest::HydrateStubs { .. }
+            | DaemonRequest::EnsureCasBlobs { .. }
+            | DaemonRequest::GetCObject { .. }
+            | DaemonRequest::ExecuteCRemote { .. }
+            | DaemonRequest::GetLocalCasBlob { .. }
+            | DaemonRequest::LookupBuildScriptManifest { .. }
+            | DaemonRequest::FetchBuildScriptResult { .. }
+            | DaemonRequest::Shutdown
+    )
+}
+
 #[cfg(all(test, unix))]
 async fn handle_connection(
     state: Arc<DaemonState>,
@@ -7632,22 +7654,45 @@ async fn handle_connection(
     handle_connection_with_guard(state, stream, None).await
 }
 
+#[cfg(test)]
 async fn handle_connection_with_guard(
     state: Arc<DaemonState>,
     stream: impl Into<IpcStream>,
     conn_guard: Option<&mut ConnGuard>,
 ) -> anyhow::Result<()> {
-    let (mut read_half, mut write_half) = stream.into().into_split();
-    let Some(req) = read_json_frame_opt::<_, DaemonRequest>(&mut read_half).await? else {
-        return Ok(());
-    };
-    if !matches!(req, DaemonRequest::GetInfo)
-        && let Some(g) = conn_guard
-    {
-        g.mark_active();
-    }
+    debug_assert!(conn_guard.is_none());
+    let _ = conn_guard;
+    handle_connection_loop(state, stream, false).await
+}
 
-    match req {
+async fn handle_connection_loop(
+    state: Arc<DaemonState>,
+    stream: impl Into<IpcStream>,
+    track_conn: bool,
+) -> anyhow::Result<()> {
+    let (mut read_half, mut write_half) = stream.into().into_split();
+    let mut shutdown_rx = state.rpc_shutdown_tx.subscribe();
+    loop {
+        let req = tokio::select! {
+            biased;
+            _ = shutdown_rx.wait_for(|&v| v) => return Ok(()),
+            res = read_json_frame_opt::<_, DaemonRequest>(&mut read_half) => {
+                match res? {
+                    Some(req) => req,
+                    None => return Ok(()),
+                }
+            }
+            _ = tokio::time::sleep(UDS_KEEPALIVE_IDLE_TIMEOUT) => return Ok(()),
+        };
+        let keep_alive = is_keepalive_eligible_request(&req);
+        let mut req_guard = track_conn.then(|| ConnGuard::new(Arc::clone(&state)));
+        if !matches!(req, DaemonRequest::GetInfo)
+            && let Some(g) = req_guard.as_mut()
+        {
+            g.mark_active();
+        }
+
+        match req {
         DaemonRequest::AcquireLocalPermit => {
             let mut notify_on_release =
                 SpeculativeNotifyOnDrop::new(Arc::clone(&state.speculative_notify));
@@ -10241,7 +10286,9 @@ async fn handle_connection_with_guard(
         }
 
         DaemonRequest::Shutdown => {
-            state.speculative_bs.cancel_all();
+            let _ = state.rpc_shutdown_tx.send(true);
+
+    state.speculative_bs.cancel_all();
             tokio::join!(
                 state.drain_background_c_puts(BG_C_PUT_SHUTDOWN_DRAIN_TIMEOUT),
                 state.drain_bg_bs_puts(BG_BS_PUT_SHUTDOWN_DRAIN_TIMEOUT),
@@ -10265,6 +10312,12 @@ async fn handle_connection_with_guard(
             .await;
             let _ = write_json_frame(&mut write_half, &DaemonResponse::ShutdownAck).await;
             let _ = state.rpc_shutdown_tx.send(true);
+        }
+    }
+
+        drop(req_guard);
+        if !keep_alive {
+            break;
         }
     }
 
@@ -20047,6 +20100,7 @@ pub struct DaemonClient {
     optimistic_execute: bool,
     local_ac_enabled: bool,
     build_id: Option<String>,
+    pool: Arc<std::sync::Mutex<Option<IpcStream>>>,
 }
 
 #[derive(Debug)]
@@ -20231,11 +20285,10 @@ impl DaemonClient {
                 socket_path.display()
             )
         })?;
-        drop(probe);
         let build_id = std::env::var("SHARDC_BUILD_ID")
             .ok()
             .filter(|s| !s.is_empty());
-        Ok(Self::for_socket(socket_path)
+        Ok(Self::for_socket_with_stream(socket_path, probe)
             .with_optimistic_execute(config.client.optimistic_execute)
             .with_local_ac_enabled(config.client.local_ac_enabled)
             .with_build_id(build_id))
@@ -20266,13 +20319,8 @@ impl DaemonClient {
         F: FnOnce(PathBuf) -> Fut,
         Fut: std::future::Future<Output = anyhow::Result<()>>,
     {
-        if IpcStream::connect(&socket_path).await.is_ok() {
-            return Ok(Self {
-                socket_path,
-                optimistic_execute: true,
-                local_ac_enabled: true,
-                build_id: None,
-            });
+        if let Ok(stream) = IpcStream::connect(&socket_path).await {
+            return Ok(Self::for_socket_with_stream(socket_path, stream));
         }
 
         let lock_path =
@@ -20301,13 +20349,8 @@ impl DaemonClient {
         .await
         .context("daemon lockfile task panicked")??;
 
-        if IpcStream::connect(&socket_path).await.is_ok() {
-            return Ok(Self {
-                socket_path,
-                optimistic_execute: true,
-                local_ac_enabled: true,
-                build_id: None,
-            });
+        if let Ok(stream) = IpcStream::connect(&socket_path).await {
+            return Ok(Self::for_socket_with_stream(socket_path, stream));
         }
 
         #[cfg(unix)]
@@ -20328,13 +20371,8 @@ impl DaemonClient {
 
         let deadline = tokio::time::Instant::now() + SPAWN_POLL_TIMEOUT;
         loop {
-            if IpcStream::connect(&socket_path).await.is_ok() {
-                return Ok(Self {
-                    socket_path,
-                    optimistic_execute: true,
-                    local_ac_enabled: true,
-                    build_id: None,
-                });
+            if let Ok(stream) = IpcStream::connect(&socket_path).await {
+                return Ok(Self::for_socket_with_stream(socket_path, stream));
             }
             if tokio::time::Instant::now() >= deadline {
                 anyhow::bail!(
@@ -20346,12 +20384,23 @@ impl DaemonClient {
         }
     }
 
+    fn for_socket_with_stream(socket_path: PathBuf, stream: IpcStream) -> Self {
+        Self {
+            socket_path,
+            optimistic_execute: true,
+            local_ac_enabled: true,
+            build_id: None,
+            pool: Arc::new(std::sync::Mutex::new(Some(stream))),
+        }
+    }
+
     pub fn for_socket(socket_path: impl Into<PathBuf>) -> Self {
         Self {
             socket_path: socket_path.into(),
             optimistic_execute: true,
             local_ac_enabled: true,
             build_id: None,
+            pool: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -20414,24 +20463,14 @@ impl DaemonClient {
         cwd: &Path,
         client_env: &HashMap<String, String>,
     ) -> anyhow::Result<(Option<CachedToolchainProbe>, Option<GlibcVersion>)> {
-        let mut stream = IpcStream::connect(&self.socket_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to connect to daemon socket {}",
-                    self.socket_path.display()
-                )
-            })?;
-        write_json_frame(
-            &mut stream,
-            &DaemonRequest::ProbeDriver {
+        match self
+            .send_request(&DaemonRequest::ProbeDriver {
                 rustc_path: rustc_path.to_path_buf(),
                 cwd: cwd.to_path_buf(),
                 client_env: client_env.clone(),
-            },
-        )
-        .await?;
-        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            })
+            .await?
+        {
             DaemonResponse::ProbeResult { toolchain, glibc } => Ok((
                 toolchain,
                 glibc.map(|(major, minor)| GlibcVersion { major, minor }),
@@ -20442,16 +20481,7 @@ impl DaemonClient {
     }
 
     pub async fn get_host_glibc(&self) -> anyhow::Result<Option<(u32, u32)>> {
-        let mut stream = IpcStream::connect(&self.socket_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to connect to daemon socket {}",
-                    self.socket_path.display()
-                )
-            })?;
-        write_json_frame(&mut stream, &DaemonRequest::GetHostGlibc).await?;
-        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+        match self.send_request(&DaemonRequest::GetHostGlibc).await? {
             DaemonResponse::HostGlibc { glibc } => Ok(glibc),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
@@ -20464,24 +20494,14 @@ impl DaemonClient {
         cwd: &Path,
         client_env: &HashMap<String, String>,
     ) -> anyhow::Result<Option<NativeTargetCpuResolution>> {
-        let mut stream = IpcStream::connect(&self.socket_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to connect to daemon socket {}",
-                    self.socket_path.display()
-                )
-            })?;
-        write_json_frame(
-            &mut stream,
-            &DaemonRequest::ProbeNativeTargetCpu {
+        match self
+            .send_request(&DaemonRequest::ProbeNativeTargetCpu {
                 rustc_path: rustc_path.to_path_buf(),
                 cwd: cwd.to_path_buf(),
                 client_env: client_env.clone(),
-            },
-        )
-        .await?;
-        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            })
+            .await?
+        {
             DaemonResponse::NativeTargetCpuResult { resolution } => Ok(resolution),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
@@ -20489,22 +20509,12 @@ impl DaemonClient {
     }
 
     pub async fn hash_files(&self, paths: &[PathBuf]) -> anyhow::Result<Vec<Option<String>>> {
-        let mut stream = IpcStream::connect(&self.socket_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to connect to daemon socket {}",
-                    self.socket_path.display()
-                )
-            })?;
-        write_json_frame(
-            &mut stream,
-            &DaemonRequest::HashFiles {
+        match self
+            .send_request(&DaemonRequest::HashFiles {
                 paths: paths.to_vec(),
-            },
-        )
-        .await?;
-        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            })
+            .await?
+        {
             DaemonResponse::HashedFiles { digests } => Ok(digests),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
@@ -20518,22 +20528,12 @@ impl DaemonClient {
         if paths.is_empty() {
             return Ok(Vec::new());
         }
-        let mut stream = IpcStream::connect(&self.socket_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to connect to daemon socket {}",
-                    self.socket_path.display()
-                )
-            })?;
-        write_json_frame(
-            &mut stream,
-            &DaemonRequest::InspectDepFiles {
+        match self
+            .send_request(&DaemonRequest::InspectDepFiles {
                 paths: paths.to_vec(),
-            },
-        )
-        .await?;
-        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            })
+            .await?
+        {
             DaemonResponse::InspectedDepFiles { entries } => Ok(entries),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
@@ -20547,25 +20547,15 @@ impl DaemonClient {
         dep_search_dirs: &[crate::client::classify::SearchDir],
         prefer_rmeta: bool,
     ) -> anyhow::Result<Option<crate::client::dag::ResolvedDeps>> {
-        let mut stream = IpcStream::connect(&self.socket_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to connect to daemon socket {}",
-                    self.socket_path.display()
-                )
-            })?;
-        write_json_frame(
-            &mut stream,
-            &DaemonRequest::ResolveTransitiveDeps {
+        match self
+            .send_request(&DaemonRequest::ResolveTransitiveDeps {
                 dag_root: dag_root.to_path_buf(),
                 direct_extern_paths: direct_extern_paths.to_vec(),
                 dep_search_dirs: dep_search_dirs.to_vec(),
                 prefer_rmeta,
-            },
-        )
-        .await?;
-        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            })
+            .await?
+        {
             DaemonResponse::TransitiveDepsResolved { resolved } => {
                 Ok(resolved.map(crate::client::dag::ResolvedDeps::from))
             }
@@ -21056,7 +21046,46 @@ impl DaemonClient {
         }
     }
 
+    fn is_reconnectable_ipc_error(err: &anyhow::Error) -> bool {
+        err.chain().any(|cause| {
+            cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                matches!(
+                    io.kind(),
+                    std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::UnexpectedEof
+                        | std::io::ErrorKind::NotConnected
+                )
+            })
+        })
+    }
+
     async fn send_request(&self, req: &DaemonRequest) -> anyhow::Result<DaemonResponse> {
+        let keep_alive = is_keepalive_eligible_request(req);
+        let pooled = self.pool.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(mut stream) = pooled {
+            match async {
+                write_json_frame(&mut stream, req).await?;
+                read_json_frame(&mut stream).await
+            }
+            .await
+            {
+                Ok(resp) => {
+                    if keep_alive {
+                        let mut slot = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+                        if slot.is_none() {
+                            *slot = Some(stream);
+                        }
+                    }
+                    return Ok(resp);
+                }
+                Err(err) if Self::is_reconnectable_ipc_error(&err) => {
+                    // Stale pooled connection (e.g., daemon idle-closed it); reconnect once below.
+                }
+                Err(err) => return Err(err),
+            }
+        }
         let mut stream = IpcStream::connect(&self.socket_path)
             .await
             .with_context(|| {
@@ -21066,7 +21095,14 @@ impl DaemonClient {
                 )
             })?;
         write_json_frame(&mut stream, req).await?;
-        read_json_frame(&mut stream).await
+        let resp = read_json_frame(&mut stream).await?;
+        if keep_alive {
+            let mut slot = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.is_none() {
+                *slot = Some(stream);
+            }
+        }
+        Ok(resp)
     }
 
     async fn send_local_bs_request(&self, req: &DaemonRequest) -> anyhow::Result<DaemonResponse> {
@@ -21570,23 +21606,13 @@ impl DaemonClient {
     }
 
     pub async fn record_crate_time(&self, key: &str, duration_ms: u64) -> anyhow::Result<()> {
-        let mut stream = IpcStream::connect(&self.socket_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to connect to daemon socket {}",
-                    self.socket_path.display()
-                )
-            })?;
-        write_json_frame(
-            &mut stream,
-            &DaemonRequest::RecordCrateTime {
+        match self
+            .send_request(&DaemonRequest::RecordCrateTime {
                 key: key.to_string(),
                 duration_ms,
-            },
-        )
-        .await?;
-        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            })
+            .await?
+        {
             DaemonResponse::CrateTimeRecorded => Ok(()),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
@@ -21594,22 +21620,12 @@ impl DaemonClient {
     }
 
     pub async fn record_binary_base(&self, entry: &BinaryBaseStatEntry) -> anyhow::Result<()> {
-        let mut stream = IpcStream::connect(&self.socket_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to connect to daemon socket {}",
-                    self.socket_path.display()
-                )
-            })?;
-        write_json_frame(
-            &mut stream,
-            &DaemonRequest::RecordBinaryBase {
+        match self
+            .send_request(&DaemonRequest::RecordBinaryBase {
                 entry: entry.clone(),
-            },
-        )
-        .await?;
-        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            })
+            .await?
+        {
             DaemonResponse::BinaryBaseRecorded => Ok(()),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
@@ -21623,22 +21639,12 @@ impl DaemonClient {
         if entries.is_empty() {
             return Ok(());
         }
-        let mut stream = IpcStream::connect(&self.socket_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to connect to daemon socket {}",
-                    self.socket_path.display()
-                )
-            })?;
-        write_json_frame(
-            &mut stream,
-            &DaemonRequest::RecordOutputStats {
+        match self
+            .send_request(&DaemonRequest::RecordOutputStats {
                 entries: entries.to_vec(),
-            },
-        )
-        .await?;
-        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            })
+            .await?
+        {
             DaemonResponse::OutputStatsRecorded => Ok(()),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
@@ -21646,22 +21652,12 @@ impl DaemonClient {
     }
 
     pub async fn get_learned_env(&self, key: &str) -> anyhow::Result<Vec<String>> {
-        let mut stream = IpcStream::connect(&self.socket_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to connect to daemon socket {}",
-                    self.socket_path.display()
-                )
-            })?;
-        write_json_frame(
-            &mut stream,
-            &DaemonRequest::GetLearnedEnv {
+        match self
+            .send_request(&DaemonRequest::GetLearnedEnv {
                 key: key.to_string(),
-            },
-        )
-        .await?;
-        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            })
+            .await?
+        {
             DaemonResponse::LearnedEnv { keys } => Ok(keys),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
@@ -21669,23 +21665,13 @@ impl DaemonClient {
     }
 
     pub async fn record_learned_env(&self, key: &str, keys: &[String]) -> anyhow::Result<()> {
-        let mut stream = IpcStream::connect(&self.socket_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to connect to daemon socket {}",
-                    self.socket_path.display()
-                )
-            })?;
-        write_json_frame(
-            &mut stream,
-            &DaemonRequest::RecordLearnedEnv {
+        match self
+            .send_request(&DaemonRequest::RecordLearnedEnv {
                 key: key.to_string(),
                 keys: keys.to_vec(),
-            },
-        )
-        .await?;
-        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            })
+            .await?
+        {
             DaemonResponse::LearnedEnvRecorded => Ok(()),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
@@ -21698,25 +21684,15 @@ impl DaemonClient {
         host_triple: Option<String>,
         timeout: Duration,
     ) -> anyhow::Result<Option<ClusterStatus>> {
-        let mut stream = IpcStream::connect(&self.socket_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to connect to daemon socket {}",
-                    self.socket_path.display()
-                )
-            })?;
         let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
-        write_json_frame(
-            &mut stream,
-            &DaemonRequest::GetClusterStatus {
+        match self
+            .send_request(&DaemonRequest::GetClusterStatus {
                 coordinator_url: coordinator_url.to_string(),
                 host_triple,
                 timeout_ms,
-            },
-        )
-        .await?;
-        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            })
+            .await?
+        {
             DaemonResponse::ClusterStatusResult { prost_bytes } => match prost_bytes {
                 Some(bytes) => {
                     let status = ClusterStatus::decode(bytes.as_slice())
@@ -21735,23 +21711,13 @@ impl DaemonClient {
         coordinator_url: &str,
         host_triple: &str,
     ) -> anyhow::Result<Option<bool>> {
-        let mut stream = IpcStream::connect(&self.socket_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to connect to daemon socket {}",
-                    self.socket_path.display()
-                )
-            })?;
-        write_json_frame(
-            &mut stream,
-            &DaemonRequest::HasMatchingHostWorker {
+        match self
+            .send_request(&DaemonRequest::HasMatchingHostWorker {
                 coordinator_url: coordinator_url.to_string(),
                 host_triple: host_triple.to_string(),
-            },
-        )
-        .await?;
-        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            })
+            .await?
+        {
             DaemonResponse::MatchingHostWorker {
                 has_worker,
                 probe_unavailable,
@@ -21804,17 +21770,8 @@ impl DaemonClient {
         require_clippy: bool,
         require_rustdoc: bool,
     ) -> anyhow::Result<Option<crate::client::shadow::ShadowHostSelection>> {
-        let mut stream = IpcStream::connect(&self.socket_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to connect to daemon socket {}",
-                    self.socket_path.display()
-                )
-            })?;
-        write_json_frame(
-            &mut stream,
-            &DaemonRequest::ResolveShadowHost {
+        match self
+            .send_request(&DaemonRequest::ResolveShadowHost {
                 coordinator_url: coordinator_url.to_string(),
                 rustc_release: rustc_release.to_string(),
                 commit_hash: commit_hash.to_string(),
@@ -21826,10 +21783,9 @@ impl DaemonClient {
                 require_self_contained_linking,
                 require_clippy,
                 require_rustdoc,
-            },
-        )
-        .await?;
-        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            })
+            .await?
+        {
             DaemonResponse::ShadowHost {
                 worker_host_triple,
                 min_native_linking_glibc,
@@ -21859,24 +21815,14 @@ impl DaemonClient {
         macos_digest: &str,
         worker_host_triple: &str,
     ) -> anyhow::Result<Option<String>> {
-        let mut stream = IpcStream::connect(&self.socket_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to connect to daemon socket {}",
-                    self.socket_path.display()
-                )
-            })?;
-        write_json_frame(
-            &mut stream,
-            &DaemonRequest::CheckShadowNegative {
+        match self
+            .send_request(&DaemonRequest::CheckShadowNegative {
                 coordinator_url: coordinator_url.to_string(),
                 macos_digest: macos_digest.to_string(),
                 worker_host_triple: worker_host_triple.to_string(),
-            },
-        )
-        .await?;
-        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            })
+            .await?
+        {
             DaemonResponse::ShadowNegative {
                 is_negative,
                 reason,
@@ -21901,25 +21847,15 @@ impl DaemonClient {
         worker_host_triple: &str,
         reason: &str,
     ) -> anyhow::Result<()> {
-        let mut stream = IpcStream::connect(&self.socket_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to connect to daemon socket {}",
-                    self.socket_path.display()
-                )
-            })?;
-        write_json_frame(
-            &mut stream,
-            &DaemonRequest::RecordShadowNegative {
+        match self
+            .send_request(&DaemonRequest::RecordShadowNegative {
                 coordinator_url: coordinator_url.to_string(),
                 macos_digest: macos_digest.to_string(),
                 worker_host_triple: worker_host_triple.to_string(),
                 reason: reason.to_string(),
-            },
-        )
-        .await?;
-        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            })
+            .await?
+        {
             DaemonResponse::Ack => Ok(()),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
@@ -21930,22 +21866,12 @@ impl DaemonClient {
         &self,
         coordinator_url: &str,
     ) -> anyhow::Result<Option<ClusterCapabilities>> {
-        let mut stream = IpcStream::connect(&self.socket_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to connect to daemon socket {}",
-                    self.socket_path.display()
-                )
-            })?;
-        write_json_frame(
-            &mut stream,
-            &DaemonRequest::HasTreeBundleWorker {
+        match self
+            .send_request(&DaemonRequest::HasTreeBundleWorker {
                 coordinator_url: coordinator_url.to_string(),
-            },
-        )
-        .await?;
-        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            })
+            .await?
+        {
             DaemonResponse::TreeBundleWorker {
                 supported,
                 supports_crates_io_fetch,
@@ -22012,23 +21938,13 @@ impl DaemonClient {
         coordinator_url: &str,
         target_triple: &str,
     ) -> anyhow::Result<()> {
-        let mut stream = IpcStream::connect(&self.socket_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to connect to daemon socket {}",
-                    self.socket_path.display()
-                )
-            })?;
-        write_json_frame(
-            &mut stream,
-            &DaemonRequest::PrewarmSysroot {
+        match self
+            .send_request(&DaemonRequest::PrewarmSysroot {
                 coordinator_url: coordinator_url.to_string(),
                 target_triple: target_triple.to_string(),
-            },
-        )
-        .await?;
-        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            })
+            .await?
+        {
             DaemonResponse::PrewarmSysrootAck => Ok(()),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
@@ -22052,17 +21968,8 @@ impl DaemonClient {
         local_ac_enabled: bool,
         upload_telemetry: bool,
     ) -> anyhow::Result<()> {
-        let mut stream = IpcStream::connect(&self.socket_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to connect to daemon socket {}",
-                    self.socket_path.display()
-                )
-            })?;
-        write_json_frame(
-            &mut stream,
-            &DaemonRequest::StartBuild {
+        match self
+            .send_request(&DaemonRequest::StartBuild {
                 build_id,
                 coordinator_url,
                 workspace_dir,
@@ -22076,10 +21983,9 @@ impl DaemonClient {
                 workspace_key,
                 local_ac_enabled,
                 upload_telemetry,
-            },
-        )
-        .await?;
-        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            })
+            .await?
+        {
             DaemonResponse::Ack => Ok(()),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
@@ -22094,26 +22000,16 @@ impl DaemonClient {
         source: i32,
         span: CrateSpanWire,
     ) -> anyhow::Result<()> {
-        let mut stream = IpcStream::connect(&self.socket_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to connect to daemon socket {}",
-                    self.socket_path.display()
-                )
-            })?;
-        write_json_frame(
-            &mut stream,
-            &DaemonRequest::RecordCrateSpan {
+        match self
+            .send_request(&DaemonRequest::RecordCrateSpan {
                 build_id,
                 coordinator_url,
                 workspace_dir,
                 source,
                 span,
-            },
-        )
-        .await?;
-        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            })
+            .await?
+        {
             DaemonResponse::Ack => Ok(()),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
@@ -22126,24 +22022,14 @@ impl DaemonClient {
         exit_code: i32,
         wall_ms: u64,
     ) -> anyhow::Result<FinishBuildOutcome> {
-        let mut stream = IpcStream::connect(&self.socket_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to connect to daemon socket {}",
-                    self.socket_path.display()
-                )
-            })?;
-        write_json_frame(
-            &mut stream,
-            &DaemonRequest::FinishBuild {
+        match self
+            .send_request(&DaemonRequest::FinishBuild {
                 build_id,
                 exit_code,
                 wall_ms,
-            },
-        )
-        .await?;
-        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            })
+            .await?
+        {
             DaemonResponse::Ack => Ok(FinishBuildOutcome::default()),
             DaemonResponse::BuildFinished {
                 dtlto_summary,
@@ -22164,20 +22050,10 @@ impl DaemonClient {
     }
 
     pub async fn mark_fast_rmeta_mismatch_retry(&self, build_id: String) -> anyhow::Result<()> {
-        let mut stream = IpcStream::connect(&self.socket_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to connect to daemon socket {}",
-                    self.socket_path.display()
-                )
-            })?;
-        write_json_frame(
-            &mut stream,
-            &DaemonRequest::MarkFastRmetaMismatchRetry { build_id },
-        )
-        .await?;
-        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+        match self
+            .send_request(&DaemonRequest::MarkFastRmetaMismatchRetry { build_id })
+            .await?
+        {
             DaemonResponse::Ack => Ok(()),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
@@ -22214,23 +22090,13 @@ impl DaemonClient {
         target_triple: &str,
         min_macos_version: Option<String>,
     ) -> anyhow::Result<Option<CachedBaseSysrootMeta>> {
-        let mut stream = IpcStream::connect(&self.socket_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to connect to daemon socket {}",
-                    self.socket_path.display()
-                )
-            })?;
-        write_json_frame(
-            &mut stream,
-            &DaemonRequest::GetBaseSysroot {
+        match self
+            .send_request(&DaemonRequest::GetBaseSysroot {
                 target_triple: target_triple.to_string(),
                 min_macos_version,
-            },
-        )
-        .await?;
-        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            })
+            .await?
+        {
             DaemonResponse::BaseSysroot { result } => Ok(result),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
@@ -22272,17 +22138,8 @@ impl DaemonClient {
         max_external_static_bytes: u64,
         min_macos_version: Option<String>,
     ) -> anyhow::Result<Result<CachedBaseSysrootMeta, String>> {
-        let mut stream = IpcStream::connect(&self.socket_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to connect to daemon socket {}",
-                    self.socket_path.display()
-                )
-            })?;
-        write_json_frame(
-            &mut stream,
-            &DaemonRequest::BuildAugmentedSysroot {
+        match self
+            .send_request(&DaemonRequest::BuildAugmentedSysroot {
                 target_triple: target_triple.to_string(),
                 external_search_dirs,
                 external_framework_search_dirs,
@@ -22291,10 +22148,9 @@ impl DaemonClient {
                 allow_external_dylibs,
                 max_external_static_bytes,
                 min_macos_version,
-            },
-        )
-        .await?;
-        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            })
+            .await?
+        {
             DaemonResponse::AugmentedSysroot { result } => Ok(result),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
@@ -22305,22 +22161,12 @@ impl DaemonClient {
         &self,
         dir: &Path,
     ) -> anyhow::Result<Result<Vec<InTargetNativeStubMeta>, String>> {
-        let mut stream = IpcStream::connect(&self.socket_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to connect to daemon socket {}",
-                    self.socket_path.display()
-                )
-            })?;
-        write_json_frame(
-            &mut stream,
-            &DaemonRequest::CollectInTargetNativeStubs {
+        match self
+            .send_request(&DaemonRequest::CollectInTargetNativeStubs {
                 dir: dir.to_path_buf(),
-            },
-        )
-        .await?;
-        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            })
+            .await?
+        {
             DaemonResponse::InTargetNativeStubs { result } => Ok(result),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
@@ -22334,22 +22180,12 @@ impl DaemonClient {
     }
 
     pub async fn invalidate_cluster_status(&self, coordinator_url: &str) -> anyhow::Result<()> {
-        let mut stream = IpcStream::connect(&self.socket_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to connect to daemon socket {}",
-                    self.socket_path.display()
-                )
-            })?;
-        write_json_frame(
-            &mut stream,
-            &DaemonRequest::InvalidateClusterStatus {
+        match self
+            .send_request(&DaemonRequest::InvalidateClusterStatus {
                 coordinator_url: coordinator_url.to_string(),
-            },
-        )
-        .await?;
-        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            })
+            .await?
+        {
             DaemonResponse::ClusterStatusInvalidated => Ok(()),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
@@ -22363,25 +22199,15 @@ impl DaemonClient {
         track_rel_path: Option<&str>,
         max_bytes: u64,
     ) -> anyhow::Result<Option<PackedTreeMeta>> {
-        let mut stream = IpcStream::connect(&self.socket_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to connect to daemon socket {}",
-                    self.socket_path.display()
-                )
-            })?;
-        write_json_frame(
-            &mut stream,
-            &DaemonRequest::PackTreeBundle {
+        match self
+            .send_request(&DaemonRequest::PackTreeBundle {
                 root: root.to_path_buf(),
                 exclusions: exclusions.clone(),
                 track_rel_path: track_rel_path.map(ToOwned::to_owned),
                 max_bytes,
-            },
-        )
-        .await?;
-        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            })
+            .await?
+        {
             DaemonResponse::PackedTreeBundle { result } => Ok(result),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
@@ -22515,17 +22341,8 @@ impl DaemonClient {
         rel_path: &str,
         async_mode: bool,
     ) -> anyhow::Result<CObjectPutOutcome> {
-        let mut stream = IpcStream::connect(&self.socket_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to connect to daemon socket {}",
-                    self.socket_path.display()
-                )
-            })?;
-        write_json_frame(
-            &mut stream,
-            &DaemonRequest::PutCObject {
+        match self
+            .send_request(&DaemonRequest::PutCObject {
                 coordinator_url: coordinator_url.to_string(),
                 cache_key: cache_key.to_string(),
                 exit_code,
@@ -22534,10 +22351,9 @@ impl DaemonClient {
                 object_path: object_path.to_path_buf(),
                 rel_path: rel_path.to_string(),
                 async_mode,
-            },
-        )
-        .await?;
-        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            })
+            .await?
+        {
             DaemonResponse::CObjectStored {
                 stored,
                 user_notice,
@@ -22556,24 +22372,14 @@ impl DaemonClient {
         target_triple: &str,
         language: &str,
     ) -> anyhow::Result<bool> {
-        let mut stream = IpcStream::connect(&self.socket_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to connect to daemon socket {}",
-                    self.socket_path.display()
-                )
-            })?;
-        write_json_frame(
-            &mut stream,
-            &DaemonRequest::HasClangWorker {
+        match self
+            .send_request(&DaemonRequest::HasClangWorker {
                 coordinator_url: coordinator_url.to_string(),
                 target_triple: target_triple.to_string(),
                 language: language.to_string(),
-            },
-        )
-        .await?;
-        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            })
+            .await?
+        {
             DaemonResponse::ClangWorkerAvailable { available } => Ok(available),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
@@ -23447,7 +23253,7 @@ esac
             }
         }
 
-        let extra_stream = UnixStream::connect(&socket_path).await.unwrap();
+        let permit = client.acquire_local_permit().await.unwrap();
         let mut saw_active = false;
         let conn_deadline = Instant::now() + Duration::from_secs(1);
         while Instant::now() < conn_deadline {
@@ -23458,9 +23264,9 @@ esac
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert!(saw_active, "expected active_conns == 1 while extra UnixStream is open");
+        assert!(saw_active, "expected active_conns == 1 while permit RPC is active");
 
-        drop(extra_stream);
+        drop(permit);
         let mut saw_zero = false;
         let drop_deadline = Instant::now() + Duration::from_secs(1);
         while Instant::now() < drop_deadline {
@@ -23471,7 +23277,7 @@ esac
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert!(saw_zero, "expected active_conns == 0 after dropping extra UnixStream");
+        assert!(saw_zero, "expected active_conns == 0 after dropping permit");
 
         client.shutdown().await.unwrap();
         daemon_task.await.unwrap().unwrap();
@@ -57455,6 +57261,92 @@ esac
         assert_eq!(out_lease.fast_rmeta_mismatches, 0);
 
         uds_task.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn uds_keepalive_reuses_single_connection_and_reconnects_on_server_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = make_daemon_state_for_test(dir.path());
+        let sock_path = dir.path().join("keepalive.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let active_server_tasks =
+            Arc::new(tokio::sync::Mutex::new(Vec::<tokio::task::JoinHandle<()>>::new()));
+        let srv_state = Arc::clone(&state);
+        let srv_accepts = Arc::clone(&accept_count);
+        let srv_tasks = Arc::clone(&active_server_tasks);
+        let accept_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                srv_accepts.fetch_add(1, Ordering::SeqCst);
+                let s = Arc::clone(&srv_state);
+                let h = tokio::spawn(async move {
+                    let _ = handle_connection_loop(s, stream, true).await;
+                });
+                srv_tasks.lock().await.push(h);
+            }
+        });
+
+        let client = DaemonClient::for_socket(&sock_path);
+        client
+            .record_learned_env("env-k1", &["FOO".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(
+            client.get_learned_env("env-k1").await.unwrap(),
+            vec!["FOO".to_string()]
+        );
+        assert!(
+            client
+                .check_shadow_negative("http://127.0.0.1:0", "digest-1", "x86_64-unknown-linux-gnu")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(accept_count.load(Ordering::SeqCst), 1);
+
+        // Wait briefly for server loop to drop per-request req_guard and park on next read.
+        let mut parked_zero = false;
+        for _ in 0..50 {
+            if state.active_conns.load(Ordering::SeqCst) == 0 {
+                parked_zero = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            parked_zero,
+            "expected state.active_conns == 0 while client holds idle pooled connection"
+        );
+        assert!(
+            client.pool.lock().unwrap().is_some(),
+            "client should still hold the pooled connection"
+        );
+
+        // Abort the first server connection task so its stream closes (simulating idle server close).
+        {
+            let mut tasks = active_server_tasks.lock().await;
+            assert_eq!(tasks.len(), 1);
+            let first = tasks.remove(0);
+            first.abort();
+            let _ = first.await;
+        }
+
+        // Next RPC should transparently detect EOF/broken pipe and reconnect once.
+        assert_eq!(
+            client.get_learned_env("env-k1").await.unwrap(),
+            vec!["FOO".to_string()]
+        );
+        assert_eq!(accept_count.load(Ordering::SeqCst), 2);
+
+        accept_task.abort();
+        let tasks = active_server_tasks.lock().await;
+        for t in tasks.iter() {
+            t.abort();
+        }
     }
 }
 

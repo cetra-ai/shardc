@@ -362,11 +362,13 @@ pub async fn run_daemon_restart(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::client::daemon::{DaemonRequest, DaemonResponse, run_daemon_with_shutdown};
+    use crate::client::daemon::{
+        DaemonClient, DaemonRequest, DaemonResponse, run_daemon_with_shutdown,
+    };
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::{UnixListener, UnixStream};
+    use tokio::net::UnixListener;
     use tokio::sync::oneshot;
 
     async fn read_test_frame<R: tokio::io::AsyncRead + Unpin, T: serde::de::DeserializeOwned>(
@@ -440,7 +442,7 @@ mod tests {
             }
         }
 
-        let extra_stream = UnixStream::connect(&socket_path).await.unwrap();
+        let permit = client.acquire_local_permit().await.unwrap();
         let mut saw_active = false;
         let conn_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         while tokio::time::Instant::now() < conn_deadline {
@@ -453,7 +455,7 @@ mod tests {
         }
         assert!(
             saw_active,
-            "expected active_conns == 1 while extra UnixStream is connected"
+            "expected active_conns == 1 while permit RPC is active"
         );
 
         let refused = stop_daemon_at_socket(&socket_path, false).await.unwrap();
@@ -468,7 +470,7 @@ mod tests {
         let stopped = stop_daemon_at_socket(&socket_path, true).await.unwrap();
         assert_eq!(stopped, StopDaemonOutcome::Stopped);
 
-        drop(extra_stream);
+        drop(permit);
         tokio::time::timeout(Duration::from_secs(3), daemon_task)
             .await
             .expect("daemon task should finish after forced stop")
