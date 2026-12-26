@@ -1423,6 +1423,7 @@ async fn send_completed_event(
     binary_delta: Option<crate::proto::BinaryDeltaDelivery>,
     assigned_parallel_frontend_threads: u32,
     assigned_cpu_slots: u32,
+    fast_rmeta_mismatch: bool,
 ) -> bool {
     tx.send(Ok(ExecuteEvent {
         event: Some(execute_event::Event::Completed(result)),
@@ -1438,7 +1439,7 @@ async fn send_completed_event(
         binary_delta,
         assigned_parallel_frontend_threads,
         assigned_cpu_slots,
-        fast_rmeta_mismatch: false,
+        fast_rmeta_mismatch,
     }))
     .await
     .is_ok()
@@ -6767,6 +6768,7 @@ async fn handle_w0_terminal_event(
             dtlto_telemetry: _,
             binary_delta: _,
             dwo_output_lease: _,
+            fast_rmeta_mismatch: _,
         }) => {
             cancel_remaining_shards(state, None, pending_remote_shards, "assembler completed")
                 .await;
@@ -6789,6 +6791,7 @@ async fn handle_w0_terminal_event(
                     None,
                     0,
                     0,
+                    false,
                 )
                 .await;
                 return ShardedAttemptOutcome::Done;
@@ -6958,6 +6961,7 @@ async fn handle_w0_terminal_event(
                 None,
                 0,
                 0,
+                false,
             )
             .await;
             ShardedAttemptOutcome::Done
@@ -7219,7 +7223,7 @@ async fn forward_pipelined_metadata(
         execute_event::Event::PipelinedMetadata(PipelinedMetadataEvent {
             metadata: Some(meta),
             json_artifact_line: pm.json_artifact_line,
-            is_speculative_fast_rmeta: false,
+            is_speculative_fast_rmeta: pm.defer_slot_release,
         }),
         out_inline,
     )
@@ -7674,6 +7678,7 @@ async fn run_bitcode_sharded_attempt(
                         dtlto_telemetry: _,
                         mut binary_delta,
                         dwo_output_lease,
+                        fast_rmeta_mismatch: _,
                     }) => {
                         let ice_under_parallel_frontend =
                             result.exit_code == 101 && shard0_parallel_frontend_threads >= 2;
@@ -7758,6 +7763,7 @@ async fn run_bitcode_sharded_attempt(
                                 None,
                                 shard0_parallel_frontend_threads,
                                 shard0_cpu_slots,
+                                false,
                             )
                             .await;
                             return ShardedAttemptOutcome::Done;
@@ -8051,6 +8057,7 @@ async fn run_bitcode_sharded_attempt(
                             binary_delta,
                             shard0_parallel_frontend_threads,
                             shard0_cpu_slots,
+                            false,
                         )
                         .await;
                         drop(dwo_output_lease);
@@ -8561,6 +8568,7 @@ async fn run_sharded_attempt(
                                     None,
                                     0,
                                     0,
+                                    false,
                                 )
                                 .await;
                                 return ShardedAttemptOutcome::Done;
@@ -8848,6 +8856,7 @@ async fn drive_rust_singleflight_follower(
                             follower_delta,
                             0,
                             0,
+                            comp.fast_rmeta_mismatch && sent_pipelined,
                         )
                         .await;
                     } else {
@@ -8865,6 +8874,7 @@ async fn drive_rust_singleflight_follower(
                             None,
                             0,
                             0,
+                            false,
                         )
                         .await;
                     }
@@ -8893,6 +8903,7 @@ async fn drive_rust_singleflight_follower(
         }
         if !sent_pipelined
             && let Some(pm) = snap.pipelined
+            && !(pm.is_speculative_fast_rmeta && req.disable_fast_rmeta)
         {
             sent_pipelined = true;
             let out_inline = if let Some(meta) = pm.metadata.as_ref() {
@@ -9032,6 +9043,7 @@ async fn drive_rust_singleflight_broker(
                                 was_sharded: ee.was_sharded,
                                 executed_speed_score: ee.executed_speed_score,
                                 binary_delta: ee.binary_delta.clone(),
+                                fast_rmeta_mismatch: ee.fast_rmeta_mismatch,
                             }));
                         } else {
                             l.finish(RustFlightTerminal::Fallback);
@@ -9123,6 +9135,7 @@ async fn run_execute_task(
                     None,
                     0,
                     0,
+                    false,
                 )
                 .await;
                 return;
@@ -9670,6 +9683,7 @@ async fn run_execute_dispatch_body(
                                 None,
                                 0,
                                 0,
+                                false,
                             )
                             .await;
                             return;
@@ -9732,6 +9746,7 @@ async fn run_execute_dispatch_body(
                                         None,
                                         0,
                                         0,
+                                        false,
                                     )
                                     .await;
                                     return;
@@ -9777,6 +9792,7 @@ async fn run_execute_dispatch_body(
                                     None,
                                     0,
                                     0,
+                                    false,
                                 )
                                 .await;
                                 return;
@@ -9844,6 +9860,7 @@ async fn run_execute_dispatch_body(
                             None,
                             0,
                             0,
+                            false,
                         )
                         .await;
                         return;
@@ -10070,6 +10087,7 @@ async fn run_execute_dispatch_body(
                     dtlto_telemetry,
                     mut binary_delta,
                     dwo_output_lease,
+                    fast_rmeta_mismatch,
                 }) => {
                     if result.exit_code == 0 {
                         let is_linked_bin = request_is_linked_binary(&req);
@@ -10425,6 +10443,7 @@ async fn run_execute_dispatch_body(
                                     binary_delta,
                                     assigned_parallel_frontend_threads,
                                     assigned_cpu_slots,
+                                    fast_rmeta_mismatch,
                                 )
                                 .await;
                                 drop(dwo_output_lease);
@@ -10526,6 +10545,7 @@ async fn run_execute_dispatch_body(
                             None,
                             assigned_parallel_frontend_threads,
                             assigned_cpu_slots,
+                            false,
                         )
                         .await;
                         return;
@@ -11140,6 +11160,7 @@ impl WorkerService for WorkerServiceImpl {
                                             dtlto_telemetry: done.dtlto_telemetry,
                                             binary_delta: done.binary_delta,
                                             dwo_output_lease: JobDwoOutputLease::default(),
+                                            fast_rmeta_mismatch: done.fast_rmeta_mismatch,
                                         },
                                         None => {
                                             let reason = "worker sent JobCompleted without result"
@@ -37166,6 +37187,175 @@ mod tests {
         assert!(
             ev_f3.binary_delta.is_none(),
             "follower 3 (base A, omit=true) must NOT receive binary_delta"
+        );
+
+        // Worker must have received only the single leader AssignJob.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), w_rx.message())
+                .await
+                .is_err(),
+            "expected no extra AssignJob for coalesced followers"
+        );
+    }
+
+    #[tokio::test]
+    async fn singleflight_suppresses_speculative_rmeta_for_opt_out_follower_and_propagates_mismatch_to_speculative_follower() {
+        let coord = spawn_test_coordinator().await;
+        let mut exec_leader = exec_client(coord.channel.clone());
+        let mut exec_spec = exec_client(coord.channel.clone());
+        let mut exec_opt_out = exec_client(coord.channel.clone());
+
+        let (w_tx, mut w_rx) = connect_mock_worker_opts(
+            coord.channel.clone(),
+            "w-sf-rmeta",
+            4,
+            10.0,
+            false,
+            vec![sample_toolchain()],
+            None,
+        )
+        .await;
+
+        let leader_req = sample_execute_request(Vec::new(), None);
+        let spec_req = leader_req.clone();
+        let mut opt_out_req = leader_req.clone();
+        opt_out_req.disable_fast_rmeta = true;
+
+        let mut leader_stream = exec_leader.execute(leader_req).await.unwrap().into_inner();
+        let assign = recv_assign_job(&mut w_rx).await;
+
+        let mut spec_stream = exec_spec.execute(spec_req).await.unwrap().into_inner();
+        let mut opt_out_stream = exec_opt_out.execute(opt_out_req).await.unwrap().into_inner();
+
+        let wait_start = tokio::time::Instant::now();
+        while coord.state.in_flight_compiles.metrics().waiters < 2 {
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(3),
+                "timed out waiting for 2 singleflight followers, got {:?}",
+                coord.state.in_flight_compiles.metrics()
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let fast_rmeta_bytes = b"speculative-fast-rmeta-bytes".to_vec();
+        let fast_rmeta_digest = blake3::hash(&fast_rmeta_bytes).to_hex().to_string();
+        let json_line = b"{\"$message_type\":\"artifact\",\"artifact\":\"/__shardc__/emit/libfoo.rmeta\",\"emit\":\"metadata\"}\n".to_vec();
+
+        w_tx.send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::JobPipelinedMetadata(
+                JobPipelinedMetadata {
+                    job_id: assign.job_id.clone(),
+                    metadata: Some(OutputFile {
+                        rel_path: "libfoo.rmeta".to_string(),
+                        digest: fast_rmeta_digest.clone(),
+                        size_bytes: fast_rmeta_bytes.len() as u64,
+                        is_executable: false,
+                    }),
+                    json_artifact_line: json_line,
+                    inline_blob: Some(encode_inline_blob(
+                        fast_rmeta_digest,
+                        fast_rmeta_bytes,
+                    )),
+                    defer_slot_release: true,
+                },
+            )),
+        })
+        .await
+        .unwrap();
+
+        let mut leader_got_spec_pm = false;
+        while let Some(ev) = tokio::time::timeout(Duration::from_secs(2), leader_stream.message())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            match ev.event {
+                Some(execute_event::Event::AcceptedJobId(_)) => continue,
+                Some(execute_event::Event::PipelinedMetadata(pm)) => {
+                    assert!(pm.is_speculative_fast_rmeta);
+                    leader_got_spec_pm = true;
+                    break;
+                }
+                other => panic!("leader expected PipelinedMetadata, got {other:?}"),
+            }
+        }
+        assert!(leader_got_spec_pm);
+
+        let mut spec_got_pm = false;
+        while let Some(ev) = tokio::time::timeout(Duration::from_secs(2), spec_stream.message())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            match ev.event {
+                Some(execute_event::Event::AcceptedJobId(_)) => continue,
+                Some(execute_event::Event::PipelinedMetadata(pm)) => {
+                    assert!(pm.is_speculative_fast_rmeta);
+                    spec_got_pm = true;
+                    break;
+                }
+                other => panic!("speculative follower expected PipelinedMetadata, got {other:?}"),
+            }
+        }
+        assert!(spec_got_pm);
+
+        // Opt-out follower may receive AcceptedJobId, then must NOT receive speculative PipelinedMetadata.
+        loop {
+            match tokio::time::timeout(Duration::from_millis(80), opt_out_stream.message()).await {
+                Ok(Ok(Some(ev))) => match ev.event {
+                    Some(execute_event::Event::AcceptedJobId(_)) => continue,
+                    Some(execute_event::Event::PipelinedMetadata(_)) => {
+                        panic!("opt-out follower (disable_fast_rmeta=true) must NOT receive speculative PipelinedMetadata")
+                    }
+                    other => panic!("unexpected event for opt-out follower before completion: {other:?}"),
+                },
+                Ok(Ok(None)) => panic!("opt-out follower stream closed unexpectedly"),
+                Ok(Err(e)) => panic!("opt-out follower stream error: {e}"),
+                Err(_) => break,
+            }
+        }
+
+        let stock_rmeta_bytes = b"canonical-stock-rmeta-bytes".to_vec();
+        let stock_rmeta_digest = blake3::hash(&stock_rmeta_bytes).to_hex().to_string();
+        w_tx.send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                job_id: assign.job_id,
+                result: Some(ActionResult {
+                    exit_code: 0,
+                    outputs: vec![OutputFile {
+                        rel_path: "libfoo.rmeta".to_string(),
+                        digest: stock_rmeta_digest.clone(),
+                        size_bytes: stock_rmeta_bytes.len() as u64,
+                        is_executable: false,
+                    }],
+                    ..Default::default()
+                }),
+                duration_ms: 25,
+                inline_outputs: vec![encode_inline_blob(stock_rmeta_digest, stock_rmeta_bytes)],
+                dtlto_telemetry: None,
+                dtlto_fallback: false,
+                binary_delta: None,
+                fast_rmeta_mismatch: true,
+            })),
+        })
+        .await
+        .unwrap();
+
+        let ev_leader = recv_execute_completed_event(&mut leader_stream).await;
+        let ev_spec = recv_execute_completed_event(&mut spec_stream).await;
+        let ev_opt_out = recv_execute_completed_event(&mut opt_out_stream).await;
+
+        assert!(
+            ev_leader.fast_rmeta_mismatch,
+            "leader must receive fast_rmeta_mismatch=true"
+        );
+        assert!(
+            ev_spec.fast_rmeta_mismatch,
+            "speculative follower that received speculative .rmeta must receive fast_rmeta_mismatch=true"
+        );
+        assert!(
+            !ev_opt_out.fast_rmeta_mismatch,
+            "opt-out follower that never received speculative .rmeta must receive fast_rmeta_mismatch=false"
         );
 
         // Worker must have received only the single leader AssignJob.
