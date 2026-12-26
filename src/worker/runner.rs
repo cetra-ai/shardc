@@ -6543,6 +6543,7 @@ fn aggregate_toolchain_infos(
     allow_sysroot_lld: bool,
     allow_dtlto_leader: bool,
     allow_rustdoc: bool,
+    allow_fast_rmeta: bool,
 ) -> Vec<ToolchainInfo> {
     let mut aggregated: Vec<ToolchainInfo> = Vec::new();
     let mut index: HashMap<(String, String, String, String), usize> = HashMap::new();
@@ -6570,6 +6571,12 @@ fn aggregate_toolchain_infos(
             aggregated[idx].cranelift_supported |= tc.info.cranelift_supported;
             aggregated[idx].clippy_supported |= tc.info.clippy_supported;
             aggregated[idx].rustdoc_supported |= allow_rustdoc && tc.info.rustdoc_supported;
+            aggregated[idx].supports_fast_rmeta |= allow_fast_rmeta
+                && crate::worker::fast_rmeta::find_fast_rmeta_bundle(
+                    &tc.info.commit_hash,
+                    &tc.info.host_triple,
+                )
+                .is_some();
             let existing = &mut aggregated[idx].target_triples;
             for triple in &tc.info.target_triples {
                 if !existing.contains(triple) {
@@ -6594,6 +6601,12 @@ fn aggregate_toolchain_infos(
             info.supports_dtlto_leader =
                 allow_dtlto_leader && info.supports_bundled_rust_lld && info.supports_dtlto_leader;
             info.rustdoc_supported = allow_rustdoc && info.rustdoc_supported;
+            info.supports_fast_rmeta = allow_fast_rmeta
+                && crate::worker::fast_rmeta::find_fast_rmeta_bundle(
+                    &info.commit_hash,
+                    &info.host_triple,
+                )
+                .is_some();
             let mut dedup_targets = Vec::with_capacity(info.target_triples.len());
             for triple in info.target_triples {
                 if !dedup_targets.contains(&triple) {
@@ -6620,9 +6633,16 @@ fn snapshot_toolchain_infos(
     allow_sysroot_lld: bool,
     allow_dtlto_leader: bool,
     allow_rustdoc: bool,
+    allow_fast_rmeta: bool,
 ) -> Vec<ToolchainInfo> {
     let guard = toolchains.read().expect("toolchains rwlock poisoned");
-    aggregate_toolchain_infos(&guard, allow_sysroot_lld, allow_dtlto_leader, allow_rustdoc)
+    aggregate_toolchain_infos(
+        &guard,
+        allow_sysroot_lld,
+        allow_dtlto_leader,
+        allow_rustdoc,
+        allow_fast_rmeta,
+    )
 }
 
 fn hydrate_cached_cgu_plugins(toolchains: &mut [DiscoveredToolchain], plugins_dir: &Path) {
@@ -6646,6 +6666,7 @@ fn spawn_plugin_warmup_task(
     allow_sysroot_lld: bool,
     allow_dtlto_leader: bool,
     allow_rustdoc: bool,
+    allow_fast_rmeta: bool,
     install_lock: Arc<tokio::sync::Mutex<()>>,
     toolchains: Arc<RwLock<Vec<DiscoveredToolchain>>>,
     toolchain_gen: Arc<AtomicU64>,
@@ -6736,6 +6757,7 @@ fn spawn_plugin_warmup_task(
                                 allow_sysroot_lld,
                                 allow_dtlto_leader,
                                 allow_rustdoc,
+                                allow_fast_rmeta,
                             ))
                         } else {
                             None
@@ -7694,6 +7716,8 @@ async fn run_worker_inner(
         && kvm_ctx
             .as_ref()
             .is_none_or(|k| k.guest_caps.supports_dtlto_leader);
+    let allow_fast_rmeta =
+        matches!(resolved_sandbox_mode, WorkerSandboxMode::LinuxNs { .. }) && kvm_ctx.is_none();
     let dynamic_tracker = Arc::new(Mutex::new(DynamicToolchainTracker::new(
         config.worker.max_auto_installed_toolchains,
         &discovered,
@@ -7817,6 +7841,7 @@ async fn run_worker_inner(
             allow_sysroot_lld,
             allow_dtlto_leader,
             allow_rustdoc,
+            allow_fast_rmeta,
             Arc::clone(&install_lock),
             Arc::clone(&toolchains),
             Arc::clone(&toolchain_gen),
@@ -8069,6 +8094,7 @@ async fn run_worker_inner(
                 allow_sysroot_lld,
                 allow_dtlto_leader,
                 allow_rustdoc,
+                allow_fast_rmeta,
             );
             (gen_val, infos)
         };
@@ -8311,6 +8337,7 @@ async fn run_worker_inner(
                 allow_sysroot_lld,
                 allow_dtlto_leader,
                 allow_rustdoc,
+                allow_fast_rmeta,
             );
             if out_tx
                 .send(WorkerToCoordinator {
@@ -8619,6 +8646,8 @@ async fn run_worker_inner(
                                 let sandbox_mode_c = resolved_sandbox_mode.clone();
                                 let kvm_ctx_c = kvm_ctx.clone();
                                 let post_link_bg_sem_c = Arc::clone(&post_link_bg_sem);
+                                let fast_rmeta_min_source_bytes =
+                                    config.worker.fast_rmeta_min_source_bytes;
 
                                 job_tasks.spawn(async move {
                                     run_assigned_job(
@@ -8669,6 +8698,7 @@ async fn run_worker_inner(
                                         dtlto_resume_mailboxes_c,
                                         Some(delta_worker_client_c),
                                         post_link_bg_sem_c,
+                                        fast_rmeta_min_source_bytes,
                                     )
                                     .await;
                                 });
@@ -8734,6 +8764,7 @@ async fn run_worker_inner(
                                             allow_sysroot_lld,
                                             allow_dtlto_leader,
                                             allow_rustdoc,
+                                            allow_fast_rmeta,
                                         ))
                                     } else {
                                         None
@@ -8851,6 +8882,7 @@ async fn run_worker_inner(
                                                 allow_sysroot_lld,
                                                 allow_dtlto_leader,
                                                 allow_rustdoc,
+                                                allow_fast_rmeta,
                                             ))
                                         };
 
@@ -9070,6 +9102,7 @@ async fn run_worker_inner(
                                                     allow_sysroot_lld,
                                                     allow_dtlto_leader,
                                                     allow_rustdoc,
+                                                    allow_fast_rmeta,
                                                 )
                                             };
                                             tracing::info!(
@@ -11971,6 +12004,7 @@ async fn run_assigned_job(
     dtlto_resume_mailboxes: DtltoResumeMailboxMap,
     delta_worker_client: Option<WorkerServiceClient<CoordinatorChannel>>,
     post_link_bg_sem: Arc<Semaphore>,
+    fast_rmeta_min_source_bytes: u64,
 ) {
     if let Err(reason) = crate::coordinator::validate::validate_execute_request_args_and_env(&req) {
         remove_cancel(&active_cancels, &job_id);
@@ -12612,36 +12646,47 @@ async fn run_assigned_job(
         ValidatedShardRole::Assemble => None,
     });
 
+    let is_linux_ns =
+        matches!(resolved_sandbox_mode, WorkerSandboxMode::LinuxNs { .. }) && kvm_ctx.is_none();
+    let selected_fast_rmeta = crate::worker::fast_rmeta::select_fast_rmeta_bundle(
+        is_linux_ns,
+        req.disable_fast_rmeta,
+        can_pipeline_rmeta && !disable_pipelining && !is_sharded,
+        req.source_bytes,
+        fast_rmeta_min_source_bytes,
+        &req.normalized_args,
+        &req.rustc_commit_hash,
+        &tc_host_triple,
+    );
+    let (fast_rmeta_cfg, phase_b_done_rx) = if let Some(bundle) = selected_fast_rmeta {
+        let (phase_b_done_tx, phase_b_done_rx) = oneshot::channel::<()>();
+        (
+            Some(crate::worker::fast_rmeta::FastRmetaJobConfig {
+                bundle,
+                phase_b_frontend_done_tx: Some(phase_b_done_tx),
+            }),
+            Some(phase_b_done_rx),
+        )
+    } else {
+        (None, None)
+    };
+
     let (pipelined_tx, forwarder_task) = if !is_rustc_driver || disable_pipelining || is_sharded {
         (None, None)
     } else {
-        let (tx, mut rx) = mpsc::channel::<PipelinedMetadataEmit>(4);
-        let out_tx_c = out_tx.clone();
-        let job_id_c = job_id.clone();
-        let mut extra = if can_pipeline_rmeta && semaphore_permits > 1 && codegen_slot_cap == 1 {
+        let (tx, rx) = mpsc::channel::<PipelinedMetadataEmit>(4);
+        let extra = if can_pipeline_rmeta && semaphore_permits > 1 && codegen_slot_cap == 1 {
             permit.split((semaphore_permits - 1) as usize)
         } else {
             None
         };
-        let handle = tokio::spawn(async move {
-            while let Some(pm) = rx.recv().await {
-                let msg = WorkerToCoordinator {
-                    msg: Some(worker_to_coordinator::Msg::JobPipelinedMetadata(
-                        JobPipelinedMetadata {
-                            job_id: job_id_c.clone(),
-                            metadata: Some(pm.metadata),
-                            json_artifact_line: pm.json_artifact_line,
-                            inline_blob: pm.inline_blob,
-                            defer_slot_release: false,
-                        },
-                    )),
-                };
-                if out_tx_c.send(msg).await.is_err() {
-                    break;
-                }
-                drop(extra.take());
-            }
-        });
+        let handle = spawn_pipelined_metadata_forwarder(
+            job_id.clone(),
+            rx,
+            out_tx.clone(),
+            extra,
+            phase_b_done_rx,
+        );
         (Some(tx), Some(handle))
     };
 
@@ -13050,7 +13095,7 @@ async fn run_assigned_job(
                     real_ws_manifest_root: (!req.real_ws_manifest_root.is_empty())
                         .then_some(req.real_ws_manifest_root),
                     post_link_bg_tx,
-                    fast_rmeta: None,
+                    fast_rmeta: fast_rmeta_cfg,
                 },
                 exec_cancel_rx,
                 uploader,
@@ -13174,7 +13219,7 @@ async fn run_assigned_job(
                 inline_outputs,
                 dtlto_fallback,
                 dtlto_telemetry,
-                fast_rmeta_mismatch: _,
+                fast_rmeta_mismatch,
             } => {
                 if !is_sharded {
                     update_speed_score_completed(&speed_score, base_score);
@@ -13196,7 +13241,7 @@ async fn run_assigned_job(
                             dtlto_fallback: dtlto_fallback
                                 || (is_transparent_dtlto && dtlto_disabled),
                             binary_delta,
-                            fast_rmeta_mismatch: false,
+                            fast_rmeta_mismatch,
                         })),
                     })
                     .await;
@@ -13274,6 +13319,54 @@ async fn run_assigned_job(
         }
     }
     spawn_post_link_bg_work(&post_link_bg_sem, post_link_bg_rx);
+}
+
+fn spawn_pipelined_metadata_forwarder(
+    job_id: String,
+    mut rx: mpsc::Receiver<PipelinedMetadataEmit>,
+    out_tx: mpsc::Sender<WorkerToCoordinator>,
+    mut extra: Option<tokio::sync::OwnedSemaphorePermit>,
+    mut phase_b_done_rx: Option<oneshot::Receiver<()>>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Some(pm) = rx.recv().await {
+            let defer_slot_release = pm.defer_slot_release;
+            let msg = WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobPipelinedMetadata(
+                    JobPipelinedMetadata {
+                        job_id: job_id.clone(),
+                        metadata: Some(pm.metadata),
+                        json_artifact_line: pm.json_artifact_line,
+                        inline_blob: pm.inline_blob,
+                        defer_slot_release,
+                    },
+                )),
+            };
+            if out_tx.send(msg).await.is_err() {
+                break;
+            }
+            if !defer_slot_release {
+                drop(extra.take());
+            } else if let Some(done_rx) = phase_b_done_rx.take()
+                && done_rx.await.is_ok()
+            {
+                let released_slots = extra.as_ref().map(|e| e.num_permits() as u32).unwrap_or(0);
+                drop(extra.take());
+                if released_slots > 0 {
+                    let _ = out_tx
+                        .send(WorkerToCoordinator {
+                            msg: Some(worker_to_coordinator::Msg::JobSlotsReleased(
+                                JobSlotsReleased {
+                                    job_id: job_id.clone(),
+                                    released_slots,
+                                },
+                            )),
+                        })
+                        .await;
+                }
+            }
+        }
+    })
 }
 
 fn spawn_post_link_bg_work(
@@ -15893,7 +15986,7 @@ mod tests {
         );
 
         let lock = RwLock::new(toolchains);
-        let aggregated = snapshot_toolchain_infos(&lock, true, false, false);
+        let aggregated = snapshot_toolchain_infos(&lock, true, false, false, false);
         assert_eq!(aggregated.len(), 1);
         assert_eq!(
             aggregated[0].target_triples,
@@ -16280,6 +16373,7 @@ mod tests {
             true,
             false,
             false,
+            false,
         );
         assert_eq!(aggregated.len(), 1);
         assert!(aggregated[0].cgu_sharding_supported);
@@ -16305,6 +16399,7 @@ mod tests {
             false,
             false,
             false,
+            false,
         );
         assert_eq!(aggregated_disallowed.len(), 1);
         assert!(!aggregated_disallowed[0].supports_sysroot_lld_linking);
@@ -16316,6 +16411,7 @@ mod tests {
                 make_tc(vec!["aarch64-unknown-linux-gnu"], "/opt/b/bin/rustc", false),
             ],
             true,
+            false,
             false,
             false,
         );
@@ -16369,6 +16465,7 @@ mod tests {
             false,
             false,
             false,
+            false,
         );
         assert_eq!(aggregated.len(), 1);
         assert!(aggregated[0].parallel_frontend_supported);
@@ -16378,6 +16475,7 @@ mod tests {
                 make_tc("/opt/a/bin/rustc", false),
                 make_tc("/opt/b/bin/rustc", false),
             ],
+            false,
             false,
             false,
             false,
@@ -16429,6 +16527,7 @@ mod tests {
             false,
             false,
             false,
+            false,
         );
         assert_eq!(aggregated.len(), 1);
         assert!(aggregated[0].cranelift_supported);
@@ -16438,6 +16537,7 @@ mod tests {
                 make_tc("/opt/a/bin/rustc", false),
                 make_tc("/opt/b/bin/rustc", false),
             ],
+            false,
             false,
             false,
             false,
@@ -16623,7 +16723,7 @@ mod tests {
             })
         );
 
-        let aggregated = aggregate_toolchain_infos(&toolchains, false, false, false);
+        let aggregated = aggregate_toolchain_infos(&toolchains, false, false, false, false);
         assert_eq!(aggregated.len(), 1);
         assert!(aggregated[0].clippy_supported);
     }
@@ -16729,11 +16829,11 @@ mod tests {
             })
         );
 
-        let masked = aggregate_toolchain_infos(&toolchains, false, false, false);
+        let masked = aggregate_toolchain_infos(&toolchains, false, false, false, false);
         assert_eq!(masked.len(), 1);
         assert!(!masked[0].rustdoc_supported);
 
-        let allowed = aggregate_toolchain_infos(&toolchains, false, false, true);
+        let allowed = aggregate_toolchain_infos(&toolchains, false, false, true, false);
         assert_eq!(allowed.len(), 1);
         assert!(allowed[0].rustdoc_supported);
     }
@@ -18182,6 +18282,7 @@ mod tests {
             Arc::new(Mutex::new(HashMap::new())),
             None,
             Arc::new(Semaphore::new(MAX_CONCURRENT_POST_LINK_BG_TASKS)),
+            crate::worker::fast_rmeta::DEFAULT_FAST_RMETA_MIN_SOURCE_BYTES,
         )
         .await;
 
@@ -18392,6 +18493,7 @@ mod tests {
             Arc::new(Mutex::new(HashMap::new())),
             None,
             Arc::new(Semaphore::new(MAX_CONCURRENT_POST_LINK_BG_TASKS)),
+            crate::worker::fast_rmeta::DEFAULT_FAST_RMETA_MIN_SOURCE_BYTES,
         )
         .await;
 
@@ -18482,6 +18584,7 @@ mod tests {
             Arc::new(Mutex::new(HashMap::new())),
             None,
             Arc::new(Semaphore::new(MAX_CONCURRENT_POST_LINK_BG_TASKS)),
+            crate::worker::fast_rmeta::DEFAULT_FAST_RMETA_MIN_SOURCE_BYTES,
         )
         .await;
         let msg = out_rx.recv().await.expect("expected JobCompleted");
@@ -23965,20 +24068,20 @@ mod tests {
         };
 
         // 1. linux-ns (allow_sysroot_lld=true, allow_dtlto_leader=true) preserves both.
-        let linux_ns = aggregate_toolchain_infos(&[base_tc.clone()], true, true, false);
+        let linux_ns = aggregate_toolchain_infos(&[base_tc.clone()], true, true, false, false);
         assert_eq!(linux_ns.len(), 1);
         assert!(linux_ns[0].supports_bundled_rust_lld);
         assert!(linux_ns[0].supports_dtlto_leader);
 
         // 2. none (allow_sysroot_lld=true, allow_dtlto_leader=false) clamps dtlto_leader=false
         //    while preserving supports_bundled_rust_lld.
-        let sandbox_none = aggregate_toolchain_infos(&[base_tc.clone()], true, false, false);
+        let sandbox_none = aggregate_toolchain_infos(&[base_tc.clone()], true, false, false, false);
         assert_eq!(sandbox_none.len(), 1);
         assert!(sandbox_none[0].supports_bundled_rust_lld);
         assert!(!sandbox_none[0].supports_dtlto_leader);
 
         // 3. No sysroot lld (allow_sysroot_lld=false) clears both even if allow_dtlto_leader=true.
-        let no_lld = aggregate_toolchain_infos(&[base_tc.clone()], false, true, false);
+        let no_lld = aggregate_toolchain_infos(&[base_tc.clone()], false, true, false, false);
         assert_eq!(no_lld.len(), 1);
         assert!(!no_lld[0].supports_bundled_rust_lld);
         assert!(!no_lld[0].supports_dtlto_leader);
@@ -24009,7 +24112,8 @@ mod tests {
         apply_guest_capabilities_to_toolchain(&mut kvm_tc_legacy, &legacy_guest_caps);
         assert!(kvm_tc_legacy.info.supports_bundled_rust_lld);
         assert!(!kvm_tc_legacy.info.supports_dtlto_leader);
-        let kvm_agg_legacy = aggregate_toolchain_infos(&[kvm_tc_legacy], true, false, false);
+        let kvm_agg_legacy =
+            aggregate_toolchain_infos(&[kvm_tc_legacy], true, false, false, false);
         assert!(kvm_agg_legacy[0].supports_bundled_rust_lld);
         assert!(!kvm_agg_legacy[0].supports_dtlto_leader);
 
@@ -24022,7 +24126,7 @@ mod tests {
         apply_guest_capabilities_to_toolchain(&mut kvm_tc_dtlto, &dtlto_guest_caps);
         assert!(kvm_tc_dtlto.info.supports_bundled_rust_lld);
         assert!(kvm_tc_dtlto.info.supports_dtlto_leader);
-        let kvm_agg_dtlto = aggregate_toolchain_infos(&[kvm_tc_dtlto], true, true, false);
+        let kvm_agg_dtlto = aggregate_toolchain_infos(&[kvm_tc_dtlto], true, true, false, false);
         assert!(kvm_agg_dtlto[0].supports_bundled_rust_lld);
         assert!(kvm_agg_dtlto[0].supports_dtlto_leader);
     }
@@ -25042,6 +25146,7 @@ mod tests {
                     Arc::new(Mutex::new(HashMap::new())),
                     None,
                     Arc::new(Semaphore::new(MAX_CONCURRENT_POST_LINK_BG_TASKS)),
+                    crate::worker::fast_rmeta::DEFAULT_FAST_RMETA_MIN_SOURCE_BYTES,
                 )
                 .await;
             });
@@ -29033,5 +29138,222 @@ cat "$in" > "$out"
 
         grpc_task.abort();
         http_task.abort();
+    }
+
+    #[test]
+    fn aggregate_toolchain_infos_sets_supports_fast_rmeta_only_for_linux_ns_with_matching_bundle() {
+        let matching_commit = "f457aabbccddeeff001122334455667788990011";
+        let unmatched_commit = "0000111122223333444455556666777788889999";
+        let host = "x86_64-unknown-linux-gnu";
+
+        crate::worker::fast_rmeta::register_fast_rmeta_bundle(
+            crate::worker::fast_rmeta::FastRmetaBundle {
+                root_dir: PathBuf::from("/tmp/fast-rmeta-test"),
+                rustc_bin: PathBuf::from("/tmp/fast-rmeta-test/bin/rustc"),
+                lib_dir: PathBuf::from("/tmp/fast-rmeta-test/lib"),
+                det_getrandom_so: PathBuf::from("/tmp/fast-rmeta-test/lib/libdet_getrandom.so"),
+                jemalloc_so: None,
+                manifest: crate::worker::fast_rmeta::FastRmetaManifest {
+                    rustc_commit_hash: matching_commit.to_string(),
+                    host_triple: host.to_string(),
+                    metadata_version: "1".to_string(),
+                    cfg_version: "1".to_string(),
+                    virtual_rust_source_base_dir: "/rustc/test".to_string(),
+                },
+            },
+        );
+
+        let make_tc = |commit: &str, bin: &str| DiscoveredToolchain {
+            info: ToolchainInfo {
+                rustc_release: "1.101.0-nightly".to_string(),
+                commit_hash: commit.to_string(),
+                commit_date: "2026-10-25".to_string(),
+                host_triple: host.to_string(),
+                llvm_version: "22.0.0".to_string(),
+                target_triples: vec![host.to_string()],
+                cgu_sharding_supported: false,
+                supports_sysroot_lld_linking: false,
+                bitcode_sharding_supported: false,
+                llvm_targets: Vec::new(),
+                parallel_frontend_supported: false,
+                cranelift_supported: false,
+                supports_darwin_lld_linking: false,
+                supports_msvc_lld_linking: false,
+                clippy_supported: false,
+                rustdoc_supported: false,
+                supports_bundled_rust_lld: false,
+                supports_dtlto_leader: false,
+                supports_fast_rmeta: false,
+            },
+            rustc_bin: PathBuf::from(bin),
+            clippy_bin: None,
+            rustdoc_bin: None,
+            cgu_plugin_path: None,
+            lld_bin: None,
+            darwin_lld_bin: None,
+            msvc_lld_bin: None,
+            llvm_lib_path: None,
+            rustup_toolchain_name: None,
+        };
+
+        let matched_a = make_tc(matching_commit, "/opt/a/bin/rustc");
+        let matched_b = make_tc(matching_commit, "/opt/b/bin/rustc");
+        let unmatched = make_tc(unmatched_commit, "/opt/c/bin/rustc");
+
+        // linux-ns (allow_fast_rmeta = true): sets supports_fast_rmeta only for matching bundle.
+        let agg_linux_ns = aggregate_toolchain_infos(
+            &[matched_a.clone(), matched_b.clone(), unmatched.clone()],
+            false,
+            false,
+            false,
+            true,
+        );
+        assert_eq!(agg_linux_ns.len(), 2);
+        let matched_info = agg_linux_ns
+            .iter()
+            .find(|i| i.commit_hash == matching_commit)
+            .expect("matching toolchain info");
+        let unmatched_info = agg_linux_ns
+            .iter()
+            .find(|i| i.commit_hash == unmatched_commit)
+            .expect("unmatched toolchain info");
+        assert!(matched_info.supports_fast_rmeta);
+        assert!(!unmatched_info.supports_fast_rmeta);
+
+        // Non-linux-ns / kvm-microvm (allow_fast_rmeta = false): never advertises supports_fast_rmeta.
+        let agg_non_linux_ns = aggregate_toolchain_infos(
+            &[matched_a, matched_b, unmatched],
+            false,
+            false,
+            false,
+            false,
+        );
+        assert!(
+            agg_non_linux_ns.iter().all(|i| !i.supports_fast_rmeta),
+            "supports_fast_rmeta must be false when allow_fast_rmeta is false"
+        );
+    }
+
+    #[tokio::test]
+    async fn forwarder_task_defers_permit_release_until_phase_b_done_and_emits_job_slots_released() {
+        let make_pm = |defer: bool| PipelinedMetadataEmit {
+            metadata: crate::proto::OutputFile {
+                rel_path: "libfoo.rmeta".to_string(),
+                digest: "a".repeat(64),
+                size_bytes: 16,
+                is_executable: false,
+            },
+            json_artifact_line: b"{\"artifact\":\"libfoo.rmeta\"}\n".to_vec(),
+            inline_blob: None,
+            defer_slot_release: defer,
+        };
+
+        // 1. Deferred release with extra permits (codegen_slot_cap == 1, semaphore_permits == 3):
+        //    extra permits stay held across JobPipelinedMetadata(defer_slot_release=true),
+        //    then drop and emit JobSlotsReleased(released_slots=2) once Phase B finishes frontend.
+        let sem = Arc::new(Semaphore::new(3));
+        let mut permit = Arc::clone(&sem).acquire_many_owned(3).await.unwrap();
+        let extra = permit.split(2);
+        let (pm_tx, pm_rx) = mpsc::channel(4);
+        let (out_tx, mut out_rx) = mpsc::channel(8);
+        let (phase_b_done_tx, phase_b_done_rx) = oneshot::channel();
+        let handle = spawn_pipelined_metadata_forwarder(
+            "job-fast-defer".to_string(),
+            pm_rx,
+            out_tx,
+            extra,
+            Some(phase_b_done_rx),
+        );
+
+        pm_tx.send(make_pm(true)).await.unwrap();
+        let first = out_rx.recv().await.expect("JobPipelinedMetadata");
+        match first.msg {
+            Some(worker_to_coordinator::Msg::JobPipelinedMetadata(pm)) => {
+                assert_eq!(pm.job_id, "job-fast-defer");
+                assert!(pm.defer_slot_release);
+            }
+            other => panic!("expected JobPipelinedMetadata, got {other:?}"),
+        }
+        assert_eq!(
+            sem.available_permits(),
+            0,
+            "extra permits must remain held while waiting for Phase B frontend"
+        );
+        assert!(
+            matches!(out_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+            "JobSlotsReleased must not be emitted before Phase B frontend finishes"
+        );
+
+        phase_b_done_tx.send(()).unwrap();
+        let second = out_rx.recv().await.expect("JobSlotsReleased");
+        match second.msg {
+            Some(worker_to_coordinator::Msg::JobSlotsReleased(rel)) => {
+                assert_eq!(rel.job_id, "job-fast-defer");
+                assert_eq!(rel.released_slots, 2);
+            }
+            other => panic!("expected JobSlotsReleased, got {other:?}"),
+        }
+        assert_eq!(
+            sem.available_permits(),
+            2,
+            "extra permits must be released once Phase B frontend finishes"
+        );
+        drop(pm_tx);
+        handle.await.unwrap();
+        drop(permit);
+        assert_eq!(sem.available_permits(), 3);
+
+        // 2. Invariant when extra is None (e.g. codegen_slot_cap > 1):
+        //    never emit JobSlotsReleased from forwarder_task even after phase_b_done fires.
+        let (pm_tx2, pm_rx2) = mpsc::channel(4);
+        let (out_tx2, mut out_rx2) = mpsc::channel(8);
+        let (phase_b_done_tx2, phase_b_done_rx2) = oneshot::channel();
+        let handle2 = spawn_pipelined_metadata_forwarder(
+            "job-fast-no-extra".to_string(),
+            pm_rx2,
+            out_tx2,
+            None,
+            Some(phase_b_done_rx2),
+        );
+        pm_tx2.send(make_pm(true)).await.unwrap();
+        let _ = out_rx2.recv().await.expect("JobPipelinedMetadata");
+        phase_b_done_tx2.send(()).unwrap();
+        drop(pm_tx2);
+        handle2.await.unwrap();
+        assert!(
+            out_rx2.try_recv().is_err(),
+            "forwarder_task must never emit JobSlotsReleased when extra is None"
+        );
+
+        // 3. When Phase B fails before emitting .rmeta (phase_b_done_tx dropped):
+        //    no JobSlotsReleased is sent and extra permits drop cleanly when forwarder exits.
+        let sem3 = Arc::new(Semaphore::new(2));
+        let mut permit3 = Arc::clone(&sem3).acquire_many_owned(2).await.unwrap();
+        let extra3 = permit3.split(1);
+        let (pm_tx3, pm_rx3) = mpsc::channel(4);
+        let (out_tx3, mut out_rx3) = mpsc::channel(8);
+        let (phase_b_done_tx3, phase_b_done_rx3) = oneshot::channel();
+        let handle3 = spawn_pipelined_metadata_forwarder(
+            "job-fast-phase-b-fail".to_string(),
+            pm_rx3,
+            out_tx3,
+            extra3,
+            Some(phase_b_done_rx3),
+        );
+        pm_tx3.send(make_pm(true)).await.unwrap();
+        let _ = out_rx3.recv().await.expect("JobPipelinedMetadata");
+        drop(phase_b_done_tx3);
+        drop(pm_tx3);
+        handle3.await.unwrap();
+        assert!(
+            out_rx3.try_recv().is_err(),
+            "must not emit JobSlotsReleased when Phase B fails before emitting .rmeta"
+        );
+        assert_eq!(
+            sem3.available_permits(),
+            1,
+            "extra permit must drop cleanly when forwarder_task exits"
+        );
+        drop(permit3);
     }
 }
