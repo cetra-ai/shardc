@@ -549,6 +549,147 @@ pub fn bootstrap_fast_rmeta_bundle_if_configured(
     )
 }
 
+#[derive(Debug)]
+pub struct FastRmetaJobConfig {
+    pub bundle: FastRmetaBundle,
+    /// Fired once when Phase B (`stock`) emits its local `.rmeta` artifact line,
+    /// allowing `runner.rs` (wired in M3a) to drop held permits and send `JobSlotsReleased`.
+    pub phase_b_frontend_done_tx: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+/// Extracts the effective `-C opt-level` / `-O` value from normalized rustc args before `--`
+/// (last flag wins; `-O` maps to `"2"`). Returns `None` if neither flag is present.
+pub fn parse_opt_level(normalized_args: &[String]) -> Option<String> {
+    let mut opt: Option<String> = None;
+    crate::action_key::scan_codegen_flags_until_dashdash(normalized_args, |item| match item {
+        crate::action_key::ScannedArg::Flag("-O") => {
+            opt = Some("2".to_string());
+        }
+        crate::action_key::ScannedArg::Codegen("opt-level", Some(v)) => {
+            opt = Some(v.to_string());
+        }
+        _ => {}
+    });
+    opt
+}
+
+/// Returns `true` when `opt-level` is omitted (default `0`) or in `{"0", "1", "s", "z"}`.
+pub fn is_fast_rmeta_eligible_opt_level(normalized_args: &[String]) -> bool {
+    matches!(
+        parse_opt_level(normalized_args).as_deref(),
+        None | Some("0" | "1" | "s" | "z")
+    )
+}
+
+/// Selects a registered `fast-rmeta` bundle if all worker eligibility gates pass.
+#[allow(clippy::too_many_arguments)]
+pub fn select_fast_rmeta_bundle(
+    is_linux_ns: bool,
+    disable_fast_rmeta: bool,
+    can_pipeline_rmeta: bool,
+    source_bytes: u64,
+    min_source_bytes: u64,
+    normalized_args: &[String],
+    rustc_commit_hash: &str,
+    host_triple: &str,
+) -> Option<FastRmetaBundle> {
+    if !is_linux_ns
+        || disable_fast_rmeta
+        || !can_pipeline_rmeta
+        || source_bytes == 0
+        || source_bytes < min_source_bytes
+        || !is_fast_rmeta_eligible_opt_level(normalized_args)
+    {
+        return None;
+    }
+    find_fast_rmeta_bundle(rustc_commit_hash, host_triple)
+}
+
+/// Builds Phase A (`fast-rmeta`) rustc arguments, preserving original `--emit=...` flags
+/// and inserting `--sysroot <official_sysroot>` (if not already present before `--`) and
+/// `-Z fast-rmeta-only` before `--` (or at the end).
+pub fn build_fast_rmeta_phase_a_args(
+    final_args: &[String],
+    official_sysroot: &Path,
+) -> Vec<String> {
+    let mut has_sysroot = false;
+    crate::action_key::scan_codegen_flags_until_dashdash(final_args, |item| {
+        if let crate::action_key::ScannedArg::Flag(f) = item
+            && (f == "--sysroot" || f.starts_with("--sysroot="))
+        {
+            has_sysroot = true;
+        }
+    });
+
+    let mut extra = Vec::with_capacity(4);
+    if !has_sysroot {
+        extra.push("--sysroot".to_string());
+        extra.push(official_sysroot.to_string_lossy().into_owned());
+    }
+    extra.push("-Z".to_string());
+    extra.push("fast-rmeta-only".to_string());
+
+    let mut out = Vec::with_capacity(final_args.len() + extra.len());
+    if let Some(pos) = final_args.iter().position(|a| a == "--") {
+        out.extend_from_slice(&final_args[..pos]);
+        out.extend(extra);
+        out.extend_from_slice(&final_args[pos..]);
+    } else {
+        out.extend_from_slice(final_args);
+        out.extend(extra);
+    }
+    out
+}
+
+/// Builds Phase A (`fast-rmeta`) `SHARDC_RUSTC_*` env overrides and `LD_PRELOAD` string.
+pub fn build_fast_rmeta_phase_a_env(bundle: &FastRmetaBundle) -> (Vec<(String, String)>, String) {
+    let extra_env_vars = vec![
+        (
+            "SHARDC_RUSTC_METADATA_VERSION".to_string(),
+            bundle.manifest.metadata_version.clone(),
+        ),
+        (
+            "SHARDC_RUSTC_CFG_VERSION".to_string(),
+            bundle.manifest.cfg_version.clone(),
+        ),
+        (
+            "SHARDC_RUSTC_VIRTUAL_RUST_SOURCE_BASE_DIR".to_string(),
+            bundle.manifest.virtual_rust_source_base_dir.clone(),
+        ),
+    ];
+    let ld_preload = match &bundle.jemalloc_so {
+        Some(j) => format!("{}:{}", j.display(), bundle.det_getrandom_so.display()),
+        None => bundle.det_getrandom_so.display().to_string(),
+    };
+    (extra_env_vars, ld_preload)
+}
+
+/// Builds Phase B (`stock`) `LD_PRELOAD` string containing `libdet_getrandom.so`.
+pub fn build_fast_rmeta_phase_b_ld_preload(bundle: &FastRmetaBundle) -> String {
+    bundle.det_getrandom_so.display().to_string()
+}
+
+/// Removes all child files, symlinks, and subdirectories inside `emit_dir` and `tmp_dir`
+/// while leaving `emit_dir` and `tmp_dir` themselves intact.
+pub fn clean_sandbox_emit_and_tmp(emit_dir: &Path, tmp_dir: &Path) -> std::io::Result<()> {
+    for dir in [emit_dir, tmp_dir] {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        for entry in entries {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                std::fs::remove_dir_all(entry.path())?;
+            } else {
+                std::fs::remove_file(entry.path())?;
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -911,5 +1052,260 @@ mod tests {
             find_fast_rmeta_bundle(&manifest.rustc_commit_hash, "aarch64-unknown-linux-gnu"),
             None
         );
+    }
+
+    #[test]
+    fn opt_level_eligibility_handles_default_flags_and_last_wins() {
+        let s = |items: &[&str]| items.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+
+        // Default (no opt-level flag) -> None -> eligible
+        assert_eq!(parse_opt_level(&s(&["--crate-name", "foo"])), None);
+        assert!(is_fast_rmeta_eligible_opt_level(&s(&[
+            "--crate-name",
+            "foo"
+        ])));
+
+        // Eligible explicit opt-levels: 0, 1, s, z (including -Copt-level=, --codegen, _ normalization)
+        for (args, expected) in [
+            (vec!["-C", "opt-level=0"], "0"),
+            (vec!["-Copt-level=1"], "1"),
+            (vec!["--codegen=opt_level=s"], "s"),
+            (vec!["--codegen", "opt-level=z"], "z"),
+        ] {
+            let v = s(&args);
+            assert_eq!(parse_opt_level(&v).as_deref(), Some(expected));
+            assert!(is_fast_rmeta_eligible_opt_level(&v));
+        }
+
+        // Ineligible: -O, 2, 3
+        for args in [
+            vec!["-O"],
+            vec!["-C", "opt-level=2"],
+            vec!["-Copt-level=3"],
+        ] {
+            let v = s(&args);
+            assert!(!is_fast_rmeta_eligible_opt_level(&v));
+        }
+
+        // Last flag wins: -O overridden by -C opt-level=1 -> eligible; 1 overridden by -O -> ineligible
+        let o_then_1 = s(&["-O", "-C", "opt-level=1"]);
+        assert_eq!(parse_opt_level(&o_then_1).as_deref(), Some("1"));
+        assert!(is_fast_rmeta_eligible_opt_level(&o_then_1));
+
+        let one_then_o = s(&["-Copt-level=1", "-O"]);
+        assert_eq!(parse_opt_level(&one_then_o).as_deref(), Some("2"));
+        assert!(!is_fast_rmeta_eligible_opt_level(&one_then_o));
+
+        // Values of two-arg flags and tokens after "--" are ignored
+        let spoof_and_after_dashdash = s(&["--cfg", "-O", "--", "-Copt-level=3"]);
+        assert_eq!(parse_opt_level(&spoof_and_after_dashdash), None);
+        assert!(is_fast_rmeta_eligible_opt_level(&spoof_and_after_dashdash));
+    }
+
+    #[test]
+    fn select_fast_rmeta_bundle_enforces_all_gates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("bundle");
+        write_valid_bundle_dir(&root, true);
+
+        let mut manifest = sample_manifest();
+        manifest.rustc_commit_hash = "cafebabecafebabecafebabecafebabecafebabe".to_string();
+        fs::write(
+            root.join("manifest.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        let bundle = load_and_validate_bundle(&root).unwrap();
+        register_fast_rmeta_bundle(bundle.clone());
+
+        let ok_args = vec!["-C".to_string(), "opt-level=1".to_string()];
+        let commit = &manifest.rustc_commit_hash;
+        let host = &manifest.host_triple;
+
+        // Happy path
+        assert_eq!(
+            select_fast_rmeta_bundle(true, false, true, 1024, 512, &ok_args, commit, host),
+            Some(bundle.clone())
+        );
+        // Exact threshold is eligible
+        assert_eq!(
+            select_fast_rmeta_bundle(true, false, true, 512, 512, &ok_args, commit, host),
+            Some(bundle)
+        );
+
+        // Each gate individually blocks selection
+        assert_eq!(
+            select_fast_rmeta_bundle(false, false, true, 1024, 512, &ok_args, commit, host),
+            None
+        );
+        assert_eq!(
+            select_fast_rmeta_bundle(true, true, true, 1024, 512, &ok_args, commit, host),
+            None
+        );
+        assert_eq!(
+            select_fast_rmeta_bundle(true, false, false, 1024, 512, &ok_args, commit, host),
+            None
+        );
+        assert_eq!(
+            select_fast_rmeta_bundle(true, false, true, 0, 0, &ok_args, commit, host),
+            None
+        );
+        assert_eq!(
+            select_fast_rmeta_bundle(true, false, true, 511, 512, &ok_args, commit, host),
+            None
+        );
+        let opt2 = vec!["-C".to_string(), "opt-level=2".to_string()];
+        assert_eq!(
+            select_fast_rmeta_bundle(true, false, true, 1024, 512, &opt2, commit, host),
+            None
+        );
+        assert_eq!(
+            select_fast_rmeta_bundle(true, false, true, 1024, 512, &ok_args, "0".repeat(40).as_str(), host),
+            None
+        );
+    }
+
+    #[test]
+    fn phase_a_args_preserve_emit_and_inject_sysroot_and_flag() {
+        let s = |items: &[&str]| items.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+        let sysroot = Path::new("/official/sysroot");
+
+        // Preserves --emit=... and injects --sysroot + -Z fast-rmeta-only at end when no "--"
+        let args = s(&["--crate-name", "foo", "--emit=dep-info,metadata,link"]);
+        assert_eq!(
+            build_fast_rmeta_phase_a_args(&args, sysroot),
+            s(&[
+                "--crate-name",
+                "foo",
+                "--emit=dep-info,metadata,link",
+                "--sysroot",
+                "/official/sysroot",
+                "-Z",
+                "fast-rmeta-only",
+            ])
+        );
+
+        // False-positive check: "--cfg --sysroot" is a cfg value, NOT a --sysroot flag;
+        // also inserts before "--" separator.
+        let cfg_spoof = s(&[
+            "--cfg",
+            "--sysroot",
+            "--emit=metadata,link",
+            "--",
+            "src/lib.rs",
+        ]);
+        assert_eq!(
+            build_fast_rmeta_phase_a_args(&cfg_spoof, sysroot),
+            s(&[
+                "--cfg",
+                "--sysroot",
+                "--emit=metadata,link",
+                "--sysroot",
+                "/official/sysroot",
+                "-Z",
+                "fast-rmeta-only",
+                "--",
+                "src/lib.rs",
+            ])
+        );
+
+        // Existing "--sysroot <dir>" or "--sysroot=<dir>" before "--" suppresses injection
+        let existing_two_arg = s(&["--sysroot", "/custom/sysroot", "--emit=metadata,link"]);
+        assert_eq!(
+            build_fast_rmeta_phase_a_args(&existing_two_arg, sysroot),
+            s(&[
+                "--sysroot",
+                "/custom/sysroot",
+                "--emit=metadata,link",
+                "-Z",
+                "fast-rmeta-only",
+            ])
+        );
+
+        let existing_eq = s(&["--sysroot=/custom/sysroot", "--", "src/lib.rs"]);
+        assert_eq!(
+            build_fast_rmeta_phase_a_args(&existing_eq, sysroot),
+            s(&[
+                "--sysroot=/custom/sysroot",
+                "-Z",
+                "fast-rmeta-only",
+                "--",
+                "src/lib.rs",
+            ])
+        );
+    }
+
+    #[test]
+    fn phase_a_and_b_env_with_and_without_jemalloc() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        let with_j_dir = tmp.path().join("with-j");
+        write_valid_bundle_dir(&with_j_dir, true);
+        let b_with_j = load_and_validate_bundle(&with_j_dir).unwrap();
+        let (env_j, preload_j) = build_fast_rmeta_phase_a_env(&b_with_j);
+        assert_eq!(
+            env_j,
+            vec![
+                (
+                    "SHARDC_RUSTC_METADATA_VERSION".to_string(),
+                    b_with_j.manifest.metadata_version.clone()
+                ),
+                (
+                    "SHARDC_RUSTC_CFG_VERSION".to_string(),
+                    b_with_j.manifest.cfg_version.clone()
+                ),
+                (
+                    "SHARDC_RUSTC_VIRTUAL_RUST_SOURCE_BASE_DIR".to_string(),
+                    b_with_j.manifest.virtual_rust_source_base_dir.clone()
+                ),
+            ]
+        );
+        assert_eq!(
+            preload_j,
+            format!(
+                "{}:{}",
+                b_with_j.jemalloc_so.as_ref().unwrap().display(),
+                b_with_j.det_getrandom_so.display()
+            )
+        );
+        assert_eq!(
+            build_fast_rmeta_phase_b_ld_preload(&b_with_j),
+            b_with_j.det_getrandom_so.display().to_string()
+        );
+
+        let no_j_dir = tmp.path().join("no-j");
+        write_valid_bundle_dir(&no_j_dir, false);
+        let b_no_j = load_and_validate_bundle(&no_j_dir).unwrap();
+        let (_env_no_j, preload_no_j) = build_fast_rmeta_phase_a_env(&b_no_j);
+        assert_eq!(preload_no_j, b_no_j.det_getrandom_so.display().to_string());
+        assert_eq!(
+            build_fast_rmeta_phase_b_ld_preload(&b_no_j),
+            b_no_j.det_getrandom_so.display().to_string()
+        );
+    }
+
+    #[test]
+    fn clean_sandbox_emit_and_tmp_clears_contents_preserving_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let emit_dir = tmp.path().join("emit");
+        let tmp_dir = tmp.path().join("tmp");
+        let missing_dir = tmp.path().join("missing");
+
+        fs::create_dir_all(emit_dir.join("nested/sub")).unwrap();
+        fs::create_dir_all(tmp_dir.join("scratch")).unwrap();
+        fs::write(emit_dir.join("libfoo.rmeta"), b"rmeta").unwrap();
+        fs::write(emit_dir.join("nested/sub/part.o"), b"obj").unwrap();
+        symlink("/nonexistent/target", emit_dir.join("dangling_link")).unwrap();
+        fs::write(tmp_dir.join("rustc.tmp"), b"tmp").unwrap();
+        fs::write(tmp_dir.join("scratch/inner"), b"inner").unwrap();
+
+        clean_sandbox_emit_and_tmp(&emit_dir, &tmp_dir).unwrap();
+        assert!(emit_dir.is_dir());
+        assert!(tmp_dir.is_dir());
+        assert_eq!(fs::read_dir(&emit_dir).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(&tmp_dir).unwrap().count(), 0);
+
+        // Missing directories are tolerated cleanly
+        clean_sandbox_emit_and_tmp(&missing_dir, &tmp_dir).unwrap();
     }
 }

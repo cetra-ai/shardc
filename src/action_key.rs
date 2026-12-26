@@ -906,12 +906,15 @@ pub fn request_requires_cranelift(req: &ExecuteRequest) -> bool {
     parse_effective_codegen_backend(&req.normalized_args).effective == CodegenBackend::Cranelift
 }
 
-enum ScannedArg<'a> {
+pub(crate) enum ScannedArg<'a> {
     Codegen(&'a str, Option<&'a str>),
     Flag(&'a str),
 }
 
-fn scan_codegen_flags_until_dashdash(args: &[String], mut on_item: impl FnMut(ScannedArg<'_>)) {
+pub(crate) fn scan_codegen_flags_until_dashdash(
+    args: &[String],
+    mut on_item: impl FnMut(ScannedArg<'_>),
+) {
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
