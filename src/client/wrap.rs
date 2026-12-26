@@ -49,11 +49,11 @@ use crate::client::shadow::{
     ShadowResolveContext, apply_shadow_substitutions_to_resolved_deps, resolve_shadow_proc_macros,
 };
 use crate::client::env::{
-    ClippyEnvOptions, EnvDiscoveryOptions, can_use_real_manifest_dir_mount,
+    ClippyEnvOptions, EnvDiscoveryOptions, RsScanOutcome, can_use_real_manifest_dir_mount,
     can_use_real_manifest_dir_mount_any_crate, can_use_real_out_dir_mount,
     collect_normalized_env_with_clippy_options, collect_normalized_env_with_options,
     detect_direct_manifest_env_macro_key, is_auto_forward_allowed_env, is_hard_denied_env,
-    is_secret_env, real_manifest_and_out_dir_mounts_overlap,
+    is_secret_env, real_manifest_and_out_dir_mounts_overlap, scan_crate_rs_for_env_with_options,
 };
 use crate::client::hydrate::{
     HYDRATION_RUN_ID_ENV, HydrationEventRecord, LocalInvocationHydration, LocalInvocationKind,
@@ -314,6 +314,32 @@ fn args_specify_explicit_color(args: &[String]) -> bool {
         i += 1;
     }
     explicit
+}
+
+fn args_enable_cfg_test(args: &[String]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--test" || arg.starts_with('@') {
+            return true;
+        }
+        if arg == "--cfg" {
+            if let Some(val) = args.get(i + 1).map(String::as_str)
+                && (val == "test" || val.starts_with("test="))
+            {
+                return true;
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--cfg=")
+            && (val == "test" || val.starts_with("test="))
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 fn is_artifact_json_line(line: &[u8]) -> bool {
@@ -4725,8 +4751,24 @@ async fn run_wrap_traced_inner(
         can_use_real_manifest_dir_mount_any_crate(manifest_dir, client_env);
     let real_out_dir_mount_eligible = can_use_real_out_dir_mount(out_dir_env, client_env);
     let is_test_crate = classified.crate_time_kind == CrateTimeKind::Test;
-    let proactive_manifest_env_key = if is_workspace_crate || is_test_crate {
-        detect_direct_manifest_env_macro_key(manifest_dir, &classified.input_rs_abs)
+    let skip_cfg_test_modules = !args_enable_cfg_test(args);
+    let precomputed_rs_scan = if is_workspace_crate || is_test_crate {
+        Some(scan_crate_rs_for_env_with_options(
+            manifest_dir,
+            Some(&classified.input_rs_abs),
+            client_env,
+            true,
+            false,
+            skip_cfg_test_modules,
+        ))
+    } else {
+        None
+    };
+    let proactive_manifest_env_key = precomputed_rs_scan
+        .as_ref()
+        .and_then(RsScanOutcome::direct_manifest_env_macro_key);
+    let reusable_rs_scan = if config.client.auto_env_discovery {
+        precomputed_rs_scan.as_ref()
     } else {
         None
     };
@@ -5887,33 +5929,7 @@ async fn run_wrap_traced_inner(
     let clippy_env_options = is_clippy.then_some(ClippyEnvOptions {
         canonical_clippy_conf_dir,
     });
-fn args_enable_cfg_test(args: &[String]) -> bool {
-    let mut i = 0;
-    while i < args.len() {
-        let arg = args[i].as_str();
-        if arg == "--test" || arg.starts_with('@') {
-            return true;
-        }
-        if arg == "--cfg" {
-            if let Some(val) = args.get(i + 1).map(String::as_str)
-                && (val == "test" || val.starts_with("test="))
-            {
-                return true;
-            }
-            i += 2;
-            continue;
-        }
-        if let Some(val) = arg.strip_prefix("--cfg=")
-            && (val == "test" || val.starts_with("test="))
-        {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
 
-    let skip_cfg_test_modules = !args_enable_cfg_test(args);
     let initial_canon_mdir = canonical_manifest_dir_for_ws_rel(initial_ws_rel.as_deref());
     let env_result = collect_normalized_env_with_clippy_options(
         client_env,
@@ -5929,6 +5945,7 @@ fn args_enable_cfg_test(args: &[String]) -> bool {
             preserve_out_dir_env_path,
             canonical_manifest_dir: initial_canon_mdir.as_deref(),
             skip_cfg_test_modules,
+            precomputed_rs_scan: reusable_rs_scan,
             ..Default::default()
         },
         clippy_env_options,
@@ -6266,6 +6283,7 @@ fn args_enable_cfg_test(args: &[String]) -> bool {
                         preserve_out_dir_env_path,
                         canonical_manifest_dir: canon_mdir.as_deref(),
                         skip_cfg_test_modules,
+                        precomputed_rs_scan: reusable_rs_scan,
                         ..Default::default()
                     },
                     clippy_env_options,
@@ -7280,6 +7298,7 @@ fn args_enable_cfg_test(args: &[String]) -> bool {
                                     preserve_out_dir_env_path,
                                     canonical_manifest_dir: None,
                                     skip_cfg_test_modules,
+                                    precomputed_rs_scan: reusable_rs_scan,
                                     ..Default::default()
                                 },
                                 clippy_env_options,
@@ -7396,6 +7415,7 @@ fn args_enable_cfg_test(args: &[String]) -> bool {
                                     preserve_out_dir_env_path: true,
                                     canonical_manifest_dir: canon_mdir.as_deref(),
                                     skip_cfg_test_modules,
+                                    precomputed_rs_scan: reusable_rs_scan,
                                     ..Default::default()
                                 },
                                 clippy_env_options,
@@ -7507,6 +7527,7 @@ fn args_enable_cfg_test(args: &[String]) -> bool {
                                     preserve_out_dir_env_path,
                                     canonical_manifest_dir: None,
                                     skip_cfg_test_modules,
+                                    precomputed_rs_scan: reusable_rs_scan,
                                     ..Default::default()
                                 },
                                 clippy_env_options,
@@ -7644,6 +7665,7 @@ fn args_enable_cfg_test(args: &[String]) -> bool {
                                         preserve_out_dir_env_path,
                                         canonical_manifest_dir: canon_mdir.as_deref(),
                                         skip_cfg_test_modules,
+                                        precomputed_rs_scan: reusable_rs_scan,
                                         ..Default::default()
                                     },
                                     clippy_env_options,

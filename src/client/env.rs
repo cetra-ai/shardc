@@ -1209,7 +1209,8 @@ fn find_cfg_test_only_submodules(src: &[u8]) -> HashSet<String> {
         .collect()
 }
 
-struct RsScanOutcome {
+#[derive(Debug, Clone)]
+pub struct RsScanOutcome {
     include_bin_exe: bool,
     include_target_tmpdir: bool,
     has_non_include_out_dir_env: bool,
@@ -1220,6 +1221,45 @@ struct RsScanOutcome {
     has_non_literal_env_macro: bool,
     has_include_macro: bool,
     has_path_attribute: bool,
+}
+
+impl RsScanOutcome {
+    /// Returns the first directly referenced manifest-path env macro key
+    /// (`CARGO_MANIFEST_DIR` before `CARGO_MANIFEST_PATH`), or `None`.
+    pub fn direct_manifest_env_macro_key(&self) -> Option<&'static str> {
+        if self.discovered_keys.contains("CARGO_MANIFEST_DIR") {
+            Some("CARGO_MANIFEST_DIR")
+        } else if self.discovered_keys.contains("CARGO_MANIFEST_PATH") {
+            Some("CARGO_MANIFEST_PATH")
+        } else {
+            None
+        }
+    }
+}
+
+/// Scans a crate's `.rs` source files for compile-time env macro references and
+/// `OUT_DIR` / `include!` / `#[path]` signals using default size/file limits.
+pub fn scan_crate_rs_for_env_with_options(
+    manifest_dir: Option<&Path>,
+    input_rs: Option<&Path>,
+    client_env: &HashMap<String, String>,
+    collect_general_keys: bool,
+    scan_doc_comments: bool,
+    skip_cfg_test_modules: bool,
+) -> RsScanOutcome {
+    let has_bin_exe_env = client_env.keys().any(|k| k.starts_with("CARGO_BIN_EXE_"));
+    let has_tmpdir_env = client_env.contains_key("CARGO_TARGET_TMPDIR");
+    scan_crate_rs_for_env_impl(
+        manifest_dir,
+        input_rs,
+        has_bin_exe_env,
+        has_tmpdir_env,
+        collect_general_keys,
+        scan_doc_comments,
+        skip_cfg_test_modules,
+        MAX_ENV_SCAN_FILES,
+        MAX_ENV_SCAN_BYTES,
+    )
 }
 
 fn scan_crate_rs_for_env(
@@ -1600,13 +1640,7 @@ pub fn detect_direct_manifest_env_macro_key_with_doc_comments(
         true,
         scan_doc_comments,
     );
-    if outcome.discovered_keys.contains("CARGO_MANIFEST_DIR") {
-        Some("CARGO_MANIFEST_DIR")
-    } else if outcome.discovered_keys.contains("CARGO_MANIFEST_PATH") {
-        Some("CARGO_MANIFEST_PATH")
-    } else {
-        None
-    }
+    outcome.direct_manifest_env_macro_key()
 }
 
 /// Layer 1: discovers `[env]` keys from project `.cargo/config.toml` (or `.cargo/config`)
@@ -1830,6 +1864,9 @@ pub struct EnvDiscoveryOptions<'a> {
     /// When `true` (non-`--test` / non-`--cfg test` compilations), skip scanning
     /// submodule files declared strictly under `#[cfg(test)] mod <name>;`.
     pub skip_cfg_test_modules: bool,
+    /// Optional precomputed `.rs` scan outcome from an earlier check in the same
+    /// invocation, reused to avoid walking `manifest_dir/src` multiple times.
+    pub precomputed_rs_scan: Option<&'a RsScanOutcome>,
 }
 
 /// Path-safe real `CARGO_MANIFEST_DIR` bind-mount check for ANY crate (including
@@ -2066,17 +2103,23 @@ pub fn collect_normalized_env_with_clippy_options(
 
     let has_bin_exe_env = client_env.keys().any(|k| k.starts_with("CARGO_BIN_EXE_"));
     let has_tmpdir_env = client_env.contains_key("CARGO_TARGET_TMPDIR");
-    let rs_scan = scan_crate_rs_for_env_impl(
-        manifest_dir,
-        options.input_rs,
-        has_bin_exe_env,
-        has_tmpdir_env,
-        options.auto_discovery,
-        options.scan_doc_comments,
-        options.skip_cfg_test_modules,
-        MAX_ENV_SCAN_FILES,
-        MAX_ENV_SCAN_BYTES,
-    );
+    let owned_rs_scan;
+    let rs_scan: &RsScanOutcome = if let Some(pre) = options.precomputed_rs_scan {
+        pre
+    } else {
+        owned_rs_scan = scan_crate_rs_for_env_impl(
+            manifest_dir,
+            options.input_rs,
+            has_bin_exe_env,
+            has_tmpdir_env,
+            options.auto_discovery,
+            options.scan_doc_comments,
+            options.skip_cfg_test_modules,
+            MAX_ENV_SCAN_FILES,
+            MAX_ENV_SCAN_BYTES,
+        );
+        &owned_rs_scan
+    };
 
     let uses_canonical_path_env_macro = rs_scan.discovered_keys.contains("CARGO_MANIFEST_DIR")
         || rs_scan.discovered_keys.contains("CARGO_MANIFEST_PATH")
@@ -2110,7 +2153,7 @@ pub fn collect_normalized_env_with_clippy_options(
             auto_discovered_keys.extend(cfg_keys);
             config_relative_keys = cfg_rel_keys;
         }
-        auto_discovered_keys.extend(rs_scan.discovered_keys);
+        auto_discovered_keys.extend(rs_scan.discovered_keys.iter().cloned());
         auto_discovered_keys.extend(options.learned_keys.iter().cloned());
         auto_discovered_keys.extend(
             proc_macro_ecosystem_env_keys(options.direct_extern_crates)
@@ -4945,5 +4988,80 @@ const UNRELATED: &str = my_include_str!("../../ignored_macro.md");
             },
         );
         assert!(res.uses_canonical_path_env_macro);
+    }
+
+    #[test]
+    fn precomputed_rs_scan_matches_fresh_scan_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let mdir = dir.path();
+        fs::create_dir_all(mdir.join("src")).unwrap();
+        let lib_rs = mdir.join("src/lib.rs");
+        fs::write(
+            &lib_rs,
+            "#[cfg(test)]\nmod test_only;\npub const DIR: &str = env!(\"CARGO_MANIFEST_DIR\");\npub const CUSTOM: Option<&str> = option_env!(\"CUSTOM_BUILD_FLAG\");\n",
+        )
+        .unwrap();
+        fs::write(
+            mdir.join("src/test_only.rs"),
+            "pub const TEST_ONLY: Option<&str> = option_env!(\"TEST_ONLY_ENV\");\n",
+        )
+        .unwrap();
+
+        let mut env = HashMap::new();
+        env.insert(
+            "CARGO_MANIFEST_DIR".to_string(),
+            mdir.to_string_lossy().into_owned(),
+        );
+        env.insert("CUSTOM_BUILD_FLAG".to_string(), "enabled".to_string());
+        env.insert("TEST_ONLY_ENV".to_string(), "only-in-tests".to_string());
+        env.insert("CARGO_BIN_EXE_tool".to_string(), "/tmp/tool".to_string());
+
+        for skip_cfg_test_modules in [true, false] {
+            let scan = scan_crate_rs_for_env_with_options(
+                Some(mdir),
+                Some(&lib_rs),
+                &env,
+                true,
+                false,
+                skip_cfg_test_modules,
+            );
+            assert_eq!(
+                scan.direct_manifest_env_macro_key(),
+                Some("CARGO_MANIFEST_DIR")
+            );
+
+            let fresh = collect_normalized_env_with_options(
+                &env,
+                Some(mdir),
+                None,
+                &[],
+                &EnvDiscoveryOptions {
+                    input_rs: Some(&lib_rs),
+                    auto_discovery: true,
+                    skip_cfg_test_modules,
+                    ..Default::default()
+                },
+            );
+            let reused = collect_normalized_env_with_options(
+                &env,
+                Some(mdir),
+                None,
+                &[],
+                &EnvDiscoveryOptions {
+                    input_rs: Some(&lib_rs),
+                    auto_discovery: true,
+                    skip_cfg_test_modules,
+                    precomputed_rs_scan: Some(&scan),
+                    ..Default::default()
+                },
+            );
+
+            assert_eq!(reused.env_vars, fresh.env_vars);
+            assert_eq!(
+                reused.uses_canonical_path_env_macro,
+                fresh.uses_canonical_path_env_macro
+            );
+            assert_eq!(reused.rs_scan_completed, fresh.rs_scan_completed);
+        }
     }
 }
