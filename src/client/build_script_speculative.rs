@@ -191,6 +191,7 @@ pub fn run_internal_run_observed_cli(raw_args: &[OsString]) -> anyhow::Result<i3
         daemon_socket_parent_dir: req.daemon_socket_parent_dir.clone(),
         outer_path_entries: req.outer_path_entries.clone(),
         allow_tier2: req.allow_tier2,
+        allow_failed_git_probe: false,
         private_jobserver_tokens: Some(req.private_jobserver_tokens.max(1)),
     };
     let cmd = ObservedCommand {

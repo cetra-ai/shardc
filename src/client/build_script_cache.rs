@@ -5953,6 +5953,7 @@ where
             daemon_socket_parent_dir,
             outer_path_entries,
             allow_tier2: false,
+            allow_failed_git_probe: false,
             private_jobserver_tokens: Some(private_build_script_jobserver_tokens(
                 config.client.remote_c_compiles,
             )),
@@ -7191,6 +7192,7 @@ mod tests {
             daemon_socket_parent_dir: None,
             outer_path_entries: Vec::new(),
             allow_tier2: false,
+            allow_failed_git_probe: false,
             private_jobserver_tokens: None,
         };
 
@@ -7429,6 +7431,7 @@ mod tests {
             daemon_socket_parent_dir: None,
             outer_path_entries: Vec::new(),
             allow_tier2: false,
+            allow_failed_git_probe: false,
             private_jobserver_tokens: None,
         };
 
@@ -8341,6 +8344,7 @@ fn main() {
             daemon_socket_parent_dir: None,
             outer_path_entries: Vec::new(),
             allow_tier2: false,
+            allow_failed_git_probe: false,
             private_jobserver_tokens: None,
         };
 
@@ -8403,6 +8407,7 @@ fn main() {
             daemon_socket_parent_dir: None,
             outer_path_entries: Vec::new(),
             allow_tier2: false,
+            allow_failed_git_probe: false,
             private_jobserver_tokens: None,
         };
 
@@ -9905,6 +9910,7 @@ fn main() {
             daemon_socket_parent_dir: None,
             outer_path_entries: Vec::new(),
             allow_tier2: false,
+            allow_failed_git_probe: false,
             private_jobserver_tokens: None,
         };
 
@@ -10139,6 +10145,7 @@ fn main() {
             daemon_socket_parent_dir: None,
             outer_path_entries: Vec::new(),
             allow_tier2: false,
+            allow_failed_git_probe: false,
             private_jobserver_tokens: None,
         };
 
@@ -10208,6 +10215,7 @@ fn main() {
             daemon_socket_parent_dir: None,
             outer_path_entries: Vec::new(),
             allow_tier2: false,
+            allow_failed_git_probe: false,
             private_jobserver_tokens: None,
         };
         let code2 = run_build_script_trampoline_with_backend(
@@ -10725,6 +10733,7 @@ fn main() {
                 daemon_socket_parent_dir: None,
                 outer_path_entries: Vec::new(),
                 allow_tier2: false,
+                allow_failed_git_probe: false,
                 private_jobserver_tokens: None,
             }
         };
@@ -11076,6 +11085,7 @@ fn main() {
                 daemon_socket_parent_dir: None,
                 outer_path_entries: Vec::new(),
                 allow_tier2: false,
+                allow_failed_git_probe: false,
                 private_jobserver_tokens: None,
             }
         };
@@ -11577,6 +11587,7 @@ fn main() {
                 daemon_socket_parent_dir: None,
                 outer_path_entries: Vec::new(),
                 allow_tier2: false,
+                allow_failed_git_probe: false,
                 private_jobserver_tokens: None,
             }
         };
@@ -12176,6 +12187,7 @@ fn main() {
             daemon_socket_parent_dir: None,
             outer_path_entries: Vec::new(),
             allow_tier2: false,
+            allow_failed_git_probe: false,
             private_jobserver_tokens: None,
         };
 
@@ -12493,6 +12505,7 @@ fn main() {
             daemon_socket_parent_dir: None,
             outer_path_entries: Vec::new(),
             allow_tier2: false,
+            allow_failed_git_probe: false,
             private_jobserver_tokens: Some(4),
         };
 
@@ -12705,6 +12718,7 @@ fn main() {
             daemon_socket_parent_dir: Some(tmp.path().to_path_buf()),
             outer_path_entries: Vec::new(),
             allow_tier2: true,
+            allow_failed_git_probe: false,
             private_jobserver_tokens: Some(4),
         };
         let obs_cmd = ObservedCommand {

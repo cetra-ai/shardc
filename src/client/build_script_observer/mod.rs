@@ -156,6 +156,7 @@ mod unit_tests {
                 daemon_socket_parent_dir: None,
                 outer_path_entries: Vec::new(),
                 allow_tier2: true,
+                allow_failed_git_probe: false,
                 private_jobserver_tokens: None,
             };
             let cmd = ObservedCommand {

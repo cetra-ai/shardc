@@ -66,6 +66,12 @@ pub struct ObserverConfig {
     /// When `false` (M1b/M2 Tier 1 mode), any external observation disqualifies caching
     /// as `DisqualificationReason::ExternalDependencyInTier1Only`.
     pub allow_tier2: bool,
+    /// When `true` (ONLY for verified immutable `crates.io` registry packages),
+    /// permits a child `git` process that resolves to a real non-shebang `git`
+    /// executable, never accesses an existing `.git` path, performs no
+    /// mutations/listings/network/nested-execs, and exits non-zero via
+    /// `exit_group` without disqualifying or polluting Tier 2 external deps.
+    pub allow_failed_git_probe: bool,
     /// Optional private jobserver token budget for observed build scripts whose
     /// `CARGO_MAKEFLAGS` or `MAKEFLAGS` carries `--jobserver-auth=` / `--jobserver-fds=`.
     /// When `Some(n)` (`n >= 1`), the supervisor creates an isolated FIFO inside

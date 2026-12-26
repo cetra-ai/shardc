@@ -375,6 +375,7 @@ fn main() {
         daemon_socket_parent_dir: daemon.sock_path.parent().map(Path::to_path_buf),
         outer_path_entries: Vec::new(),
         allow_tier2: false,
+        allow_failed_git_probe: false,
         private_jobserver_tokens: None,
     };
 
