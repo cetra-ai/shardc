@@ -83,7 +83,7 @@ pub const MIN_WORKER_DRAIN_TIMEOUT_SECS: u64 = 1;
 pub const MAX_WORKER_DRAIN_TIMEOUT_SECS: u64 = 3600;
 pub const DEFAULT_WORKER_DELTA_BASE_CACHE_MAX_BYTES: u64 = 8 * 1024 * 1024 * 1024; // 8 GiB
 pub const MIN_WORKER_DELTA_BASE_CACHE_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB
-pub const DEFAULT_FAST_RMETA_MIN_SOURCE_BYTES: u64 = 256 * 1024;
+pub const DEFAULT_FAST_RMETA_MIN_SOURCE_BYTES: u64 = 16 * 1024;
 pub const ENV_SHARDC_FAST_RMETA_BUNDLE_DIR: &str = "SHARDC_FAST_RMETA_BUNDLE_DIR";
 pub const ENV_SHARDC_FAST_RMETA_BUNDLE_S3_URI: &str = "SHARDC_FAST_RMETA_BUNDLE_S3_URI";
 pub const ENV_SHARDC_FAST_RMETA_BUNDLE_SHA256: &str = "SHARDC_FAST_RMETA_BUNDLE_SHA256";
@@ -7722,7 +7722,7 @@ thinlto_crates = ["arrow-arith", "databend_common", "arrow_arith", " "]
         assert_eq!(default_cfg.worker.fast_rmeta_bundle_s3_sha256, None);
         assert_eq!(
             default_cfg.worker.fast_rmeta_min_source_bytes,
-            262_144
+            16_384
         );
 
         let mut toml_file = tempfile::NamedTempFile::new().unwrap();

@@ -605,8 +605,13 @@ pub fn select_fast_rmeta_bundle(
     find_fast_rmeta_bundle(rustc_commit_hash, host_triple)
 }
 
-/// Builds Phase A (`fast-rmeta`) rustc arguments, preserving original `--emit=...` flags
-/// and inserting `--sysroot <official_sysroot>` (if not already present before `--`) and
+/// Maximum `-Z threads=N` for Phase A (`fast-rmeta`) when running in parallel with
+/// stock Phase B, preventing 32-thread L3/DRAM contention on the same socket.
+const MAX_FAST_RMETA_PHASE_A_THREADS: u32 = 8;
+
+/// Builds Phase A (`fast-rmeta`) rustc arguments, preserving original `--emit=...` flags,
+/// capping `-Z threads=N` to `MAX_FAST_RMETA_PHASE_A_THREADS`, and inserting
+/// `--sysroot <official_sysroot>` (if not already present before `--`) and
 /// `-Z fast-rmeta-only` before `--` (or at the end).
 pub fn build_fast_rmeta_phase_a_args(
     final_args: &[String],
@@ -629,15 +634,38 @@ pub fn build_fast_rmeta_phase_a_args(
     extra.push("-Z".to_string());
     extra.push("fast-rmeta-only".to_string());
 
+    let split_pos = final_args
+        .iter()
+        .position(|a| a == "--")
+        .unwrap_or(final_args.len());
     let mut out = Vec::with_capacity(final_args.len() + extra.len());
-    if let Some(pos) = final_args.iter().position(|a| a == "--") {
-        out.extend_from_slice(&final_args[..pos]);
-        out.extend(extra);
-        out.extend_from_slice(&final_args[pos..]);
-    } else {
-        out.extend_from_slice(final_args);
-        out.extend(extra);
+    let mut i = 0;
+    while i < split_pos {
+        let arg = &final_args[i];
+        if arg == "-Z" && i + 1 < split_pos {
+            let val = &final_args[i + 1];
+            if let Some(n_str) = val.strip_prefix("threads=")
+                && let Ok(n) = n_str.parse::<u32>()
+                && n > MAX_FAST_RMETA_PHASE_A_THREADS
+            {
+                out.push("-Z".to_string());
+                out.push(format!("threads={MAX_FAST_RMETA_PHASE_A_THREADS}"));
+                i += 2;
+                continue;
+            }
+        } else if let Some(n_str) = arg.strip_prefix("-Zthreads=")
+            && let Ok(n) = n_str.parse::<u32>()
+            && n > MAX_FAST_RMETA_PHASE_A_THREADS
+        {
+            out.push(format!("-Zthreads={MAX_FAST_RMETA_PHASE_A_THREADS}"));
+            i += 1;
+            continue;
+        }
+        out.push(arg.clone());
+        i += 1;
     }
+    out.extend(extra);
+    out.extend_from_slice(&final_args[split_pos..]);
     out
 }
 
