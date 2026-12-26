@@ -1094,13 +1094,126 @@ pub struct CrateSpanWire {
     pub dtlto_telemetry: Option<DtltoTelemetry>,
 }
 
+/// Compact RFC 4648 base64 serde codec for local IPC `prost_bytes`, accepting legacy JSON byte arrays on deserialize.
+mod serde_base64_bytes {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    pub fn serialize<S: serde::Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        if bytes.is_empty() {
+            return s.serialize_str("");
+        }
+        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        let mut chunks = bytes.chunks_exact(3);
+        for c in &mut chunks {
+            out.push(TABLE[(c[0] >> 2) as usize] as char);
+            out.push(TABLE[(((c[0] & 0x03) << 4) | (c[1] >> 4)) as usize] as char);
+            out.push(TABLE[(((c[1] & 0x0f) << 2) | (c[2] >> 6)) as usize] as char);
+            out.push(TABLE[(c[2] & 0x3f) as usize] as char);
+        }
+        match chunks.remainder() {
+            [b0] => {
+                out.push(TABLE[(b0 >> 2) as usize] as char);
+                out.push(TABLE[((b0 & 0x03) << 4) as usize] as char);
+                out.push('=');
+                out.push('=');
+            }
+            [b0, b1] => {
+                out.push(TABLE[(b0 >> 2) as usize] as char);
+                out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+                out.push(TABLE[((b1 & 0x0f) << 2) as usize] as char);
+                out.push('=');
+            }
+            [] => {}
+            _ => unreachable!(),
+        }
+        s.serialize_str(&out)
+    }
+
+    fn decode_char(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        struct BytesVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for BytesVisitor {
+            type Value = Vec<u8>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a standard base64 string or a legacy byte array")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                let bytes = v.as_bytes();
+                if bytes.len() % 4 != 0 {
+                    return Err(E::custom("invalid base64 length"));
+                }
+                if bytes.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+                let num_chunks = bytes.len() / 4;
+                for (idx, chunk) in bytes.chunks_exact(4).enumerate() {
+                    let is_last = idx + 1 == num_chunks;
+                    let v0 = decode_char(chunk[0])
+                        .ok_or_else(|| E::custom("invalid base64 character"))?;
+                    let v1 = decode_char(chunk[1])
+                        .ok_or_else(|| E::custom("invalid base64 character"))?;
+                    if is_last && chunk[2] == b'=' {
+                        if chunk[3] != b'=' {
+                            return Err(E::custom("misplaced base64 padding"));
+                        }
+                        out.push((v0 << 2) | (v1 >> 4));
+                    } else if is_last && chunk[3] == b'=' {
+                        let v2 = decode_char(chunk[2])
+                            .ok_or_else(|| E::custom("invalid base64 character"))?;
+                        out.push((v0 << 2) | (v1 >> 4));
+                        out.push(((v1 & 0x0f) << 4) | (v2 >> 2));
+                    } else {
+                        let v2 = decode_char(chunk[2])
+                            .ok_or_else(|| E::custom("invalid base64 character"))?;
+                        let v3 = decode_char(chunk[3])
+                            .ok_or_else(|| E::custom("invalid base64 character"))?;
+                        out.push((v0 << 2) | (v1 >> 4));
+                        out.push(((v1 & 0x0f) << 4) | (v2 >> 2));
+                        out.push(((v2 & 0x03) << 6) | v3);
+                    }
+                }
+                Ok(out)
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(byte) = seq.next_element::<u8>()? {
+                    out.push(byte);
+                }
+                Ok(out)
+            }
+        }
+
+        d.deserialize_any(BytesVisitor)
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SerializedExecuteRequest {
+    #[serde(with = "serde_base64_bytes")]
     pub prost_bytes: Vec<u8>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SerializedActionResult {
+    #[serde(with = "serde_base64_bytes")]
     pub prost_bytes: Vec<u8>,
 }
 
@@ -1112,6 +1225,7 @@ pub struct WireRemapOverride {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SerializedShardObjectsEvent {
+    #[serde(with = "serde_base64_bytes")]
     pub prost_bytes: Vec<u8>,
 }
 
@@ -14321,9 +14435,13 @@ async fn execute_remote_pipeline_with_delta(
                     let ws_touch = workspace_key.clone();
                     let ak_touch = entry.matched_action_key.clone();
                     let _ = tokio::task::spawn_blocking(move || {
-                        local_ac_touch.touch_hit(&coord_touch, &tenant_touch, &ws_touch, &ak_touch)
-                    })
-                    .await;
+                        let _ = local_ac_touch.touch_hit(
+                            &coord_touch,
+                            &tenant_touch,
+                            &ws_touch,
+                            &ak_touch,
+                        );
+                    });
                     state.mark_remote_digests_known(
                         coordinator_url,
                         required_remote,
@@ -34599,6 +34717,66 @@ esac
                 assert_eq!(stats, RemoteTraceStats::default());
             }
             other => panic!("unexpected ExecuteShardsDone response: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn serde_base64_bytes_roundtrip_all_lengths_and_rejects_invalid() {
+        for len in [0usize, 1, 2, 3, 4, 5, 255, 1024] {
+            let payload: Vec<u8> = (0..len).map(|i| (i % 256) as u8).collect();
+            let req = SerializedExecuteRequest {
+                prost_bytes: payload.clone(),
+            };
+            let json = serde_json::to_string(&req).unwrap();
+            let val: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert!(
+                val["prost_bytes"].is_string(),
+                "expected base64 string for len {len}, got {json}"
+            );
+            let roundtrip: SerializedExecuteRequest = serde_json::from_str(&json).unwrap();
+            assert_eq!(roundtrip.prost_bytes, payload, "mismatch at len {len}");
+
+            let res_json = serde_json::to_string(&SerializedActionResult {
+                prost_bytes: payload.clone(),
+            })
+            .unwrap();
+            let res_rt: SerializedActionResult = serde_json::from_str(&res_json).unwrap();
+            assert_eq!(res_rt.prost_bytes, payload);
+
+            let ev_json = serde_json::to_string(&SerializedShardObjectsEvent {
+                prost_bytes: payload.clone(),
+            })
+            .unwrap();
+            let ev_rt: SerializedShardObjectsEvent = serde_json::from_str(&ev_json).unwrap();
+            assert_eq!(ev_rt.prost_bytes, payload);
+        }
+
+        let legacy: SerializedExecuteRequest =
+            serde_json::from_str(r#"{"prost_bytes":[1,2,3]}"#).unwrap();
+        assert_eq!(legacy.prost_bytes, vec![1, 2, 3]);
+
+        let legacy_empty: SerializedExecuteRequest =
+            serde_json::from_str(r#"{"prost_bytes":[]}"#).unwrap();
+        assert!(legacy_empty.prost_bytes.is_empty());
+
+        for bad in [
+            r#"{"prost_bytes":"A"}"#,
+            r#"{"prost_bytes":"AA"}"#,
+            r#"{"prost_bytes":"AAA"}"#,
+            r#"{"prost_bytes":"AAAAA"}"#,
+            r#"{"prost_bytes":"AA!A"}"#,
+            r#"{"prost_bytes":"AA-A"}"#,
+            r#"{"prost_bytes":"AA_A"}"#,
+            r#"{"prost_bytes":"=AAA"}"#,
+            r#"{"prost_bytes":"A=AA"}"#,
+            r#"{"prost_bytes":"AA=A"}"#,
+            r#"{"prost_bytes":"AAA=AAAA"}"#,
+            r#"{"prost_bytes":"===="}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<SerializedExecuteRequest>(bad).is_err(),
+                "expected invalid base64 to fail: {bad}"
+            );
         }
     }
 
