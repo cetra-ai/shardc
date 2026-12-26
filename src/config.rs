@@ -17,7 +17,7 @@ pub const DEFAULT_THIN_TARGET_MAX_EXTERNAL_STATIC_BYTES: u64 = 64 * 1024 * 1024;
 pub const DEFAULT_CLIENT_CAS_POOL_SIZE: usize = 4;
 pub const DEFAULT_CLIENT_MAX_SOURCE_BYTES: u64 = 128 * 1024 * 1024;
 pub const DEFAULT_CLIENT_LOCAL_CAS_MAX_BYTES: u64 = 10 * 1024 * 1024 * 1024; // 10 GiB
-pub const DEFAULT_MAX_CACHED_BINARY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+pub const DEFAULT_MAX_CACHED_BINARY_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 pub const DEFAULT_MAX_CACHED_BINARIES_PER_TARGET: u64 = 3;
 pub const DEFAULT_MAX_CACHED_C_OBJECT_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_C_OBJECT_STDIO_BYTES: usize = 64 * 1024;
@@ -3983,7 +3983,7 @@ cas_listen = "0.0.0.0:9900"
         assert!(default_cfg.client.cache_linked_binaries);
         assert_eq!(
             default_cfg.coordinator.max_cached_binary_bytes,
-            4 * 1024 * 1024 * 1024
+            8 * 1024 * 1024 * 1024
         );
         assert_eq!(
             default_cfg.coordinator.max_cached_binary_bytes,
