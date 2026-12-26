@@ -709,7 +709,7 @@ const DTLTO_LOCALITY_MAX_LOAD_SKEW: usize = 2;
 /// Bitcode slices at or above this raw size (8 MiB) are spread across workers
 /// (ignoring cluster affinity) so multi-dozen-second stragglers do not pile
 /// onto a single worker's L3 cache and memory bandwidth.
-const DTLTO_GIANT_TASK_BYTES: u64 = 8 * 1024 * 1024;
+const DTLTO_GIANT_TASK_BYTES: u64 = 4 * 1024 * 1024;
 const DTLTO_GIANT_BIG_WORKER_MIN_SLOTS: u32 = 16;
 
 #[derive(Debug, Default)]

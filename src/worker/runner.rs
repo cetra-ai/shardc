@@ -5413,7 +5413,7 @@ async fn pull_dtlto_output_with_retry(
     digest: &str,
     cancel: Option<&crate::worker::executor::DtltoCancelToken>,
 ) -> Result<Vec<PinGuard>, String> {
-    const BACKOFF_MS: [u64; 2] = [150, 400];
+    const BACKOFF_MS: [u64; 4] = [200, 500, 1000, 2000];
     let mut attempt = 0usize;
     loop {
         if cancel.is_some_and(crate::worker::executor::DtltoCancelToken::is_cancelled) {
@@ -5438,7 +5438,8 @@ async fn pull_dtlto_output_with_retry(
             Ok(pins) => return Ok(pins),
             Err(err) => {
                 if attempt >= BACKOFF_MS.len() {
-                    return Err(format!("failed downloading DTLTO output {digest}: {err:#}"));
+                    let short = &digest[..digest.len().min(12)];
+                    return Err(format!("dtlto dl {short}: {err:#}"));
                 }
                 let delay_ms = BACKOFF_MS[attempt];
                 attempt += 1;

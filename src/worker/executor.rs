@@ -4614,6 +4614,7 @@ async fn handle_dtlto_ipc_connection(
     let mut remote_tasks: tokio::task::JoinSet<Result<(usize, Option<crate::cas::PinGuard>), String>> =
         tokio::task::JoinSet::new();
     let mat_cancel = DtltoCancelToken::new();
+    let mat_sem = Arc::new(tokio::sync::Semaphore::new(64));
     let mut rx_closed = false;
     let mut first_err: Option<String> = None;
     let mut last_result_at: Option<std::time::Instant> = None;
@@ -4761,7 +4762,17 @@ async fn handle_dtlto_ipc_connection(
                             let out_rel_c = parsed.job_out_rels[idx].clone();
                             let cas_opt_c = direct_to_cas.then(|| dtlto_cfg.cas.clone()).flatten();
                             let cancel_c = mat_cancel.clone();
+                            let mat_sem_c = Arc::clone(&mat_sem);
                             remote_tasks.spawn(async move {
+                                let _mat_permit = tokio::select! {
+                                    biased;
+                                    _ = cancel_c.cancelled() => {
+                                        return Err("DTLTO materialization cancelled".to_string());
+                                    }
+                                    p = mat_sem_c.acquire_owned() => {
+                                        p.map_err(|_| "DTLTO materialization semaphore closed".to_string())?
+                                    }
+                                };
                                 if let Some(cas_c) = cas_opt_c {
                                     let pin = if !res.obj_zstd_inline.is_empty() {
                                         if cancel_c.is_cancelled() {
