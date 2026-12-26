@@ -231,6 +231,10 @@ pub struct TraceRecord {
     pub pipelined_metadata_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pipelined_metadata_deferred_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast_rmeta_speculative: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast_rmeta_mismatch: Option<bool>,
 }
 
 fn take_flag_value<'a>(args: &'a [String], i: usize, flag: &str) -> Option<(&'a str, usize)> {
@@ -550,6 +554,8 @@ impl TraceSession {
                 pipelined_metadata_emitted: None,
                 pipelined_metadata_ms: None,
                 pipelined_metadata_deferred_reason: None,
+                fast_rmeta_speculative: None,
+                fast_rmeta_mismatch: None,
             },
         }
     }
@@ -772,6 +778,14 @@ impl TraceSession {
         self.record.pipelined_metadata_deferred_reason = None;
     }
 
+    pub fn record_fast_rmeta_speculative(&mut self) {
+        self.record.fast_rmeta_speculative = Some(true);
+    }
+
+    pub fn record_fast_rmeta_mismatch(&mut self) {
+        self.record.fast_rmeta_mismatch = Some(true);
+    }
+
     pub fn set_outcome(&mut self, outcome: &str, fallback_reason: Option<String>) {
         self.record.outcome = outcome.to_string();
         self.record.fallback_reason = fallback_reason;
@@ -989,6 +1003,8 @@ mod tests {
                         pipelined_metadata_emitted: None,
                         pipelined_metadata_ms: None,
                         pipelined_metadata_deferred_reason: None,
+                        fast_rmeta_speculative: None,
+                        fast_rmeta_mismatch: None,
                     };
                     write_trace_record(&path, &rec).unwrap();
                 }
@@ -1561,5 +1577,38 @@ mod tests {
         );
         assert!(!deferred_json.contains("pipelined_metadata_emitted"), "{deferred_json}");
         assert!(!deferred_json.contains("pipelined_metadata_ms"), "{deferred_json}");
+    }
+
+    #[test]
+    fn trace_record_serializes_fast_rmeta_speculative_and_mismatch_when_set() {
+        // 1. Default values are None and omitted from serialized JSON.
+        let default_session = TraceSession::start(None, &vec_args(&["--crate-name", "plain"]));
+        let default_rec = default_session.into_record(0);
+        let default_json = serde_json::to_string(&default_rec).unwrap();
+        assert!(!default_json.contains("fast_rmeta_speculative"), "{default_json}");
+        assert!(!default_json.contains("fast_rmeta_mismatch"), "{default_json}");
+
+        // 2. Legacy JSON without fast_rmeta_* fields deserializes to None.
+        let legacy_json = r#"{"crate_name":"legacy","crate_type":"lib","opt_level":"0","target_triple":"x86_64-unknown-linux-gnu","is_build_script":false,"is_proc_macro":false,"pid":1,"start_unix_ms":1700000000000,"total_ms":42,"exit_code":0,"classify_ms":1,"collect_ms":2,"ac_lookup_ms":1,"find_missing_ms":3,"upload_ms":4,"queue_wait_ms":5,"remote_exec_ms":20,"download_ms":7,"local_exec_ms":0,"bytes_uploaded":1024,"bytes_downloaded":2048,"thin_target_bytes_avoided":0,"input_files":10,"output_files":2,"outcome":"remote_miss","fallback_reason":null,"cgu_sharded":false,"from_action_cache":false,"link_mode":null}"#;
+        let legacy_rec: TraceRecord = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy_rec.fast_rmeta_speculative, None);
+        assert_eq!(legacy_rec.fast_rmeta_mismatch, None);
+
+        // 3. Recording speculative fast-rmeta and mismatch sets Some(true) and serializes/roundtrips.
+        let mut session = TraceSession::start(None, &vec_args(&["--crate-name", "heavy"]));
+        session.record_fast_rmeta_speculative();
+        session.record_fast_rmeta_mismatch();
+        session.set_outcome("remote_miss", None);
+        let rec = session.into_record(1);
+        assert_eq!(rec.fast_rmeta_speculative, Some(true));
+        assert_eq!(rec.fast_rmeta_mismatch, Some(true));
+
+        let json = serde_json::to_string(&rec).unwrap();
+        assert!(json.contains("\"fast_rmeta_speculative\":true"), "{json}");
+        assert!(json.contains("\"fast_rmeta_mismatch\":true"), "{json}");
+
+        let roundtrip: TraceRecord = serde_json::from_str(&json).unwrap();
+        assert_eq!(roundtrip.fast_rmeta_speculative, Some(true));
+        assert_eq!(roundtrip.fast_rmeta_mismatch, Some(true));
     }
 }

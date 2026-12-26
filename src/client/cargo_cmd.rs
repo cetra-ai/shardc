@@ -2823,6 +2823,8 @@ pub async fn run_cargo(
     let mut dtlto_summary: Option<crate::client::trace::DtltoTelemetry> = None;
     let mut speculative_mismatch_retry_needed = false;
     let mut fast_rmeta_mismatch_retry_needed = false;
+    let mut fast_rmeta_hits = 0u32;
+    let mut fast_rmeta_mismatches = 0u32;
     if let (Some(dc), Some(build_id), Some(started)) =
         (daemon.as_ref(), active_build_id, build_started)
     {
@@ -2840,6 +2842,8 @@ pub async fn run_cargo(
         dtlto_summary = finish_outcome.dtlto_summary;
         speculative_mismatch_retry_needed = finish_outcome.speculative_mismatch_retry_needed;
         fast_rmeta_mismatch_retry_needed = finish_outcome.fast_rmeta_mismatch_retry_needed;
+        fast_rmeta_hits = finish_outcome.fast_rmeta_hits;
+        fast_rmeta_mismatches = finish_outcome.fast_rmeta_mismatches;
     }
     drop(build_lease);
 
@@ -2902,6 +2906,9 @@ pub async fn run_cargo(
         .and_then(Result::ok)
         .unwrap_or_default();
         dtlto_summary = retry_finish_outcome.dtlto_summary;
+        fast_rmeta_hits = fast_rmeta_hits.saturating_add(retry_finish_outcome.fast_rmeta_hits);
+        fast_rmeta_mismatches =
+            fast_rmeta_mismatches.saturating_add(retry_finish_outcome.fast_rmeta_mismatches);
         drop(retry_lease);
     }
 
@@ -2914,6 +2921,13 @@ pub async fn run_cargo(
         && let Some(line) = format_dtlto_summary_line(summary)
     {
         eprintln!("{line}");
+    }
+    if (std::io::stderr().is_terminal() || force_summary)
+        && (fast_rmeta_hits > 0 || fast_rmeta_mismatches > 0)
+    {
+        eprintln!(
+            "shardc: fast-rmeta: {fast_rmeta_hits} crates accelerated ({fast_rmeta_mismatches} mismatches)"
+        );
     }
     if thin_target_enabled
         && (std::io::stderr().is_terminal() || force_summary)

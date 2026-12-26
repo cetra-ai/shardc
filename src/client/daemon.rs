@@ -1209,6 +1209,8 @@ pub enum DaemonResponse {
         json_artifact_line: Vec<u8>,
         #[serde(default)]
         is_stub: bool,
+        #[serde(default)]
+        is_speculative_fast_rmeta: bool,
     },
     ExecuteRemoteSpillover,
     ExecuteRemoteEstimate {
@@ -1428,6 +1430,10 @@ pub enum DaemonResponse {
         speculative_mismatch_retry_needed: bool,
         #[serde(default)]
         fast_rmeta_mismatch_retry_needed: bool,
+        #[serde(default)]
+        fast_rmeta_hits: u32,
+        #[serde(default)]
+        fast_rmeta_mismatches: u32,
     },
     Ack,
     Info(DaemonInfo),
@@ -1440,6 +1446,8 @@ pub struct FinishBuildOutcome {
     pub dtlto_summary: Option<DtltoTelemetry>,
     pub speculative_mismatch_retry_needed: bool,
     pub fast_rmeta_mismatch_retry_needed: bool,
+    pub fast_rmeta_hits: u32,
+    pub fast_rmeta_mismatches: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -1605,6 +1613,7 @@ pub struct PipelinedMetadataDelivery {
     pub is_stub: bool,
     pub data: Vec<u8>,
     pub json_artifact_line: Vec<u8>,
+    pub is_speculative_fast_rmeta: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -4529,6 +4538,7 @@ struct DaemonState {
     missing_stubs_builds: std::sync::Mutex<HashMap<String, (Instant, u32)>>,
     swept_target_epochs: std::sync::Mutex<HashMap<(String, PathBuf), (String, u64)>>,
     fast_rmeta_mismatch_retry_builds: std::sync::Mutex<HashSet<String>>,
+    fast_rmeta_build_stats: std::sync::Mutex<HashMap<String, (Instant, u32, u32)>>,
     pub(crate) speculative_bs:
         Arc<crate::client::build_script_speculative::SpeculativeBuildScriptManager>,
 }
@@ -4979,6 +4989,58 @@ impl DaemonState {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         missing_guard.retain(|_, (started, _)| started.elapsed() < max_age);
+        let mut fast_rmeta_guard = self
+            .fast_rmeta_build_stats
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        fast_rmeta_guard.retain(|_, (started, _, _)| started.elapsed() < max_age);
+    }
+
+    fn record_fast_rmeta_hit(&self, build_id: &str) {
+        let trimmed = build_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .fast_rmeta_build_stats
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let entry = guard
+            .entry(trimmed.to_string())
+            .or_insert_with(|| (Instant::now(), 0, 0));
+        entry.0 = Instant::now();
+        entry.1 = entry.1.saturating_add(1);
+    }
+
+    fn record_fast_rmeta_mismatch(&self, build_id: &str) {
+        let trimmed = build_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .fast_rmeta_build_stats
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let entry = guard
+            .entry(trimmed.to_string())
+            .or_insert_with(|| (Instant::now(), 0, 0));
+        entry.0 = Instant::now();
+        entry.2 = entry.2.saturating_add(1);
+    }
+
+    fn take_fast_rmeta_stats(&self, build_id: &str) -> (u32, u32) {
+        let trimmed = build_id.trim();
+        if trimmed.is_empty() {
+            return (0, 0);
+        }
+        let mut guard = self
+            .fast_rmeta_build_stats
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        guard
+            .remove(trimmed)
+            .map(|(_, hits, mismatches)| (hits, mismatches))
+            .unwrap_or((0, 0))
     }
 
     fn mark_fast_rmeta_mismatch_retry(&self, build_id: &str) {
@@ -4986,11 +5048,14 @@ impl DaemonState {
         if trimmed.is_empty() {
             return;
         }
-        let mut guard = self
-            .fast_rmeta_mismatch_retry_builds
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        guard.insert(trimmed.to_string());
+        {
+            let mut guard = self
+                .fast_rmeta_mismatch_retry_builds
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            guard.insert(trimmed.to_string());
+        }
+        self.record_fast_rmeta_mismatch(trimmed);
     }
 
     fn take_fast_rmeta_mismatch_retry(&self, build_id: &str) -> bool {
@@ -7228,6 +7293,7 @@ pub async fn run_daemon_with_shutdown(
         missing_stubs_builds: std::sync::Mutex::new(HashMap::new()),
         swept_target_epochs: std::sync::Mutex::new(HashMap::new()),
             fast_rmeta_mismatch_retry_builds: std::sync::Mutex::new(HashSet::new()),
+            fast_rmeta_build_stats: std::sync::Mutex::new(HashMap::new()),
         speculative_bs: Arc::new(
             crate::client::build_script_speculative::SpeculativeBuildScriptManager::new(),
         ),
@@ -7790,12 +7856,18 @@ async fn handle_connection_with_guard(
                     res = &mut pipeline_fut => break SelectOutcome::Finished(Box::new(res)),
                     msg = event_rx.recv(), if !event_closed => match msg {
                         Some(ExecuteRemoteStreamEvent::PipelinedMetadata(pm)) => {
+                            if pm.is_speculative_fast_rmeta
+                                && let Some(bid) = build_id.as_deref()
+                            {
+                                state.record_fast_rmeta_hit(bid);
+                            }
                             let resp = DaemonResponse::ExecuteRemotePipelinedMetadata {
                                 rel_path: pm.rel_path,
                                 digest: pm.digest.clone(),
                                 size_bytes: pm.size_bytes,
                                 json_artifact_line: pm.json_artifact_line,
                                 is_stub: pm.is_stub,
+                                is_speculative_fast_rmeta: pm.is_speculative_fast_rmeta,
                             };
                             if write_json_frame(&mut write_half, &resp).await.is_err() {
                                 return Ok(());
@@ -9097,6 +9169,7 @@ async fn handle_connection_with_guard(
                 state.speculative_bs.take_mismatch_retry_needed(&build_id);
             let fast_rmeta_mismatch_retry_needed =
                 state.take_fast_rmeta_mismatch_retry(&build_id);
+            let (fast_rmeta_hits, fast_rmeta_mismatches) = state.take_fast_rmeta_stats(&build_id);
             {
                 let mut reg = state
                     .registered_builds
@@ -9141,11 +9214,15 @@ async fn handle_connection_with_guard(
             let resp = if dtlto_summary.is_some()
                 || speculative_mismatch_retry_needed
                 || fast_rmeta_mismatch_retry_needed
+                || fast_rmeta_hits > 0
+                || fast_rmeta_mismatches > 0
             {
                 DaemonResponse::BuildFinished {
                     dtlto_summary,
                     speculative_mismatch_retry_needed,
                     fast_rmeta_mismatch_retry_needed,
+                    fast_rmeta_hits,
+                    fast_rmeta_mismatches,
                 }
             } else {
                 DaemonResponse::Ack
@@ -9939,6 +10016,7 @@ async fn handle_connection_with_guard(
             {
                 state.speculative_bs.cancel_build(&build_id);
                 let _ = state.take_fast_rmeta_mismatch_retry(&build_id);
+                let _ = state.take_fast_rmeta_stats(&build_id);
                 return Ok(());
             }
             let mut shutdown_rx = state.rpc_shutdown_tx.subscribe();
@@ -9946,10 +10024,12 @@ async fn handle_connection_with_guard(
                 _ = wait_for_uds_eof(&mut read_half) => {
                     state.speculative_bs.cancel_build(&build_id);
                     let _ = state.take_fast_rmeta_mismatch_retry(&build_id);
+                    let _ = state.take_fast_rmeta_stats(&build_id);
                 }
                 _ = shutdown_rx.wait_for(|&v| v) => {
                     state.speculative_bs.cancel_build(&build_id);
                     let _ = state.take_fast_rmeta_mismatch_retry(&build_id);
+                    let _ = state.take_fast_rmeta_stats(&build_id);
                 }
             }
         }
@@ -15045,6 +15125,7 @@ async fn execute_remote_pipeline_with_delta(
                                         is_stub: true,
                                         data: Vec::new(),
                                         json_artifact_line: pm.json_artifact_line,
+                                        is_speculative_fast_rmeta: pm.is_speculative_fast_rmeta,
                                     },
                                 ))
                                 .await;
@@ -15108,6 +15189,7 @@ async fn execute_remote_pipeline_with_delta(
                                         is_stub: false,
                                         data,
                                         json_artifact_line: pm.json_artifact_line,
+                                        is_speculative_fast_rmeta: pm.is_speculative_fast_rmeta,
                                     },
                                 ))
                                 .await;
@@ -20511,6 +20593,7 @@ impl DaemonClient {
                     size_bytes,
                     json_artifact_line,
                     is_stub,
+                    is_speculative_fast_rmeta,
                 } => {
                     if is_stub {
                         if let Some(ref tx) = on_event {
@@ -20523,6 +20606,7 @@ impl DaemonClient {
                                         is_stub: true,
                                         data: Vec::new(),
                                         json_artifact_line,
+                                        is_speculative_fast_rmeta,
                                     },
                                 ))
                                 .await;
@@ -20542,6 +20626,7 @@ impl DaemonClient {
                                         is_stub: false,
                                         data,
                                         json_artifact_line,
+                                        is_speculative_fast_rmeta,
                                     },
                                 ))
                                 .await;
@@ -21946,10 +22031,14 @@ impl DaemonClient {
                 dtlto_summary,
                 speculative_mismatch_retry_needed,
                 fast_rmeta_mismatch_retry_needed,
+                fast_rmeta_hits,
+                fast_rmeta_mismatches,
             } => Ok(FinishBuildOutcome {
                 dtlto_summary,
                 speculative_mismatch_retry_needed,
                 fast_rmeta_mismatch_retry_needed,
+                fast_rmeta_hits,
+                fast_rmeta_mismatches,
             }),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
@@ -23692,6 +23781,7 @@ esac
             missing_stubs_builds: std::sync::Mutex::new(HashMap::new()),
             swept_target_epochs: std::sync::Mutex::new(HashMap::new()),
             fast_rmeta_mismatch_retry_builds: std::sync::Mutex::new(HashSet::new()),
+            fast_rmeta_build_stats: std::sync::Mutex::new(HashMap::new()),
             speculative_bs: Arc::new(
                 crate::client::build_script_speculative::SpeculativeBuildScriptManager::new(),
             ),
@@ -23847,6 +23937,7 @@ esac
             missing_stubs_builds: std::sync::Mutex::new(HashMap::new()),
             swept_target_epochs: std::sync::Mutex::new(HashMap::new()),
             fast_rmeta_mismatch_retry_builds: std::sync::Mutex::new(HashSet::new()),
+            fast_rmeta_build_stats: std::sync::Mutex::new(HashMap::new()),
             speculative_bs: Arc::new(
                 crate::client::build_script_speculative::SpeculativeBuildScriptManager::new(),
             ),
@@ -24076,6 +24167,7 @@ esac
             missing_stubs_builds: std::sync::Mutex::new(HashMap::new()),
             swept_target_epochs: std::sync::Mutex::new(HashMap::new()),
             fast_rmeta_mismatch_retry_builds: std::sync::Mutex::new(HashSet::new()),
+            fast_rmeta_build_stats: std::sync::Mutex::new(HashMap::new()),
             speculative_bs: Arc::new(
                 crate::client::build_script_speculative::SpeculativeBuildScriptManager::new(),
             ),
@@ -25269,6 +25361,7 @@ esac
             missing_stubs_builds: std::sync::Mutex::new(HashMap::new()),
             swept_target_epochs: std::sync::Mutex::new(HashMap::new()),
             fast_rmeta_mismatch_retry_builds: std::sync::Mutex::new(HashSet::new()),
+            fast_rmeta_build_stats: std::sync::Mutex::new(HashMap::new()),
             speculative_bs: Arc::new(
                 crate::client::build_script_speculative::SpeculativeBuildScriptManager::new(),
             ),
@@ -44840,6 +44933,7 @@ esac
                 missing_stubs_builds: std::sync::Mutex::new(HashMap::new()),
                 swept_target_epochs: std::sync::Mutex::new(HashMap::new()),
             fast_rmeta_mismatch_retry_builds: std::sync::Mutex::new(HashSet::new()),
+            fast_rmeta_build_stats: std::sync::Mutex::new(HashMap::new()),
                 speculative_bs: Arc::new(
                     crate::client::build_script_speculative::SpeculativeBuildScriptManager::new(),
                 ),
@@ -51456,6 +51550,7 @@ esac
             missing_stubs_builds: std::sync::Mutex::new(HashMap::new()),
             swept_target_epochs: std::sync::Mutex::new(HashMap::new()),
             fast_rmeta_mismatch_retry_builds: std::sync::Mutex::new(HashSet::new()),
+            fast_rmeta_build_stats: std::sync::Mutex::new(HashMap::new()),
             speculative_bs: Arc::new(
                 crate::client::build_script_speculative::SpeculativeBuildScriptManager::new(),
             ),
@@ -51774,6 +51869,7 @@ esac
                 missing_stubs_builds: std::sync::Mutex::new(HashMap::new()),
                 swept_target_epochs: std::sync::Mutex::new(HashMap::new()),
             fast_rmeta_mismatch_retry_builds: std::sync::Mutex::new(HashSet::new()),
+            fast_rmeta_build_stats: std::sync::Mutex::new(HashMap::new()),
                 speculative_bs: Arc::new(
                     crate::client::build_script_speculative::SpeculativeBuildScriptManager::new(),
                 ),
@@ -52200,6 +52296,7 @@ esac
                 missing_stubs_builds: std::sync::Mutex::new(HashMap::new()),
                 swept_target_epochs: std::sync::Mutex::new(HashMap::new()),
             fast_rmeta_mismatch_retry_builds: std::sync::Mutex::new(HashSet::new()),
+            fast_rmeta_build_stats: std::sync::Mutex::new(HashMap::new()),
                 speculative_bs: Arc::new(
                     crate::client::build_script_speculative::SpeculativeBuildScriptManager::new(),
                 ),
@@ -52833,6 +52930,7 @@ esac
                 missing_stubs_builds: std::sync::Mutex::new(HashMap::new()),
                 swept_target_epochs: std::sync::Mutex::new(HashMap::new()),
             fast_rmeta_mismatch_retry_builds: std::sync::Mutex::new(HashSet::new()),
+            fast_rmeta_build_stats: std::sync::Mutex::new(HashMap::new()),
                 speculative_bs: Arc::new(
                     crate::client::build_script_speculative::SpeculativeBuildScriptManager::new(),
                 ),
@@ -53290,6 +53388,7 @@ esac
             missing_stubs_builds: std::sync::Mutex::new(HashMap::new()),
             swept_target_epochs: std::sync::Mutex::new(HashMap::new()),
             fast_rmeta_mismatch_retry_builds: std::sync::Mutex::new(HashSet::new()),
+            fast_rmeta_build_stats: std::sync::Mutex::new(HashMap::new()),
             speculative_bs: Arc::new(
                 crate::client::build_script_speculative::SpeculativeBuildScriptManager::new(),
             ),
@@ -57110,6 +57209,72 @@ esac
         state.reap_stale_registered_builds(Duration::ZERO);
         let out_stale = client.finish_build(bld_stale, 1, 50).await.unwrap();
         assert!(!out_stale.fast_rmeta_mismatch_retry_needed);
+
+        uds_task.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn finish_build_reports_fast_rmeta_hit_and_mismatch_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, client, uds_task) = spawn_sweep_test_daemon(dir.path()).await;
+
+        // 1. Hits only -> BuildFinished returns fast_rmeta_hits > 0, fast_rmeta_mismatches == 0,
+        //    and takes/clears the entry on finish_build.
+        let bld_hits = "bld-fast-rmeta-hits".to_string();
+        state.record_fast_rmeta_hit(&bld_hits);
+        state.record_fast_rmeta_hit(&bld_hits);
+        let out_hits = client.finish_build(bld_hits.clone(), 0, 50).await.unwrap();
+        assert_eq!(out_hits.fast_rmeta_hits, 2);
+        assert_eq!(out_hits.fast_rmeta_mismatches, 0);
+        assert!(!out_hits.fast_rmeta_mismatch_retry_needed);
+
+        let out_hits_second = client.finish_build(bld_hits, 0, 50).await.unwrap();
+        assert_eq!(out_hits_second.fast_rmeta_hits, 0);
+        assert_eq!(out_hits_second.fast_rmeta_mismatches, 0);
+
+        // 2. Hits + mismatches (via mark_fast_rmeta_mismatch_retry) accumulate independently.
+        let bld_mixed = "bld-fast-rmeta-mixed".to_string();
+        state.record_fast_rmeta_hit(&bld_mixed);
+        state.record_fast_rmeta_hit(&bld_mixed);
+        state.record_fast_rmeta_hit(&bld_mixed);
+        client
+            .mark_fast_rmeta_mismatch_retry(bld_mixed.clone())
+            .await
+            .unwrap();
+        let out_mixed = client.finish_build(bld_mixed, 1, 100).await.unwrap();
+        assert_eq!(out_mixed.fast_rmeta_hits, 3);
+        assert_eq!(out_mixed.fast_rmeta_mismatches, 1);
+        assert!(out_mixed.fast_rmeta_mismatch_retry_needed);
+
+        // 3. Stale build reaping clears fast_rmeta_build_stats.
+        let bld_stale = "bld-fast-rmeta-stale".to_string();
+        state.record_fast_rmeta_hit(&bld_stale);
+        state.reap_stale_registered_builds(Duration::ZERO);
+        let out_stale = client.finish_build(bld_stale, 0, 50).await.unwrap();
+        assert_eq!(out_stale.fast_rmeta_hits, 0);
+        assert_eq!(out_stale.fast_rmeta_mismatches, 0);
+
+        // 4. Dropping HoldBuildLease cleans up fast_rmeta_build_stats.
+        let bld_lease = "bld-fast-rmeta-lease".to_string();
+        let lease = client.hold_build_lease(bld_lease.clone()).await.unwrap();
+        state.record_fast_rmeta_hit(&bld_lease);
+        drop(lease);
+        for _ in 0..50 {
+            if state
+                .fast_rmeta_build_stats
+                .lock()
+                .unwrap()
+                .get(&bld_lease)
+                .is_none()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let out_lease = client.finish_build(bld_lease, 0, 50).await.unwrap();
+        assert_eq!(out_lease.fast_rmeta_hits, 0);
+        assert_eq!(out_lease.fast_rmeta_mismatches, 0);
 
         uds_task.abort();
     }
