@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -1809,6 +1810,7 @@ pub fn classify_driver_args_for_host_with_sysroot(
     let mut native_search_dirs: Vec<SearchDir> = Vec::new();
     let mut cli_native_libs: Vec<NativeLibSpec> = Vec::new();
     let mut external_native_search_dirs: Vec<PathBuf> = Vec::new();
+    let mut verified_external_native_only_dirs: HashSet<PathBuf> = HashSet::new();
     let mut external_framework_search_dirs: Vec<PathBuf> = Vec::new();
     let mut has_external_native_search_dir = false;
     let mut has_external_dylib_lib = false;
@@ -2338,7 +2340,10 @@ pub fn classify_driver_args_for_host_with_sysroot(
                         normalized_args.push("-L".to_string());
                         linker_only_indices.push(normalized_args.len());
                         normalized_args.push(format!("native={CANONICAL_PREFIX}/native/{nat_idx}"));
-                    } else if is_external_native_only_search_dir(&dir_abs) {
+                    } else if verified_external_native_only_dirs.contains(&dir_abs)
+                        || is_external_native_only_search_dir(&dir_abs)
+                    {
+                        verified_external_native_only_dirs.insert(dir_abs.clone());
                         if !external_native_search_dirs.contains(&dir_abs) {
                             external_native_search_dirs.push(dir_abs);
                         }
@@ -7390,6 +7395,76 @@ mod tests {
                     panic!("expected LocalOnly for external -L dir with {artifact}, got {other:?}")
                 }
             }
+        }
+    }
+
+    #[test]
+    fn duplicate_bare_external_native_only_search_dir_classified_remote() {
+        let proj_dir = TempDir::new().unwrap();
+        let cwd = proj_dir.path();
+        let target_dir = cwd.join("target");
+        let ext_temp = TempDir::new().unwrap();
+        let ext_dir = ext_temp.path();
+        fs::write(ext_dir.join("libz.so"), b"").unwrap();
+
+        let ext_dir_str = ext_dir.to_str().unwrap();
+        let ext_dir_norm = lexical_normalize(ext_dir);
+
+        let args = s(&[
+            "--crate-name",
+            "my_lib",
+            "--crate-type",
+            "lib",
+            "-L",
+            ext_dir_str,
+            "-L",
+            ext_dir_str,
+            "src/lib.rs",
+        ]);
+        match classify_rustc_args(&args, cwd, Some(cwd), None, Some(&target_dir), &[]) {
+            Classification::RemoteEligible(remote) => {
+                assert_eq!(remote.external_native_search_dirs, vec![ext_dir_norm]);
+                assert!(
+                    !remote
+                        .normalized_args
+                        .iter()
+                        .any(|a| a.contains(ext_dir_str))
+                );
+            }
+            other => panic!("expected RemoteEligible for duplicate native-only -L dir, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn native_then_bare_external_dir_with_rlib_still_local_only() {
+        let proj_dir = TempDir::new().unwrap();
+        let cwd = proj_dir.path();
+        let target_dir = cwd.join("target");
+        let ext_temp = TempDir::new().unwrap();
+        let ext_dir = ext_temp.path();
+        fs::write(ext_dir.join("libfoo-0123456789abcdef.rlib"), b"").unwrap();
+
+        let ext_dir_str = ext_dir.to_str().unwrap();
+        let native_flag = format!("native={ext_dir_str}");
+
+        let args = s(&[
+            "--crate-name",
+            "my_lib",
+            "--crate-type",
+            "lib",
+            "-L",
+            &native_flag,
+            "-L",
+            ext_dir_str,
+            "src/lib.rs",
+        ]);
+        match classify_rustc_args(&args, cwd, Some(cwd), None, Some(&target_dir), &[]) {
+            Classification::LocalOnly { reason, .. } => {
+                assert_eq!(reason, "external -L dir");
+            }
+            other => panic!(
+                "expected LocalOnly when -L native=<dir_with_rlib> is followed by bare -L <dir_with_rlib>, got {other:?}"
+            ),
         }
     }
 
