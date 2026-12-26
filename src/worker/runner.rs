@@ -12658,6 +12658,20 @@ async fn run_assigned_job(
         &req.rustc_commit_hash,
         &tc_host_triple,
     );
+    tracing::debug!(
+        job_id = %job_id,
+        selected = selected_fast_rmeta.is_some(),
+        is_linux_ns,
+        disable_fast_rmeta = req.disable_fast_rmeta,
+        can_pipeline_rmeta,
+        disable_pipelining,
+        is_sharded,
+        source_bytes = req.source_bytes,
+        min_source_bytes = fast_rmeta_min_source_bytes,
+        commit = %req.rustc_commit_hash,
+        host = %tc_host_triple,
+        "fast-rmeta eligibility check"
+    );
     let (fast_rmeta_cfg, phase_b_done_rx) = if let Some(bundle) = selected_fast_rmeta {
         let (phase_b_done_tx, phase_b_done_rx) = oneshot::channel::<()>();
         (
