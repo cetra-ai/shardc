@@ -881,6 +881,17 @@ impl DagStore {
         {
             return Ok(Some(cached));
         }
+        self.load_uncached(output_digest)
+    }
+
+    /// Reads `<output_digest>.json` directly from disk, bypassing `DagReadCache`,
+    /// and refreshes `cache.deps` if present.
+    ///
+    /// Needed because a deterministic `.rmeta` (or `.rlib`) digest can be produced
+    /// across builds whose upstream proc-macro `.so` or dependency digests differ
+    /// (e.g. `SHARDC_NO_CACHE=1` Run 1A followed by cloud-AC-hit Run 1D in the same
+    /// daemon), making `DagReadCache.deps` stale until refreshed.
+    pub fn load_uncached(&self, output_digest: &str) -> anyhow::Result<Option<Vec<DepEntry>>> {
         let path = self.entry_path(output_digest)?;
         match fs::read(&path) {
             Ok(bytes) => {
@@ -1524,180 +1535,61 @@ impl DagStore {
         let mut seen_edges: HashSet<(String, String, ArtifactKind)> = HashSet::new();
 
         while let Some(digest) = queue.pop_front() {
-            let entries = self.load(&digest).ok()??;
-            for entry in entries {
-                if !is_valid_dep_filename(&entry.filename) {
-                    return None;
-                }
-                if !seen_edges.insert((
-                    entry.digest.clone(),
-                    entry.filename.clone(),
-                    entry.artifact_kind,
-                )) {
-                    continue;
-                }
-
-                if prefer_rmeta {
-                    if entry.artifact_kind == ArtifactKind::Rlib
-                        && let Some(pair) = self.valid_rmeta_pair_for_rlib(&entry.digest)
-                        && let Some((dir_idx, matched_path, info)) = find_matching_dep_in_dirs_sync(
-                            &mut info_memo,
-                            &mut dir_lookup,
-                            &pair.filename,
-                            &pair.digest,
-                            &inspect_file,
-                        )
-                    {
-                        record_hydrate_stub_size(&mut hydrate_stub_sizes, &info);
-                        accum.push(
-                            self,
-                            matched_path,
-                            format!("deps/{dir_idx}/{}", pair.filename),
-                            &info,
-                            ArtifactKind::Rmeta,
-                        );
-                        if visited_digests.insert(pair.digest.clone()) {
-                            queue.push_back(pair.digest);
-                        }
+            let mut entries = self.load(&digest).ok()??;
+            let mut refreshed_entries = false;
+            'retry_digest: loop {
+                let mut need_refresh = false;
+                for entry in &entries {
+                    if !is_valid_dep_filename(&entry.filename) {
+                        return None;
+                    }
+                    let edge_key = (
+                        entry.digest.clone(),
+                        entry.filename.clone(),
+                        entry.artifact_kind,
+                    );
+                    if seen_edges.contains(&edge_key) {
                         continue;
                     }
 
-                    let (dir_idx, matched_path, info) = find_matching_dep_in_dirs_sync(
-                        &mut info_memo,
-                        &mut dir_lookup,
-                        &entry.filename,
-                        &entry.digest,
-                        &inspect_file,
-                    )?;
-                    record_hydrate_stub_size(&mut hydrate_stub_sizes, &info);
-                    accum.push(
-                        self,
-                        matched_path,
-                        format!("deps/{dir_idx}/{}", entry.filename),
-                        &info,
-                        entry.artifact_kind,
-                    );
-                    if visited_digests.insert(entry.digest.clone()) {
-                        queue.push_back(entry.digest);
-                    }
-                    continue;
-                }
-
-                match entry.artifact_kind {
-                    ArtifactKind::Rmeta => {
-                        let mut rlib_pair = self.load_rlib_pair(&entry.digest).ok().flatten()?;
-                        let (dir_idx, rlib_path, rlib_info) = find_matching_dep_in_dirs_sync(
-                            &mut info_memo,
-                            &mut dir_lookup,
-                            &rlib_pair.filename,
-                            &rlib_pair.digest,
-                            &inspect_file,
-                        )
-                        .or_else(|| {
-                            let refreshed =
-                                self.load_rlib_pair_uncached(&entry.digest).ok().flatten()?;
-                            if refreshed == rlib_pair {
-                                return None;
-                            }
-                            rlib_pair = refreshed;
-                            find_matching_dep_in_dirs_sync(
-                                &mut info_memo,
-                                &mut dir_lookup,
-                                &rlib_pair.filename,
-                                &rlib_pair.digest,
-                                &inspect_file,
-                            )
-                        })?;
-                        record_hydrate_stub_size(&mut hydrate_stub_sizes, &rlib_info);
-                        accum.push(
-                            self,
-                            rlib_path.clone(),
-                            format!("deps/{dir_idx}/{}", rlib_pair.filename),
-                            &rlib_info,
-                            ArtifactKind::Rlib,
-                        );
-
-                        if let Some(dir_path) = rlib_path.parent() {
-                            let companion_path = dir_path.join(&entry.filename);
-                            if let Some(companion_info) = Self::inspect_dep_file_memo(
-                                &mut info_memo,
-                                &companion_path,
-                                &inspect_file,
-                            ) && companion_info.digest == entry.digest
-                            {
-                                record_hydrate_stub_size(&mut hydrate_stub_sizes, &companion_info);
-                                accum.push(
-                                    self,
-                                    companion_path,
-                                    format!("deps/{dir_idx}/{}", entry.filename),
-                                    &companion_info,
-                                    ArtifactKind::Rmeta,
-                                );
-                            }
-                        }
-
-                        let next_digest = if self.load(&rlib_pair.digest).ok().flatten().is_some() {
-                            rlib_pair.digest
-                        } else {
-                            entry.digest
-                        };
-                        if visited_digests.insert(next_digest.clone()) {
-                            queue.push_back(next_digest);
-                        }
-                    }
-                    ArtifactKind::Rlib => {
-                        let (dir_idx, matched_path, info) = find_matching_dep_in_dirs_sync(
-                            &mut info_memo,
-                            &mut dir_lookup,
-                            &entry.filename,
-                            &entry.digest,
-                            &inspect_file,
-                        )?;
-                        record_hydrate_stub_size(&mut hydrate_stub_sizes, &info);
-                        accum.push(
-                            self,
-                            matched_path.clone(),
-                            format!("deps/{dir_idx}/{}", entry.filename),
-                            &info,
-                            ArtifactKind::Rlib,
-                        );
-
-                        if let Some(rmeta_pair) = self.load_rmeta_pair(&entry.digest).ok().flatten()
-                            && let Some(dir_path) = matched_path.parent()
+                    if prefer_rmeta {
+                        if entry.artifact_kind == ArtifactKind::Rlib
+                            && let Some(pair) = self.valid_rmeta_pair_for_rlib(&entry.digest)
+                            && let Some((dir_idx, matched_path, info)) =
+                                find_matching_dep_in_dirs_sync(
+                                    &mut info_memo,
+                                    &mut dir_lookup,
+                                    &pair.filename,
+                                    &pair.digest,
+                                    &inspect_file,
+                                )
                         {
-                            let companion_path = dir_path.join(&rmeta_pair.filename);
-                            if let Some(rmeta_info) = Self::inspect_dep_file_memo(
-                                &mut info_memo,
-                                &companion_path,
-                                &inspect_file,
-                            ) && rmeta_info.digest == rmeta_pair.digest
-                            {
-                                record_hydrate_stub_size(&mut hydrate_stub_sizes, &rmeta_info);
-                                accum.push(
-                                    self,
-                                    companion_path,
-                                    format!("deps/{dir_idx}/{}", rmeta_pair.filename),
-                                    &rmeta_info,
-                                    ArtifactKind::Rmeta,
-                                );
+                            seen_edges.insert(edge_key);
+                            record_hydrate_stub_size(&mut hydrate_stub_sizes, &info);
+                            accum.push(
+                                self,
+                                matched_path,
+                                format!("deps/{dir_idx}/{}", pair.filename),
+                                &info,
+                                ArtifactKind::Rmeta,
+                            );
+                            if visited_digests.insert(pair.digest.clone()) {
+                                queue.push_back(pair.digest);
                             }
+                            continue;
                         }
 
-                        if visited_digests.insert(entry.digest.clone()) {
-                            queue.push_back(entry.digest);
-                        }
-                    }
-                    ArtifactKind::So
-                    | ArtifactKind::Dylib
-                    | ArtifactKind::Dll
-                    | ArtifactKind::Other => {
-                        let (dir_idx, matched_path, info) = find_matching_dep_in_dirs_sync(
+                        let Some((dir_idx, matched_path, info)) = find_matching_dep_in_dirs_sync(
                             &mut info_memo,
                             &mut dir_lookup,
                             &entry.filename,
                             &entry.digest,
                             &inspect_file,
-                        )?;
+                        ) else {
+                            need_refresh = true;
+                            break;
+                        };
+                        seen_edges.insert(edge_key);
                         record_hydrate_stub_size(&mut hydrate_stub_sizes, &info);
                         accum.push(
                             self,
@@ -1707,10 +1599,177 @@ impl DagStore {
                             entry.artifact_kind,
                         );
                         if visited_digests.insert(entry.digest.clone()) {
-                            queue.push_back(entry.digest);
+                            queue.push_back(entry.digest.clone());
+                        }
+                        continue;
+                    }
+
+                    match entry.artifact_kind {
+                        ArtifactKind::Rmeta => {
+                            let Some(mut rlib_pair) = self.load_rlib_pair(&entry.digest).ok().flatten() else {
+                                need_refresh = true;
+                                break;
+                            };
+                            let Some((dir_idx, rlib_path, rlib_info)) = find_matching_dep_in_dirs_sync(
+                                &mut info_memo,
+                                &mut dir_lookup,
+                                &rlib_pair.filename,
+                                &rlib_pair.digest,
+                                &inspect_file,
+                            )
+                            .or_else(|| {
+                                let refreshed =
+                                    self.load_rlib_pair_uncached(&entry.digest).ok().flatten()?;
+                                if refreshed == rlib_pair {
+                                    return None;
+                                }
+                                rlib_pair = refreshed;
+                                find_matching_dep_in_dirs_sync(
+                                    &mut info_memo,
+                                    &mut dir_lookup,
+                                    &rlib_pair.filename,
+                                    &rlib_pair.digest,
+                                    &inspect_file,
+                                )
+                            }) else {
+                                need_refresh = true;
+                                break;
+                            };
+                            seen_edges.insert(edge_key);
+                            record_hydrate_stub_size(&mut hydrate_stub_sizes, &rlib_info);
+                            accum.push(
+                                self,
+                                rlib_path.clone(),
+                                format!("deps/{dir_idx}/{}", rlib_pair.filename),
+                                &rlib_info,
+                                ArtifactKind::Rlib,
+                            );
+
+                            if let Some(dir_path) = rlib_path.parent() {
+                                let companion_path = dir_path.join(&entry.filename);
+                                if let Some(companion_info) = Self::inspect_dep_file_memo(
+                                    &mut info_memo,
+                                    &companion_path,
+                                    &inspect_file,
+                                ) && companion_info.digest == entry.digest
+                                {
+                                    record_hydrate_stub_size(
+                                        &mut hydrate_stub_sizes,
+                                        &companion_info,
+                                    );
+                                    accum.push(
+                                        self,
+                                        companion_path,
+                                        format!("deps/{dir_idx}/{}", entry.filename),
+                                        &companion_info,
+                                        ArtifactKind::Rmeta,
+                                    );
+                                }
+                            }
+
+                            let next_digest =
+                                if self.load(&rlib_pair.digest).ok().flatten().is_some() {
+                                    rlib_pair.digest
+                                } else {
+                                    entry.digest.clone()
+                                };
+                            if visited_digests.insert(next_digest.clone()) {
+                                queue.push_back(next_digest);
+                            }
+                        }
+                        ArtifactKind::Rlib => {
+                            let Some((dir_idx, matched_path, info)) =
+                                find_matching_dep_in_dirs_sync(
+                                    &mut info_memo,
+                                    &mut dir_lookup,
+                                    &entry.filename,
+                                    &entry.digest,
+                                    &inspect_file,
+                                )
+                            else {
+                                need_refresh = true;
+                                break;
+                            };
+                            seen_edges.insert(edge_key);
+                            record_hydrate_stub_size(&mut hydrate_stub_sizes, &info);
+                            accum.push(
+                                self,
+                                matched_path.clone(),
+                                format!("deps/{dir_idx}/{}", entry.filename),
+                                &info,
+                                ArtifactKind::Rlib,
+                            );
+
+                            if let Some(rmeta_pair) =
+                                self.load_rmeta_pair(&entry.digest).ok().flatten()
+                                && let Some(dir_path) = matched_path.parent()
+                            {
+                                let companion_path = dir_path.join(&rmeta_pair.filename);
+                                if let Some(rmeta_info) = Self::inspect_dep_file_memo(
+                                    &mut info_memo,
+                                    &companion_path,
+                                    &inspect_file,
+                                ) && rmeta_info.digest == rmeta_pair.digest
+                                {
+                                    record_hydrate_stub_size(&mut hydrate_stub_sizes, &rmeta_info);
+                                    accum.push(
+                                        self,
+                                        companion_path,
+                                        format!("deps/{dir_idx}/{}", rmeta_pair.filename),
+                                        &rmeta_info,
+                                        ArtifactKind::Rmeta,
+                                    );
+                                }
+                            }
+
+                            if visited_digests.insert(entry.digest.clone()) {
+                                queue.push_back(entry.digest.clone());
+                            }
+                        }
+                        ArtifactKind::So
+                        | ArtifactKind::Dylib
+                        | ArtifactKind::Dll
+                        | ArtifactKind::Other => {
+                            let Some((dir_idx, matched_path, info)) =
+                                find_matching_dep_in_dirs_sync(
+                                    &mut info_memo,
+                                    &mut dir_lookup,
+                                    &entry.filename,
+                                    &entry.digest,
+                                    &inspect_file,
+                                )
+                            else {
+                                need_refresh = true;
+                                break;
+                            };
+                            seen_edges.insert(edge_key);
+                            record_hydrate_stub_size(&mut hydrate_stub_sizes, &info);
+                            accum.push(
+                                self,
+                                matched_path,
+                                format!("deps/{dir_idx}/{}", entry.filename),
+                                &info,
+                                entry.artifact_kind,
+                            );
+                            if visited_digests.insert(entry.digest.clone()) {
+                                queue.push_back(entry.digest.clone());
+                            }
                         }
                     }
                 }
+                if need_refresh {
+                    if !refreshed_entries {
+                        refreshed_entries = true;
+                        if let Some(fresh) = self.load_uncached(&digest).ok().flatten()
+                            && fresh != entries
+                        {
+                            entries = fresh;
+                            continue 'retry_digest;
+                        }
+                    }
+                    return None;
+                }
+                break;
             }
         }
 
@@ -4940,6 +4999,75 @@ mod tests {
             reader.load_rlib_pair(&digest_rmeta_a).unwrap().unwrap().digest,
             digest_rlib_a_v2
         );
+    }
+
+    #[test]
+    fn dag_read_cache_refreshes_stale_deps_on_disk_mismatch() {
+        let tmp = TempDir::new().unwrap();
+        let dag_root = tmp.path().join("dag");
+        let deps_dir = tmp.path().join("deps");
+        fs::create_dir_all(&deps_dir).unwrap();
+
+        let cache = Arc::new(DagReadCache::default());
+        let writer = DagStore::new(dag_root.clone());
+        let reader = DagStore::with_read_cache(dag_root.clone(), Arc::clone(&cache));
+
+        // Build 1 (Run 1A): deterministic libinclude_flate.rmeta depends on proc-macro .so v1.
+        let pm_so = deps_dir.join("libpm-111.so");
+        let flate_rmeta = deps_dir.join("libflate-222.rmeta");
+        fs::write(&pm_so, b"proc-macro-so-v1").unwrap();
+        fs::write(&flate_rmeta, b"deterministic-flate-rmeta").unwrap();
+        let digest_pm_v1 = blake3::hash(b"proc-macro-so-v1").to_hex().to_string();
+        let digest_flate = blake3::hash(b"deterministic-flate-rmeta").to_hex().to_string();
+        writer.record(&digest_pm_v1, &[]).unwrap();
+        writer
+            .record(
+                &digest_flate,
+                &[DepEntry {
+                    filename: "libpm-111.so".to_string(),
+                    digest: digest_pm_v1.clone(),
+                    artifact_kind: ArtifactKind::So,
+                }],
+            )
+            .unwrap();
+
+        // Warm daemon DagReadCache.deps with Run 1A's deps for flate.rmeta.
+        assert_eq!(reader.load(&digest_flate).unwrap().unwrap()[0].digest, digest_pm_v1);
+
+        // Build 2 (Run 1D): cloud AC hit gives proc-macro .so v2 and overwrites flate.rmeta.json.
+        fs::write(&pm_so, b"proc-macro-so-v2").unwrap();
+        let digest_pm_v2 = blake3::hash(b"proc-macro-so-v2").to_hex().to_string();
+        writer.record(&digest_pm_v2, &[]).unwrap();
+        writer
+            .record(
+                &digest_flate,
+                &[DepEntry {
+                    filename: "libpm-111.so".to_string(),
+                    digest: digest_pm_v2.clone(),
+                    artifact_kind: ArtifactKind::So,
+                }],
+            )
+            .unwrap();
+
+        // Downstream lib (prefer_rmeta = true) resolves flate.rmeta cleanly by refreshing deps.
+        let search_dirs = vec![SearchDir {
+            path: deps_dir.clone(),
+            idx: 0,
+        }];
+        let resolved = reader
+            .resolve_transitive_closure_in_process(
+                &[flate_rmeta],
+                &search_dirs,
+                true,
+                |p| crate::client::cache::inspect_dep_file_uncached(p).ok(),
+            )
+            .expect("stale cached deps must refresh from disk on mismatch");
+
+        assert!(
+            resolved.files.iter().any(|f| f.digest == digest_pm_v2),
+            "expected refreshed v2 proc-macro digest in resolved closure"
+        );
+        assert_eq!(reader.load(&digest_flate).unwrap().unwrap()[0].digest, digest_pm_v2);
     }
 
     #[test]
