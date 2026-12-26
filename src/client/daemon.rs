@@ -10286,9 +10286,7 @@ async fn handle_connection_loop(
         }
 
         DaemonRequest::Shutdown => {
-            let _ = state.rpc_shutdown_tx.send(true);
-
-    state.speculative_bs.cancel_all();
+            state.speculative_bs.cancel_all();
             tokio::join!(
                 state.drain_background_c_puts(BG_C_PUT_SHUTDOWN_DRAIN_TIMEOUT),
                 state.drain_bg_bs_puts(BG_BS_PUT_SHUTDOWN_DRAIN_TIMEOUT),
