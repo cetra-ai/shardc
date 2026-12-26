@@ -11472,6 +11472,24 @@ async fn try_decode_and_pin_local_bs_result(
     }
 }
 
+fn spawn_bg_local_ac_write(state: &DaemonState, f: impl FnOnce() + Send + 'static) {
+    let Ok(queue_permit) = state.bg_local_ac_put_queue_sem.clone().try_acquire_owned() else {
+        return;
+    };
+    state
+        .bg_local_ac_puts_in_flight
+        .fetch_add(1, Ordering::AcqRel);
+    let bg_guard = BgLocalAcPutInFlightGuard {
+        in_flight: Arc::clone(&state.bg_local_ac_puts_in_flight),
+        notify: Arc::clone(&state.bg_local_ac_puts_notify),
+        _queue_permit: queue_permit,
+    };
+    tokio::spawn(async move {
+        let _bg_guard = bg_guard;
+        let _ = tokio::task::spawn_blocking(f).await;
+    });
+}
+
 async fn handle_lookup_build_script_manifest(
     state: &DaemonState,
     coordinator_url: String,
@@ -11708,24 +11726,30 @@ async fn handle_lookup_build_script_manifest(
     if !resp.cache_epoch.is_empty()
         && let Some(local_ac) = state.local_ac.clone()
     {
-        let coord = coordinator_url.clone();
-        let scope = tenant_scope.clone();
-        let epoch = resp.cache_epoch.clone();
-        let reconciled = tokio::task::spawn_blocking(move || {
-            local_ac.reconcile_build_script_epoch(&coord, &scope, &epoch)
-        })
-        .await;
-        match reconciled {
-            Ok(Ok(true)) => {
-                state.clear_remote_digests(&coordinator_url);
-                state.invalidate_local_ac_verify(&coordinator_url);
-            }
-            Ok(Ok(false)) => {}
-            Ok(Err(err)) => {
-                tracing::debug!(%coordinator_url, error = %err, "reconcile_build_script_epoch failed");
-            }
-            Err(err) => {
-                tracing::debug!(%coordinator_url, error = %err, "reconcile_build_script_epoch task failed");
+        let epoch_already_matches = matches!(
+            local_ac.get_scope_meta_cached(&coordinator_url, &tenant_scope),
+            Some(Some(ref meta)) if meta.cache_epoch == resp.cache_epoch
+        );
+        if !epoch_already_matches {
+            let coord = coordinator_url.clone();
+            let scope = tenant_scope.clone();
+            let epoch = resp.cache_epoch.clone();
+            let reconciled = tokio::task::spawn_blocking(move || {
+                local_ac.reconcile_build_script_epoch(&coord, &scope, &epoch)
+            })
+            .await;
+            match reconciled {
+                Ok(Ok(true)) => {
+                    state.clear_remote_digests(&coordinator_url);
+                    state.invalidate_local_ac_verify(&coordinator_url);
+                }
+                Ok(Ok(false)) => {}
+                Ok(Err(err)) => {
+                    tracing::debug!(%coordinator_url, error = %err, "reconcile_build_script_epoch failed");
+                }
+                Err(err) => {
+                    tracing::debug!(%coordinator_url, error = %err, "reconcile_build_script_epoch task failed");
+                }
             }
         }
     }
@@ -11760,7 +11784,7 @@ async fn handle_lookup_build_script_manifest(
             let epoch = resp.cache_epoch.clone();
             let t1_key = tier1_manifest_key;
             let t2_key = tier2_manifest_key;
-            let _ = tokio::task::spawn_blocking(move || {
+            spawn_bg_local_ac_write(state, move || {
                 for v in t1_to_cache {
                     if let Err(err) = local_ac.merge_build_script_manifest_variant_if_epoch_matches(
                         &coord, &scope, &epoch, &t1_key, v,
@@ -11775,8 +11799,7 @@ async fn handle_lookup_build_script_manifest(
                         tracing::debug!(error = %err, "ignoring invalid tier2 variant during local manifest write-through");
                     }
                 }
-            })
-            .await;
+            });
         }
     }
 
@@ -11812,14 +11835,13 @@ async fn handle_lookup_build_script_manifest(
             let epoch = resp.cache_epoch.clone();
             let ck = concrete_key.clone();
             let rb = result_bytes.clone();
-            let _ = tokio::task::spawn_blocking(move || {
+            spawn_bg_local_ac_write(state, move || {
                 if let Err(err) =
                     local_ac.put_build_script_result_if_epoch_matches(&coord, &scope, &epoch, &ck, &rb)
                 {
                     tracing::debug!(error = %err, "fast-path build script local result write-through failed");
                 }
-            })
-            .await;
+            });
         }
         fast_blob_size = result.out_dir_tree_size_bytes;
         fast_concrete_key = Some(concrete_key);
@@ -12033,14 +12055,13 @@ async fn handle_fetch_build_script_result(
         let epoch = cache_epoch;
         let ck = concrete_key;
         let rb = result_bytes.clone();
-        let _ = tokio::task::spawn_blocking(move || {
+        spawn_bg_local_ac_write(state, move || {
             if let Err(err) =
                 local_ac.put_build_script_result_if_epoch_matches(&coord, &scope, &epoch, &ck, &rb)
             {
                 tracing::debug!(error = %err, "remote build script result local write-through failed");
             }
-        })
-        .await;
+        });
     }
 
     (
@@ -22668,6 +22689,20 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("daemon socket {} never became ready", socket_path.display());
+    }
+
+    async fn poll_local_ac_until(mut cond: impl FnMut() -> bool) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if cond() {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for background local_ac write-through"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     #[tokio::test]
@@ -52623,6 +52658,14 @@ esac
         assert_eq!(std::fs::read(&fetched_remote.blob.path).unwrap(), large_zstd);
         drop(fetched_remote);
 
+        poll_local_ac_until(|| {
+            lac_b
+                .get_build_script_result(&coord_url, &tenant_scope, &t1_large_ck)
+                .unwrap()
+                .is_some()
+        })
+        .await;
+
         let fetched_local = client_b
             .fetch_build_script_result(&coord_url, &lookup_large.cache_epoch, &t1_large_ck)
             .await
@@ -52774,6 +52817,13 @@ esac
             )
             .await
             .unwrap();
+        poll_local_ac_until(|| {
+            !lac_b
+                .get_build_script_manifest(&coord_url, &tenant_scope, &t1_small_mk)
+                .unwrap()
+                .is_empty()
+        })
+        .await;
         let zero_rtt_lookup = bld_client_b
             .lookup_build_script_manifest(&coord_url, &t1_small_mk, "")
             .await
@@ -53205,12 +53255,13 @@ esac
         assert!(rem_lookup_a.from_remote);
         assert_eq!(rem_lookup_a.tier1_variants_zstd, vec![var_a.clone()]);
         assert!(rem_lookup_a.tier2_variants_zstd.is_empty());
-        assert_eq!(
+        poll_local_ac_until(|| {
             lac_b
                 .get_build_script_manifest(&coord_url, &tenant_scope, &t1_a_mk)
-                .unwrap(),
-            vec![var_a.clone()]
-        );
+                .unwrap()
+                == vec![var_a.clone()]
+        })
+        .await;
         assert!(
             lac_b
                 .get_build_script_manifest(&coord_url, &tenant_scope, &t2_a_unused)
@@ -53226,17 +53277,18 @@ esac
         assert!(rem_lookup_b.from_remote);
         assert!(rem_lookup_b.tier1_variants_zstd.is_empty());
         assert_eq!(rem_lookup_b.tier2_variants_zstd, vec![var_b.clone()]);
+        poll_local_ac_until(|| {
+            lac_b
+                .get_build_script_manifest(&coord_url, &tenant_scope, &t2_b_mk)
+                .unwrap()
+                == vec![var_b.clone()]
+        })
+        .await;
         assert!(
             lac_b
                 .get_build_script_manifest(&coord_url, &tenant_scope, &t1_b_unused)
                 .unwrap()
                 .is_empty()
-        );
-        assert_eq!(
-            lac_b
-                .get_build_script_manifest(&coord_url, &tenant_scope, &t2_b_mk)
-                .unwrap(),
-            vec![var_b.clone()]
         );
 
         // (c) Tier 2-only with tier1_manifest_key == "" (user LD_LIBRARY_PATH)
@@ -53247,17 +53299,18 @@ esac
         assert!(rem_lookup_c.from_remote);
         assert!(rem_lookup_c.tier1_variants_zstd.is_empty());
         assert_eq!(rem_lookup_c.tier2_variants_zstd, vec![var_c.clone()]);
+        poll_local_ac_until(|| {
+            lac_b
+                .get_build_script_manifest(&coord_url, &tenant_scope, &t2_c_mk)
+                .unwrap()
+                == vec![var_c.clone()]
+        })
+        .await;
         assert!(
             lac_b
                 .get_build_script_manifest(&coord_url, &tenant_scope, "")
                 .unwrap()
                 .is_empty()
-        );
-        assert_eq!(
-            lac_b
-                .get_build_script_manifest(&coord_url, &tenant_scope, &t2_c_mk)
-                .unwrap(),
-            vec![var_c.clone()]
         );
 
         // Register build on daemon B to activate verified connected 0-RTT local AC lookup.
