@@ -2328,6 +2328,10 @@ impl ObserverState {
             || resolved_path == Path::new("/dev/null")
             || resolved_path == Path::new("/dev/urandom")
             || resolved_path == Path::new("/proc/cpuinfo")
+            || resolved_path == Path::new("/proc/meminfo")
+            || resolved_path == Path::new("/proc/stat")
+            || resolved_path == Path::new("/proc/loadavg")
+            || resolved_path == Path::new("/proc/uptime")
             || resolved_path == Path::new("/proc/sys/vm/overcommit_memory")
             || resolved_path == Path::new("/sys/kernel/mm/transparent_hugepage/enabled")
             || resolved_path == Path::new("/sys/devices/system/cpu")
@@ -6282,5 +6286,80 @@ mod tests {
             manifest_state.disqualified,
             Some(DisqualificationReason::SideEffectOutsideOutDir(_))
         ));
+    }
+
+    #[test]
+    fn volatile_proc_telemetry_files_are_exempt_from_external_deps() {
+        let td = tempfile::tempdir().unwrap();
+        let root = td.path();
+        let priv_tmp = root.join("private_tmp");
+        fs::create_dir_all(&priv_tmp).unwrap();
+        let cfg = base_test_config(root);
+
+        let mut state = ObserverState::new(&cfg, priv_tmp.clone());
+        for p in [
+            "/proc/meminfo",
+            "/proc/stat",
+            "/proc/loadavg",
+            "/proc/uptime",
+        ] {
+            let reply = state.observe_path_op(
+                100,
+                100,
+                Path::new("/"),
+                Path::new(p),
+                AccessKind::ReadOrStat {
+                    follow_symlinks: true,
+                },
+                false,
+                false,
+            );
+            assert_eq!(reply, SyscallReply::Continue);
+        }
+        let (outcome, _) = state.finish(0);
+        assert!(
+            matches!(
+                outcome,
+                ObservedOutcome::Qualified {
+                    tier: ObservedTier::Tier1Portable,
+                    ref external_deps,
+                } if external_deps.is_empty()
+            ),
+            "volatile /proc telemetry files must be exempt, got {outcome:?}"
+        );
+
+        let mut non_exempt_state = ObserverState::new(&cfg, priv_tmp);
+        let reply = non_exempt_state.observe_path_op(
+            100,
+            100,
+            Path::new("/"),
+            Path::new("/proc/filesystems"),
+            AccessKind::ReadOrStat {
+                follow_symlinks: true,
+            },
+            false,
+            false,
+        );
+        assert_eq!(reply, SyscallReply::Continue);
+        let (non_exempt_outcome, _) = non_exempt_state.finish(0);
+        assert!(
+            matches!(
+                non_exempt_outcome,
+                ObservedOutcome::Qualified {
+                    tier: ObservedTier::Tier2Observed,
+                    ref external_deps,
+                } if external_deps.iter().any(|obs| matches!(
+                    obs,
+                    RawExternalObs::FileExists {
+                        spec: ObservedPathSpec::Absolute(p),
+                        ..
+                    } | RawExternalObs::PathMissing {
+                        spec: ObservedPathSpec::Absolute(p),
+                        ..
+                    } if p == Path::new("/proc/filesystems")
+                ))
+            ),
+            "non-exempt /proc/filesystems must still be recorded, got {non_exempt_outcome:?}"
+        );
     }
 }
