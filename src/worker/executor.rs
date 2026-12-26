@@ -8094,6 +8094,9 @@ impl Executor for LocalProcessExecutor {
                     min_memory_bytes: ctx.min_memory_bytes,
                     cgroup_cpu,
                     seccomp_mode,
+                    extra_ro_bind_dirs: &[],
+                    extra_ld_library_paths: &[],
+                    controlled_ld_preload: None,
                 };
                 match build_bwrap_rustc_command(&spec) {
                     Ok((c, cg_guard, seccomp_guard)) => (
