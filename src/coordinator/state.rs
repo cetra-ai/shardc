@@ -10714,6 +10714,7 @@ impl CoordinatorState {
                             rustdoc_supported: self.rustdoc_supported,
                             supports_bundled_rust_lld: self.supports_bundled_rust_lld,
                             supports_dtlto_leader: self.supports_dtlto_leader,
+                            supports_fast_rmeta: false,
                         }
                     }
                 }
@@ -15920,6 +15921,7 @@ mod tests {
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         }
     }
 
@@ -15962,6 +15964,7 @@ mod tests {
             real_ws_manifest_root: String::new(),
             thinlto_mode: 0,
             delta_base_digest: String::new(),
+            disable_fast_rmeta: false,
         }
     }
 
@@ -16978,6 +16981,7 @@ mod tests {
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
         let arm_tc = ToolchainInfo {
             rustc_release: "1.99.0".to_string(),
@@ -16998,6 +17002,7 @@ mod tests {
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
 
         let mut req = sharding_request();
@@ -17517,6 +17522,7 @@ mod tests {
                 metadata: None,
                 json_artifact_line: Vec::new(),
                 inline_blob: None,
+                defer_slot_release: false,
             },
         );
         {
@@ -17567,6 +17573,7 @@ mod tests {
                 metadata: None,
                 json_artifact_line: Vec::new(),
                 inline_blob: None,
+                defer_slot_release: false,
             },
         );
         tokio::time::timeout(Duration::from_secs(1), notified)
@@ -17678,6 +17685,7 @@ mod tests {
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
         let exact_no_pf = ToolchainInfo {
             host_triple: "x86_64-unknown-linux-gnu".to_string(),
@@ -18601,6 +18609,7 @@ mod tests {
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
 
         let register = |principal: &AuthPrincipal,
@@ -18868,6 +18877,7 @@ mod tests {
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
 
         let register = |id: &str, sandbox_mode: &str| {
@@ -19597,6 +19607,7 @@ mod tests {
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
         let register_worker_tc =
             |worker_id: &str, speed: f64, auto_install: bool, tc: ToolchainInfo| {
@@ -20604,6 +20615,7 @@ mod tests {
                 metadata: None,
                 json_artifact_line: Vec::new(),
                 inline_blob: None,
+                defer_slot_release: false,
             },
         );
         assert_eq!(state.tenant_active_job_count("sym-tenant"), 1);
@@ -20869,6 +20881,7 @@ mod tests {
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
         let darwin_capable_tc = ToolchainInfo {
             supports_darwin_lld_linking: true,
@@ -21452,6 +21465,7 @@ mod tests {
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
 
         let register = |id: &str, dsymutil: bool, llvm_ar: bool| {
@@ -21654,6 +21668,7 @@ mod tests {
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
         let clang = ClangToolchainInfo {
             clang_version: "19.1.7".to_string(),
@@ -21854,6 +21869,7 @@ mod tests {
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
 
         let reg = |id: &str| {
@@ -22733,6 +22749,7 @@ mod tests {
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
         let reg_worker = |id: &str| {
             let (tx, rx) = mpsc::channel(16);
@@ -24023,6 +24040,7 @@ mod tests {
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
 
         let register_w =
@@ -24273,6 +24291,7 @@ mod tests {
             rustdoc_supported,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
 
         let register_w = |st: &CoordinatorState,
@@ -24546,6 +24565,7 @@ mod tests {
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
         let worker_principal = AuthPrincipal::Worker {
             token_id: "tok_w".to_string(),
@@ -26790,6 +26810,7 @@ mod tests {
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
 
         let mut req = sharding_request();
@@ -27040,6 +27061,7 @@ mod tests {
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
         let worker_token = AuthPrincipal::Worker {
             token_id: "tok_w".to_string(),
@@ -27177,6 +27199,7 @@ mod tests {
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
         let msvc_capable_tc = ToolchainInfo {
             supports_msvc_lld_linking: true,
@@ -27493,6 +27516,7 @@ mod tests {
             rustdoc_supported: false,
             supports_bundled_rust_lld: bundled_lld,
             supports_dtlto_leader: dtlto_leader,
+            supports_fast_rmeta: false,
         };
 
         let reg_worker = |id: &str, sandbox_mode: &str, tc: ToolchainInfo| {
@@ -27618,6 +27642,7 @@ mod tests {
             rustdoc_supported: false,
             supports_bundled_rust_lld: bundled,
             supports_dtlto_leader: leader,
+            supports_fast_rmeta: false,
         };
 
         let reg = |id: &str,
@@ -27845,6 +27870,7 @@ mod tests {
             rustdoc_supported: false,
             supports_bundled_rust_lld: bundled,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
 
         let reg = |id: &str, speed: f64, toolchains: Vec<ToolchainInfo>| {
@@ -29903,6 +29929,7 @@ mod tests {
             rustdoc_supported: false,
             supports_bundled_rust_lld: bundled,
             supports_dtlto_leader: dtlto_leader,
+            supports_fast_rmeta: false,
         };
 
         let reg = |id: &str, speed: f64, sandbox_mode: &str, toolchains: Vec<ToolchainInfo>| {
@@ -30166,6 +30193,7 @@ mod tests {
             rustdoc_supported: false,
             supports_bundled_rust_lld: true,
             supports_dtlto_leader: true,
+            supports_fast_rmeta: false,
         };
 
         let reg = |id: &str, sandbox_mode: &str, llvm_major: u32| {
@@ -39687,6 +39715,7 @@ mod tests {
             rustdoc_supported: false,
             supports_bundled_rust_lld: true,
             supports_dtlto_leader: true,
+            supports_fast_rmeta: false,
         };
 
         let sid = state.alloc_session_id();

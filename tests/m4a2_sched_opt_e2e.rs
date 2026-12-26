@@ -548,6 +548,7 @@ fn sample_toolchain() -> ToolchainInfo {
         rustdoc_supported: false,
         supports_bundled_rust_lld: false,
         supports_dtlto_leader: false,
+        supports_fast_rmeta: false,
     }
 }
 
@@ -608,6 +609,7 @@ fn make_rs_request(
         real_ws_manifest_root: String::new(),
         thinlto_mode: 0,
         delta_base_digest: String::new(),
+        disable_fast_rmeta: false,
     }
 }
 
@@ -667,6 +669,7 @@ async fn send_success_completion_with_duration(
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
                 binary_delta: None,
+                fast_rmeta_mismatch: false,
             })),
         })
         .await
@@ -977,6 +980,7 @@ async fn e2e_m4a2_crate_time_history_persists_and_routes_short_crate_locally() {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -1018,6 +1022,7 @@ async fn e2e_m4a2_crate_time_history_persists_and_routes_short_crate_locally() {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await

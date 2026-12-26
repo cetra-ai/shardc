@@ -251,6 +251,7 @@ fn make_synthetic_toolchain(
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         },
         rustc_bin,
         clippy_bin: clippy.then(|| bin_dir.join("cargo-clippy")),

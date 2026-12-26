@@ -257,6 +257,7 @@ fn mock_toolchain() -> ToolchainInfo {
         rustdoc_supported: false,
         supports_bundled_rust_lld: false,
         supports_dtlto_leader: false,
+        supports_fast_rmeta: false,
     }
 }
 
@@ -816,6 +817,7 @@ async fn m15a_worker_oom_sandbox_and_cancelled_job_classification() {
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
                 binary_delta: None,
+                fast_rmeta_mismatch: false,
             })),
         })
         .await

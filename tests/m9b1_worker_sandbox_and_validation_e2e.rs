@@ -705,6 +705,7 @@ fn sample_toolchain(commit_hash: &str) -> ToolchainInfo {
         rustdoc_supported: false,
         supports_bundled_rust_lld: false,
         supports_dtlto_leader: false,
+        supports_fast_rmeta: false,
     }
 }
 
@@ -773,6 +774,7 @@ fn make_rlib_execute_request(
         real_ws_manifest_root: String::new(),
         thinlto_mode: 0,
         delta_base_digest: String::new(),
+        disable_fast_rmeta: false,
     }
 }
 

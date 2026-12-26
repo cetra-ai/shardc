@@ -605,6 +605,7 @@ fn sample_toolchain(commit_hash: &str) -> ToolchainInfo {
         rustdoc_supported: false,
         supports_bundled_rust_lld: false,
         supports_dtlto_leader: false,
+        supports_fast_rmeta: false,
     }
 }
 
@@ -649,6 +650,7 @@ fn make_mock_exec_request(commit_hash: &str, tag_cfg: &str) -> ExecuteRequest {
         real_ws_manifest_root: String::new(),
         thinlto_mode: 0,
         delta_base_digest: String::new(),
+        disable_fast_rmeta: false,
     }
 }
 
@@ -707,6 +709,7 @@ fn make_real_rlib_execute_request(
         real_ws_manifest_root: String::new(),
         thinlto_mode: 0,
         delta_base_digest: String::new(),
+        disable_fast_rmeta: false,
     }
 }
 
@@ -779,6 +782,7 @@ fn completed_job_msg(job_id: String, duration_ms: u64) -> WorkerToCoordinator {
             dtlto_telemetry: None,
             dtlto_fallback: false,
             binary_delta: None,
+            fast_rmeta_mismatch: false,
         })),
     }
 }

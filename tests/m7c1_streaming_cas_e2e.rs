@@ -1216,6 +1216,7 @@ async fn m7c1_e2e_uds_disconnect_unlinks_unclaimed_staged_files_immediately() {
                         binary_delta: None,
                         assigned_parallel_frontend_threads: 0,
                         assigned_cpu_slots: 0,
+                        fast_rmeta_mismatch: false,
                     }))
                     .await;
             });
@@ -1305,6 +1306,7 @@ async fn m7c1_e2e_uds_disconnect_unlinks_unclaimed_staged_files_immediately() {
         real_ws_manifest_root: String::new(),
         thinlto_mode: 0,
         delta_base_digest: String::new(),
+        disable_fast_rmeta: false,
     };
 
     let outcome = DaemonClient::for_socket(&socket_path)

@@ -417,6 +417,7 @@ fn sample_toolchain(commit_hash: &str) -> ToolchainInfo {
         rustdoc_supported: false,
         supports_bundled_rust_lld: false,
         supports_dtlto_leader: false,
+        supports_fast_rmeta: false,
     }
 }
 
@@ -467,6 +468,7 @@ fn make_mock_exec_request(
         real_ws_manifest_root: String::new(),
         thinlto_mode: 0,
         delta_base_digest: String::new(),
+        disable_fast_rmeta: false,
     }
 }
 
@@ -571,6 +573,7 @@ fn completed_job_msg(job_id: String, duration_ms: u64) -> WorkerToCoordinator {
             dtlto_telemetry: None,
             dtlto_fallback: false,
             binary_delta: None,
+            fast_rmeta_mismatch: false,
         })),
     }
 }
@@ -1096,6 +1099,7 @@ fn make_rlib_execute_request(
         real_ws_manifest_root: String::new(),
         thinlto_mode: 0,
         delta_base_digest: String::new(),
+        disable_fast_rmeta: false,
     }
 }
 
@@ -2954,6 +2958,7 @@ async fn coordinator_oom_retries_on_higher_memory_worker_with_min_memory_bytes_a
                         is_zstd: false,
                         raw_len: rmeta_bytes.len() as u64,
                     }),
+                    defer_slot_release: false,
                 },
             )),
         })
@@ -2981,6 +2986,7 @@ async fn coordinator_oom_retries_on_higher_memory_worker_with_min_memory_bytes_a
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
                 binary_delta: None,
+                fast_rmeta_mismatch: false,
             })),
         })
         .await
@@ -3010,6 +3016,7 @@ async fn coordinator_oom_retries_on_higher_memory_worker_with_min_memory_bytes_a
                         data: rmeta_bytes,
                         is_zstd: false,
                     }),
+                    defer_slot_release: false,
                 },
             )),
         })
@@ -3181,6 +3188,7 @@ async fn client_falls_back_locally_when_all_workers_oom() {
                             dtlto_telemetry: None,
                             dtlto_fallback: false,
                             binary_delta: None,
+                            fast_rmeta_mismatch: false,
                         })),
                     })
                     .await;
@@ -3643,6 +3651,7 @@ async fn bitcode_shard0_attempt0_floor_and_sharded_oom_retry_e2e() {
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
                 binary_delta: None,
+                fast_rmeta_mismatch: false,
             })),
         })
         .await

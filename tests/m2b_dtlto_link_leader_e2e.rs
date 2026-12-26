@@ -2740,6 +2740,7 @@ fn main() {
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
                 binary_delta: None,
+                fast_rmeta_mismatch: false,
             })),
         })
         .await

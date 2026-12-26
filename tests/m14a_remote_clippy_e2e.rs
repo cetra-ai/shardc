@@ -689,6 +689,7 @@ fn sample_clippy_test_toolchain(commit_hash: &str, clippy_supported: bool) -> To
         rustdoc_supported: false,
         supports_bundled_rust_lld: false,
         supports_dtlto_leader: false,
+        supports_fast_rmeta: false,
     }
 }
 
@@ -1603,6 +1604,7 @@ async fn m14a_e2e_coordinator_security_validation_and_clippy_worker_matching() {
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
                 binary_delta: None,
+                fast_rmeta_mismatch: false,
             })),
         })
         .await

@@ -640,6 +640,7 @@ impl LegacyWorkerHandle {
                                                         dtlto_telemetry,
                                                         dtlto_fallback,
                                                         binary_delta: None,
+                                                        fast_rmeta_mismatch: false,
                                                     },
                                                 )),
                                             },

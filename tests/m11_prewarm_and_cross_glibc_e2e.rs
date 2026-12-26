@@ -340,6 +340,7 @@ fn sample_toolchain() -> ToolchainInfo {
         rustdoc_supported: false,
         supports_bundled_rust_lld: false,
         supports_dtlto_leader: false,
+        supports_fast_rmeta: false,
     }
 }
 
@@ -378,6 +379,7 @@ fn sample_execute_request(manifest: Vec<InputFile>, args: Vec<String>) -> Execut
         real_ws_manifest_root: String::new(),
         thinlto_mode: 0,
         delta_base_digest: String::new(),
+        disable_fast_rmeta: false,
     }
 }
 
@@ -533,6 +535,7 @@ async fn complete_next_job(
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
                 binary_delta: None,
+                fast_rmeta_mismatch: false,
             })),
         })
         .await
@@ -734,6 +737,7 @@ async fn m11_e2e_cross_glibc_proc_macro_public_hit_and_monotonic_guard() {
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
                 binary_delta: None,
+                fast_rmeta_mismatch: false,
             })),
         })
         .await
@@ -882,6 +886,7 @@ async fn m11_e2e_cross_glibc_proc_macro_public_hit_and_monotonic_guard() {
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
                 binary_delta: None,
+                fast_rmeta_mismatch: false,
             })),
         })
         .await
@@ -917,6 +922,7 @@ async fn m11_e2e_cross_glibc_proc_macro_public_hit_and_monotonic_guard() {
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
                 binary_delta: None,
+                fast_rmeta_mismatch: false,
             })),
         })
         .await
@@ -990,6 +996,7 @@ async fn m11_e2e_cross_glibc_proc_macro_public_hit_and_monotonic_guard() {
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
                 binary_delta: None,
+                fast_rmeta_mismatch: false,
             })),
         })
         .await

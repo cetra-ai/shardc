@@ -3553,6 +3553,7 @@ HOST_CC = "musl-gcc"
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
 
         let mk_worker = |id: &str,
@@ -3690,6 +3691,7 @@ HOST_CC = "musl-gcc"
             rustdoc_supported,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
 
         let mk_worker =

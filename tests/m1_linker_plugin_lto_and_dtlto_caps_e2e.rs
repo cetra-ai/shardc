@@ -1959,6 +1959,7 @@ async fn m1_multitenant_cluster_status_propagates_and_clamps_dtlto_capabilities(
         rustdoc_supported: false,
         supports_bundled_rust_lld: true,
         supports_dtlto_leader: true,
+        supports_fast_rmeta: false,
     };
 
     let reg_worker = |secret: AuthTokenSecret,

@@ -737,6 +737,7 @@ fn sample_toolchain() -> ToolchainInfo {
         rustdoc_supported: false,
         supports_bundled_rust_lld: false,
         supports_dtlto_leader: false,
+        supports_fast_rmeta: false,
     }
 }
 
@@ -836,6 +837,7 @@ fn make_execute_request_from_toolchain(
         real_ws_manifest_root: String::new(),
         thinlto_mode: 0,
         delta_base_digest: String::new(),
+        disable_fast_rmeta: false,
     }
 }
 
@@ -1272,6 +1274,7 @@ async fn m7c2_e2e_mid_stream_live_upload_abort_returns_data_loss_and_preserves_c
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -1329,6 +1332,7 @@ async fn m7c2_e2e_mid_stream_live_upload_abort_returns_data_loss_and_preserves_c
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -1563,6 +1567,7 @@ async fn m7c2_e2e_cached_and_thin_target_actions_do_not_overlap_before_commit() 
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
                 binary_delta: None,
+                fast_rmeta_mismatch: false,
             })),
         })
         .await
@@ -1633,6 +1638,7 @@ async fn m7c2_e2e_cached_and_thin_target_actions_do_not_overlap_before_commit() 
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
                 binary_delta: None,
+                fast_rmeta_mismatch: false,
             })),
         })
         .await
@@ -1739,6 +1745,7 @@ async fn m7c2_e2e_cached_and_thin_target_actions_do_not_overlap_before_commit() 
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
                 binary_delta: None,
+                fast_rmeta_mismatch: false,
             })),
         })
         .await
@@ -1806,6 +1813,7 @@ async fn m7c2_e2e_cached_and_thin_target_actions_do_not_overlap_before_commit() 
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
                 binary_delta: None,
+                fast_rmeta_mismatch: false,
             })),
         })
         .await

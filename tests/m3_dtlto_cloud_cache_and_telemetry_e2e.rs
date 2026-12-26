@@ -502,6 +502,7 @@ async fn finish_parent_job(
                 }),
                 dtlto_fallback: false,
                 binary_delta: None,
+                fast_rmeta_mismatch: false,
             })),
         })
         .await

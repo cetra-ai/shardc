@@ -411,6 +411,7 @@ async fn send_success_completion(
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
                 binary_delta: None,
+                fast_rmeta_mismatch: false,
             })),
         })
         .await
@@ -437,6 +438,7 @@ fn sample_nightly_toolchain(commit_hash: &str, cranelift_supported: bool) -> Too
         rustdoc_supported: false,
         supports_bundled_rust_lld: false,
         supports_dtlto_leader: false,
+        supports_fast_rmeta: false,
     }
 }
 

@@ -631,6 +631,7 @@ mod tests {
                 is_executable: false,
             }),
             json_artifact_line: b"{\"artifact\":\"libfoo.rmeta\"}".to_vec(),
+            is_speculative_fast_rmeta: false,
         });
 
         {

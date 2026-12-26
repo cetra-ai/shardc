@@ -938,6 +938,7 @@ async fn resolve_shadow_node_inner(
         real_ws_manifest_root: String::new(),
         thinlto_mode: 0,
         delta_base_digest: String::new(),
+        disable_fast_rmeta: false,
     };
 
     let outcome = ctx
@@ -1267,6 +1268,7 @@ mod tests {
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         }
     }
 
@@ -2544,6 +2546,7 @@ mod tests {
                             binary_delta: None,
                             assigned_parallel_frontend_threads: 0,
                             assigned_cpu_slots: 0,
+                            fast_rmeta_mismatch: false,
                         }))
                         .await;
                 });

@@ -203,6 +203,7 @@ impl ExecutionService for MockCoordService {
                     binary_delta: None,
                     assigned_parallel_frontend_threads: 0,
                     assigned_cpu_slots: 0,
+                    fast_rmeta_mismatch: false,
                 }))
                 .await;
             let _ = tx
@@ -220,6 +221,7 @@ impl ExecutionService for MockCoordService {
                     binary_delta,
                     assigned_parallel_frontend_threads: 0,
                     assigned_cpu_slots: 0,
+                    fast_rmeta_mismatch: false,
                 }))
                 .await;
         });

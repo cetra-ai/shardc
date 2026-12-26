@@ -937,6 +937,7 @@ fn darwin_execute_request(
         real_ws_manifest_root: String::new(),
         thinlto_mode: 0,
         delta_base_digest: String::new(),
+        disable_fast_rmeta: false,
     }
 }
 
@@ -2030,6 +2031,7 @@ async fn m13d_prewarmer_darwin_target_demand_queue_e2e() {
         rustdoc_supported: false,
         supports_bundled_rust_lld: false,
         supports_dtlto_leader: false,
+        supports_fast_rmeta: false,
     };
 
     let (wrk_tx, mut wrk_rx) = {
@@ -2182,6 +2184,7 @@ async fn m13d_prewarmer_darwin_target_demand_queue_e2e() {
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
                 binary_delta: None,
+                fast_rmeta_mismatch: false,
             })),
         })
         .await
@@ -2235,6 +2238,7 @@ async fn m13d_prewarmer_darwin_target_demand_queue_e2e() {
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
                 binary_delta: None,
+                fast_rmeta_mismatch: false,
             })),
         })
         .await

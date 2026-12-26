@@ -1379,6 +1379,7 @@ async fn send_execute_event_with_blobs(
         binary_delta: None,
         assigned_parallel_frontend_threads: 0,
         assigned_cpu_slots: 0,
+        fast_rmeta_mismatch: false,
     }))
     .await
     .is_ok()
@@ -1437,6 +1438,7 @@ async fn send_completed_event(
         binary_delta,
         assigned_parallel_frontend_threads,
         assigned_cpu_slots,
+        fast_rmeta_mismatch: false,
     }))
     .await
     .is_ok()
@@ -1462,6 +1464,7 @@ async fn send_accepted_event(
         binary_delta: None,
         assigned_parallel_frontend_threads: 0,
         assigned_cpu_slots: 0,
+        fast_rmeta_mismatch: false,
     }))
     .await
     .is_ok()
@@ -7216,6 +7219,7 @@ async fn forward_pipelined_metadata(
         execute_event::Event::PipelinedMetadata(PipelinedMetadataEvent {
             metadata: Some(meta),
             json_artifact_line: pm.json_artifact_line,
+            is_speculative_fast_rmeta: false,
         }),
         out_inline,
     )
@@ -14471,6 +14475,7 @@ mod tests {
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         }
     }
 
@@ -14513,6 +14518,7 @@ mod tests {
             real_ws_manifest_root: String::new(),
             thinlto_mode: 0,
             delta_base_digest: String::new(),
+            disable_fast_rmeta: false,
         }
     }
 
@@ -14972,6 +14978,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -15176,6 +15183,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -15488,6 +15496,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -16028,6 +16037,7 @@ mod tests {
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
                 binary_delta: None,
+                fast_rmeta_mismatch: false,
             })),
         })
         .await
@@ -16124,6 +16134,7 @@ mod tests {
                         rmeta_digest.clone(),
                         rmeta_bytes.clone(),
                     )),
+                    defer_slot_release: false,
                 },
             )),
         })
@@ -16195,6 +16206,7 @@ mod tests {
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
                 binary_delta: None,
+                fast_rmeta_mismatch: false,
             })),
         })
         .await
@@ -16287,6 +16299,7 @@ mod tests {
                         rmeta_digest.clone(),
                         rmeta_bytes.clone(),
                     )),
+                    defer_slot_release: false,
                 },
             )),
         })
@@ -16375,6 +16388,7 @@ mod tests {
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
                 binary_delta: None,
+                fast_rmeta_mismatch: false,
             })),
         })
         .await
@@ -16603,6 +16617,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -17138,6 +17153,7 @@ mod tests {
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
         let (linux_tx, mut linux_rx) = connect_mock_worker_opts(
             coord.channel.clone(),
@@ -17224,6 +17240,7 @@ mod tests {
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
         let (mac_tx, mut mac_rx) = connect_mock_worker_opts(
             coord.channel.clone(),
@@ -17286,6 +17303,7 @@ mod tests {
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
         linux_tx
             .send(WorkerToCoordinator {
@@ -19371,6 +19389,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -19464,6 +19483,7 @@ mod tests {
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
                 binary_delta: None,
+                fast_rmeta_mismatch: false,
             })),
         })
         .await
@@ -19837,6 +19857,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -19913,6 +19934,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -20886,6 +20908,7 @@ mod tests {
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
         let arm_tc = ToolchainInfo {
             rustc_release: "1.99.0".to_string(),
@@ -20906,6 +20929,7 @@ mod tests {
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
 
         let (x86_tx, mut x86_rx) = connect_mock_worker_opts(
@@ -21188,6 +21212,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -21416,6 +21441,7 @@ mod tests {
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
                 binary_delta: None,
+                fast_rmeta_mismatch: false,
             })),
         })
         .await
@@ -21543,6 +21569,7 @@ mod tests {
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
         let arm_tc = ToolchainInfo {
             rustc_release: "1.99.0".to_string(),
@@ -21563,6 +21590,7 @@ mod tests {
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
         let glibc = Some(GlibcVersion {
             major: 2,
@@ -21859,6 +21887,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -22097,6 +22126,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -22161,6 +22191,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -22250,6 +22281,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -22332,6 +22364,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -22620,6 +22653,7 @@ mod tests {
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
                 binary_delta: None,
+                fast_rmeta_mismatch: false,
             })),
         })
         .await
@@ -22654,6 +22688,7 @@ mod tests {
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
                 binary_delta: None,
+                fast_rmeta_mismatch: false,
             })),
         })
         .await
@@ -22710,6 +22745,7 @@ mod tests {
                     }),
                     json_artifact_line: Vec::new(),
                     inline_blob: Some(encode_inline_blob(rmeta_digest, rmeta_bytes)),
+                    defer_slot_release: false,
                 },
             )),
         })
@@ -22747,6 +22783,7 @@ mod tests {
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
                 binary_delta: None,
+                fast_rmeta_mismatch: false,
             })),
         })
         .await
@@ -22860,6 +22897,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -22909,6 +22947,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -24918,6 +24957,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -24997,6 +25037,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -25179,6 +25220,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -25239,6 +25281,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -25924,6 +25967,7 @@ mod tests {
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
                 binary_delta: None,
+                fast_rmeta_mismatch: false,
             })),
         })
         .await
@@ -25980,6 +26024,7 @@ mod tests {
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
                 binary_delta: None,
+                fast_rmeta_mismatch: false,
             })),
         })
         .await
@@ -27298,6 +27343,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -27340,6 +27386,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -30783,6 +30830,7 @@ mod tests {
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
                 binary_delta: None,
+                fast_rmeta_mismatch: false,
             })),
         })
         .await
@@ -30820,6 +30868,7 @@ mod tests {
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
                 binary_delta: None,
+                fast_rmeta_mismatch: false,
             })),
         })
         .await
@@ -30860,6 +30909,7 @@ mod tests {
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
                 binary_delta: None,
+                fast_rmeta_mismatch: false,
             })),
         })
         .await
@@ -30954,6 +31004,7 @@ mod tests {
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
                 binary_delta: None,
+                fast_rmeta_mismatch: false,
             })),
         })
         .await
@@ -31074,6 +31125,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -31175,6 +31227,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -31389,6 +31442,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -31426,6 +31480,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -31555,6 +31610,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -31828,6 +31884,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -31860,6 +31917,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -32844,6 +32902,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -33564,6 +33623,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -33659,6 +33719,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -33790,6 +33851,7 @@ mod tests {
                 dtlto_telemetry: None,
                 dtlto_fallback: true,
                 binary_delta: None,
+                fast_rmeta_mismatch: false,
             })),
         })
         .await
@@ -34353,6 +34415,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -34632,6 +34695,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -35851,6 +35915,7 @@ mod tests {
                         rmeta_digest.clone(),
                         rmeta_bytes.clone(),
                     )),
+                    defer_slot_release: false,
                 },
             )),
         })
@@ -35910,6 +35975,7 @@ mod tests {
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
                 binary_delta: None,
+                fast_rmeta_mismatch: false,
             })),
         })
         .await
@@ -35968,6 +36034,7 @@ mod tests {
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
         let arm_tc = ToolchainInfo {
             rustc_release: "1.99.0".to_string(),
@@ -35988,6 +36055,7 @@ mod tests {
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
 
         let (x86_tx, mut x86_rx) = connect_mock_worker_opts(
@@ -36069,6 +36137,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -36477,6 +36546,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -36673,6 +36743,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -36697,6 +36768,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -36750,6 +36822,7 @@ mod tests {
                             "https://evil.example/spoof".to_string(),
                         )),
                     }),
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -36807,6 +36880,7 @@ mod tests {
                         encode_ms: 2,
                         payload: Some(Payload::InlineBytes(inline_delta_bytes.clone())),
                     }),
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -36904,6 +36978,7 @@ mod tests {
                         encode_ms: 4,
                         payload: Some(Payload::TransientUploaded(true)),
                     }),
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -36932,6 +37007,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -36957,6 +37033,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -37063,6 +37140,7 @@ mod tests {
                     encode_ms: 1,
                     payload: Some(Payload::InlineBytes(delta_bytes)),
                 }),
+                fast_rmeta_mismatch: false,
             })),
         })
         .await
@@ -38229,6 +38307,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -38461,6 +38540,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -38851,6 +38931,7 @@ mod tests {
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
                 binary_delta: None,
+                fast_rmeta_mismatch: false,
             })),
         })
         .await
@@ -39096,6 +39177,7 @@ mod tests {
                     dtlto_fallback: false,
                     dtlto_telemetry: None,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -39241,6 +39323,7 @@ mod tests {
                     dtlto_fallback: false,
                     dtlto_telemetry: None,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -39474,6 +39557,7 @@ mod tests {
                     dtlto_fallback: false,
                     dtlto_telemetry: None,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await

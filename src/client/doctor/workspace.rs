@@ -1252,6 +1252,7 @@ mod tests {
                     rustdoc_supported: true,
                     supports_bundled_rust_lld: false,
                     supports_dtlto_leader: false,
+                    supports_fast_rmeta: false,
                 }],
                 glibc_version: None,
                 speed_score: 1.0,

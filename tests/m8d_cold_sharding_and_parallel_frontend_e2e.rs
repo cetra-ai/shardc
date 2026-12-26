@@ -620,6 +620,7 @@ impl MockNightlyWorker {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -647,6 +648,7 @@ impl MockNightlyWorker {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -668,6 +670,7 @@ impl MockNightlyWorker {
                         }),
                         json_artifact_line: Vec::new(),
                         inline_blob: Some(encode_inline_blob(digest, bytes.to_vec())),
+                        defer_slot_release: false,
                     },
                 )),
             })
@@ -767,6 +770,7 @@ fn nightly_toolchain_info() -> ToolchainInfo {
         rustdoc_supported: false,
         supports_bundled_rust_lld: false,
         supports_dtlto_leader: false,
+        supports_fast_rmeta: false,
     }
 }
 
@@ -818,6 +822,7 @@ fn make_nightly_execute_request(
         real_ws_manifest_root: String::new(),
         thinlto_mode: 0,
         delta_base_digest: String::new(),
+        disable_fast_rmeta: false,
     }
 }
 

@@ -976,6 +976,7 @@ mod tests {
                     rustdoc_supported: false,
                     supports_bundled_rust_lld: true,
                     supports_dtlto_leader: true,
+                    supports_fast_rmeta: false,
                 }],
                 dtlto_clang_backends: vec![DtltoClangBackend {
                     llvm_major: 22,

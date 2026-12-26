@@ -671,6 +671,7 @@ fn build_rustdoc_execute_request(
         real_ws_manifest_root: String::new(),
         thinlto_mode: 0,
         delta_base_digest: String::new(),
+        disable_fast_rmeta: false,
     }
 }
 
@@ -759,6 +760,7 @@ fn sample_rustdoc_test_toolchain(commit_hash: &str, rustdoc_supported: bool) -> 
         rustdoc_supported,
         supports_bundled_rust_lld: false,
         supports_dtlto_leader: false,
+        supports_fast_rmeta: false,
     }
 }
 
@@ -1701,6 +1703,7 @@ async fn m14b2_e2e_rustdoc_coordinator_security_validation_and_multitenant_routi
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
                 binary_delta: None,
+                fast_rmeta_mismatch: false,
             })),
         })
         .await

@@ -2300,6 +2300,7 @@ pub(crate) async fn run_rustdoc_test_wrapper(
             real_ws_manifest_root,
             thinlto_mode: 0,
             delta_base_digest: String::new(),
+            disable_fast_rmeta: false,
         };
 
         let mut reactive_retry_count: u8 = 0;

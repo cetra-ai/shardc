@@ -443,6 +443,7 @@ fn sample_toolchain(commit_hash: &str) -> ToolchainInfo {
         rustdoc_supported: false,
         supports_bundled_rust_lld: false,
         supports_dtlto_leader: false,
+        supports_fast_rmeta: false,
     }
 }
 
@@ -488,6 +489,7 @@ fn make_mock_bin_execute_request(commit_hash: &str) -> ExecuteRequest {
         real_ws_manifest_root: String::new(),
         thinlto_mode: 0,
         delta_base_digest: String::new(),
+        disable_fast_rmeta: false,
     }
 }
 
@@ -546,6 +548,7 @@ fn make_real_rlib_execute_request(
         real_ws_manifest_root: String::new(),
         thinlto_mode: 0,
         delta_base_digest: String::new(),
+        disable_fast_rmeta: false,
     }
 }
 
@@ -1282,6 +1285,7 @@ async fn m9a2_e2e_worker_cas_download_scoping_and_output_provenance_blocks_exfil
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
                 binary_delta: None,
+                fast_rmeta_mismatch: false,
             })),
         })
         .await
@@ -1377,6 +1381,7 @@ async fn m9a2_e2e_worker_cas_download_scoping_and_output_provenance_blocks_exfil
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
                 binary_delta: None,
+                fast_rmeta_mismatch: false,
             })),
         })
         .await
@@ -1573,6 +1578,7 @@ async fn m9a2_e2e_live_upload_namespace_binding_public_eviction_budget_and_scope
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
                 binary_delta: None,
+                fast_rmeta_mismatch: false,
             })),
         })
         .await
@@ -1641,6 +1647,7 @@ async fn m9a2_e2e_live_upload_namespace_binding_public_eviction_budget_and_scope
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
                 binary_delta: None,
+                fast_rmeta_mismatch: false,
             })),
         })
         .await

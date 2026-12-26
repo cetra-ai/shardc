@@ -1069,6 +1069,7 @@ pub fn probe_rustc_binary_in_dir(
             rustdoc_supported,
             supports_bundled_rust_lld,
             supports_dtlto_leader,
+            supports_fast_rmeta: false,
         },
         rustc_bin: direct_bin,
         clippy_bin,
@@ -2118,6 +2119,7 @@ release: 1.88.0
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
         let mut list = vec![DiscoveredToolchain {
             info: base_info.clone(),
@@ -2185,6 +2187,7 @@ release: 1.88.0
                 rustdoc_supported: false,
                 supports_bundled_rust_lld: false,
                 supports_dtlto_leader: false,
+                supports_fast_rmeta: false,
             },
             rustc_bin: PathBuf::from(rustc_bin),
             clippy_bin: None,
@@ -2318,6 +2321,7 @@ release: 1.88.0
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
         let mut list = vec![DiscoveredToolchain {
             info: base_info.clone(),
@@ -2452,6 +2456,7 @@ release: 1.88.0
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
         let mut list = vec![DiscoveredToolchain {
             info: base_info.clone(),
@@ -2621,6 +2626,7 @@ release: 1.88.0
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
         let mut list = vec![DiscoveredToolchain {
             info: base_info.clone(),
@@ -2736,6 +2742,7 @@ release: 1.88.0
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
         let mut list = vec![DiscoveredToolchain {
             info: base_info.clone(),
@@ -2879,6 +2886,7 @@ Available unstable options:
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
         let mut list = vec![DiscoveredToolchain {
             info: base_info.clone(),
@@ -2999,6 +3007,7 @@ Available unstable options:
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
         let mut list = vec![DiscoveredToolchain {
             info: base_info.clone(),
@@ -3243,6 +3252,7 @@ nightly-2026-11-03-x86_64-unknown-linux-gnu
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
         let mut list = vec![DiscoveredToolchain {
             info: base_info.clone(),
@@ -3624,6 +3634,7 @@ esac
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
         let mut list = vec![DiscoveredToolchain {
             info: base_info.clone(),

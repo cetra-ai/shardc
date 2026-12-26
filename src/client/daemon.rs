@@ -24076,6 +24076,7 @@ esac
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
         worker_tx
             .send(WorkerToCoordinator {
@@ -24143,6 +24144,7 @@ esac
                                 dtlto_telemetry: None,
                                 dtlto_fallback: false,
                                 binary_delta: None,
+                                fast_rmeta_mismatch: false,
                             })),
                         })
                         .await
@@ -24212,6 +24214,7 @@ esac
             real_ws_manifest_root: String::new(),
             thinlto_mode: 0,
             delta_base_digest: String::new(),
+            disable_fast_rmeta: false,
         };
 
         // Run 1: dep_digest is unknown -> inlined and marked known on completion.
@@ -24375,6 +24378,7 @@ esac
                     rustdoc_supported: false,
                     supports_bundled_rust_lld: false,
                     supports_dtlto_leader: false,
+                    supports_fast_rmeta: false,
                 }],
                 glibc_version: None,
                 speed_score: 4.0,
@@ -24504,6 +24508,7 @@ esac
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
         let x86_tc = ToolchainInfo {
             rustc_release: req_pure.rustc_release.clone(),
@@ -24524,6 +24529,7 @@ esac
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
 
         let status = ClusterStatus {
@@ -24699,6 +24705,7 @@ esac
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
         let make_worker = |id: &str, speed: f64, cranelift_supported: bool| WorkerSummary {
             worker_id: id.to_string(),
@@ -24889,6 +24896,7 @@ esac
                         binary_delta: None,
                         assigned_parallel_frontend_threads: 0,
                         assigned_cpu_slots: 0,
+                        fast_rmeta_mismatch: false,
                     }))
                     .await;
                 if let Some(gate) = complete_gate
@@ -24921,6 +24929,7 @@ esac
                         binary_delta: None,
                         assigned_parallel_frontend_threads: 0,
                         assigned_cpu_slots: 0,
+                        fast_rmeta_mismatch: false,
                     }))
                     .await;
             });
@@ -25225,6 +25234,7 @@ esac
             real_ws_manifest_root: String::new(),
             thinlto_mode: 0,
             delta_base_digest: String::new(),
+            disable_fast_rmeta: false,
         }
     }
 
@@ -27045,6 +27055,7 @@ esac
                             binary_delta: None,
                             assigned_parallel_frontend_threads: 0,
                             assigned_cpu_slots: 0,
+                            fast_rmeta_mismatch: false,
                         }))
                         .await;
                 });
@@ -27656,6 +27667,7 @@ esac
                             binary_delta: None,
                             assigned_parallel_frontend_threads: 0,
                             assigned_cpu_slots: 0,
+                            fast_rmeta_mismatch: false,
                         }))
                         .await;
                 });
@@ -28081,6 +28093,7 @@ esac
                                 PipelinedMetadataEvent {
                                     metadata: Some(rmeta.clone()),
                                     json_artifact_line: br#"{"$message_type":"artifact","artifact":"/__shardc__/emit/libfoo.rmeta","emit":"metadata"}"#.to_vec(),
+                                    is_speculative_fast_rmeta: false,
                                 },
                             )),
                             inline_blobs: Vec::new(),
@@ -28095,6 +28108,7 @@ esac
                             binary_delta: None,
                             assigned_parallel_frontend_threads: 0,
                             assigned_cpu_slots: 0,
+                            fast_rmeta_mismatch: false,
                         }))
                         .await;
                     let _ = tx
@@ -28125,6 +28139,7 @@ esac
                             binary_delta: None,
                             assigned_parallel_frontend_threads: 0,
                             assigned_cpu_slots: 0,
+                            fast_rmeta_mismatch: false,
                         }))
                         .await;
                 });
@@ -29061,6 +29076,7 @@ esac
                             binary_delta: None,
                             assigned_parallel_frontend_threads: 0,
                             assigned_cpu_slots: 0,
+                            fast_rmeta_mismatch: false,
                         }))
                         .await;
                 });
@@ -29490,6 +29506,7 @@ esac
                             binary_delta: None,
                             assigned_parallel_frontend_threads: 0,
                             assigned_cpu_slots: 0,
+                            fast_rmeta_mismatch: false,
                         }))
                         .await;
                 });
@@ -29745,6 +29762,7 @@ esac
                             binary_delta: None,
                             assigned_parallel_frontend_threads: 0,
                             assigned_cpu_slots: 0,
+                            fast_rmeta_mismatch: false,
                         }))
                         .await;
                 });
@@ -30067,6 +30085,7 @@ esac
                             binary_delta: None,
                             assigned_parallel_frontend_threads: 0,
                             assigned_cpu_slots: 0,
+                            fast_rmeta_mismatch: false,
                         }))
                         .await;
                 });
@@ -30380,6 +30399,7 @@ esac
                 rustdoc_supported: false,
                 supports_bundled_rust_lld: false,
                 supports_dtlto_leader: false,
+                supports_fast_rmeta: false,
             }
         }
 
@@ -30850,6 +30870,7 @@ esac
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
 
         let make_worker = |id: &str, speed: f64, auto_install: bool, clippy_supported: bool| WorkerSummary {
@@ -30959,6 +30980,7 @@ esac
             real_ws_manifest_root: String::new(),
             thinlto_mode: 0,
             delta_base_digest: String::new(),
+            disable_fast_rmeta: false,
         };
         assert_eq!(snap.best_eligible_worker_speed(&req, None, false), Some(4.0));
         req.driver_kind = DriverKind::Clippy as i32;
@@ -30991,6 +31013,7 @@ esac
             rustdoc_supported,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
 
         let make_worker = |id: &str, speed: f64, auto_install: bool, rustdoc_supported: bool| {
@@ -31103,6 +31126,7 @@ esac
             real_ws_manifest_root: String::new(),
             thinlto_mode: 0,
             delta_base_digest: String::new(),
+            disable_fast_rmeta: false,
         };
         assert_eq!(snap.best_eligible_worker_speed(&req, None, false), Some(4.0));
         req.driver_kind = DriverKind::RustdocTest as i32;
@@ -31140,6 +31164,7 @@ esac
             rustdoc_supported: false,
             supports_bundled_rust_lld,
             supports_dtlto_leader,
+            supports_fast_rmeta: false,
         };
 
         let make_worker = |id: &str,
@@ -31347,6 +31372,7 @@ esac
             real_ws_manifest_root: String::new(),
             thinlto_mode: 0,
             delta_base_digest: String::new(),
+            disable_fast_rmeta: false,
         };
         assert_eq!(snap.best_eligible_worker_speed(&req, None, false), Some(6.0));
         req.normalized_args = vec!["-C".to_string(), "linker-plugin-lto".to_string()];
@@ -31379,6 +31405,7 @@ esac
             rustdoc_supported: false,
             supports_bundled_rust_lld,
             supports_dtlto_leader,
+            supports_fast_rmeta: false,
         };
 
         let make_worker = |id: &str,
@@ -31691,6 +31718,7 @@ esac
             rustdoc_supported: false,
             supports_bundled_rust_lld,
             supports_dtlto_leader,
+            supports_fast_rmeta: false,
         };
 
         let make_worker = |id: &str, speed: f64, sandbox_mode: &str, tc: ToolchainInfo| WorkerSummary {
@@ -31788,6 +31816,7 @@ esac
             real_ws_manifest_root: String::new(),
             thinlto_mode: ThinLtoMode::TransparentDtlto as i32,
             delta_base_digest: String::new(),
+            disable_fast_rmeta: false,
         };
 
         assert_eq!(snap.best_eligible_worker_speed(&req, None, false), Some(3.5));
@@ -33112,6 +33141,7 @@ esac
                             binary_delta: None,
                             assigned_parallel_frontend_threads: 0,
                             assigned_cpu_slots: 0,
+                            fast_rmeta_mismatch: false,
                         }))
                         .await;
                 });
@@ -33468,6 +33498,7 @@ esac
                             rustdoc_supported: false,
                             supports_bundled_rust_lld: false,
                             supports_dtlto_leader: false,
+                            supports_fast_rmeta: false,
                         }],
                         glibc_version: Some(GlibcVersion {
                             major: 2,
@@ -33768,6 +33799,7 @@ esac
                             rustdoc_supported: false,
                             supports_bundled_rust_lld: false,
                             supports_dtlto_leader: false,
+                            supports_fast_rmeta: false,
                         }],
                         glibc_version: Some(GlibcVersion {
                             major: 2,
@@ -34078,6 +34110,7 @@ esac
                     rustdoc_supported: false,
                     supports_bundled_rust_lld: false,
                     supports_dtlto_leader: false,
+                    supports_fast_rmeta: false,
                 };
                 let make_w = |id: &str, host: &str, minor: u32| WorkerSummary {
                     worker_id: id.to_string(),
@@ -34731,6 +34764,7 @@ esac
                                     binary_delta: None,
                                     assigned_parallel_frontend_threads: 0,
                                     assigned_cpu_slots: 0,
+                                    fast_rmeta_mismatch: false,
                                 }))
                                 .await;
                             let _ = tx
@@ -34748,6 +34782,7 @@ esac
                                     binary_delta: None,
                                     assigned_parallel_frontend_threads: 0,
                                     assigned_cpu_slots: 0,
+                                    fast_rmeta_mismatch: false,
                                 }))
                                 .await;
                         }
@@ -34767,6 +34802,7 @@ esac
                                     binary_delta: None,
                                     assigned_parallel_frontend_threads: 0,
                                     assigned_cpu_slots: 0,
+                                    fast_rmeta_mismatch: false,
                                 }))
                                 .await;
                         }
@@ -35985,6 +36021,7 @@ esac
                             binary_delta: None,
                             assigned_parallel_frontend_threads: 0,
                             assigned_cpu_slots: 0,
+                            fast_rmeta_mismatch: false,
                         }))
                         .await;
                 });
@@ -36783,6 +36820,7 @@ esac
                             binary_delta: None,
                             assigned_parallel_frontend_threads: 0,
                             assigned_cpu_slots: 0,
+                            fast_rmeta_mismatch: false,
                         }))
                         .await;
                     let _ = tx
@@ -36800,6 +36838,7 @@ esac
                             binary_delta: None,
                             assigned_parallel_frontend_threads: 0,
                             assigned_cpu_slots: 0,
+                            fast_rmeta_mismatch: false,
                         }))
                         .await;
                 });
@@ -37285,6 +37324,7 @@ esac
                             binary_delta: None,
                             assigned_parallel_frontend_threads: 0,
                             assigned_cpu_slots: 0,
+                            fast_rmeta_mismatch: false,
                         }))
                         .await;
                 });
@@ -37825,6 +37865,7 @@ esac
                             binary_delta: None,
                             assigned_parallel_frontend_threads: 0,
                             assigned_cpu_slots: 0,
+                            fast_rmeta_mismatch: false,
                         }))
                         .await;
                     let _ = tx
@@ -37842,6 +37883,7 @@ esac
                             binary_delta: None,
                             assigned_parallel_frontend_threads: 0,
                             assigned_cpu_slots: 0,
+                            fast_rmeta_mismatch: false,
                         }))
                         .await;
                 });
@@ -41746,6 +41788,7 @@ esac
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
         let make_worker = |id: &str, speed: f64, supports_manifest_dir_mount: bool| WorkerSummary {
             worker_id: id.to_string(),
@@ -41842,6 +41885,7 @@ esac
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
         let make_worker = |id: &str, speed: f64, supports_out_dir_mount: bool| WorkerSummary {
             worker_id: id.to_string(),
@@ -41938,6 +41982,7 @@ esac
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
         let make_worker = |id: &str, speed: f64, supports_workspace_layout: bool| WorkerSummary {
             worker_id: id.to_string(),
@@ -42034,6 +42079,7 @@ esac
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
         let make_worker =
             |id: &str, speed: f64, supports_workspace_layout: bool, supports_ws_manifest: bool| {
@@ -42143,6 +42189,7 @@ esac
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
         let make_worker =
             |id: &str, speed: f64, supports_workspace_layout: bool, supports_ws_extra_files: bool| {
@@ -42256,6 +42303,7 @@ esac
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
         let make_worker = |id: &str,
                            speed: f64,
@@ -42376,6 +42424,7 @@ esac
                 rustdoc_supported: false,
                 supports_bundled_rust_lld: false,
                 supports_dtlto_leader: false,
+                supports_fast_rmeta: false,
             }
         }
 
@@ -42657,6 +42706,7 @@ esac
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
 
         let make_worker =
@@ -42964,6 +43014,7 @@ esac
                     rustdoc_supported: false,
                     supports_bundled_rust_lld: false,
                     supports_dtlto_leader: false,
+                    supports_fast_rmeta: false,
                 };
                 let make_w = |id: &str, host: &str, minor: u32, darwin_lld: bool| WorkerSummary {
                     worker_id: id.to_string(),
@@ -47001,6 +47052,7 @@ esac
                             binary_delta: None,
                             assigned_parallel_frontend_threads: 0,
                             assigned_cpu_slots: 0,
+                            fast_rmeta_mismatch: false,
                         }))
                         .await;
                 });
@@ -47582,6 +47634,7 @@ esac
                                     binary_delta: None,
                                     assigned_parallel_frontend_threads: 0,
                                     assigned_cpu_slots: 0,
+                                    fast_rmeta_mismatch: false,
                                 }))
                                 .await;
                         }
@@ -47603,6 +47656,7 @@ esac
                                     binary_delta: None,
                                     assigned_parallel_frontend_threads: 0,
                                     assigned_cpu_slots: 0,
+                                    fast_rmeta_mismatch: false,
                                 }))
                                 .await;
                             let _ = tx
@@ -47620,6 +47674,7 @@ esac
                                     binary_delta: None,
                                     assigned_parallel_frontend_threads: 0,
                                     assigned_cpu_slots: 0,
+                                    fast_rmeta_mismatch: false,
                                 }))
                                 .await;
                         }
@@ -47641,6 +47696,7 @@ esac
                                     binary_delta: None,
                                     assigned_parallel_frontend_threads: 0,
                                     assigned_cpu_slots: 0,
+                                    fast_rmeta_mismatch: false,
                                 }))
                                 .await;
                         }
@@ -48267,6 +48323,7 @@ esac
                             binary_delta: None,
                             assigned_parallel_frontend_threads: 0,
                             assigned_cpu_slots: 0,
+                            fast_rmeta_mismatch: false,
                         }))
                         .await;
                     if let Some((entered, release)) = step.gate {
@@ -48288,6 +48345,7 @@ esac
                             binary_delta: None,
                             assigned_parallel_frontend_threads: 0,
                             assigned_cpu_slots: 0,
+                            fast_rmeta_mismatch: false,
                         }))
                         .await;
                 });
@@ -51435,6 +51493,7 @@ esac
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
         let make_worker = |id: &str, speed: f64, supports_self_contained_linking: bool| {
             WorkerSummary {
@@ -54485,6 +54544,7 @@ esac
                         binary_delta: None,
                         assigned_parallel_frontend_threads: 0,
                         assigned_cpu_slots: 0,
+                        fast_rmeta_mismatch: false,
                     }))
                     .await;
                 let _ = tx
@@ -54502,6 +54562,7 @@ esac
                         binary_delta,
                         assigned_parallel_frontend_threads: 0,
                         assigned_cpu_slots: 0,
+                        fast_rmeta_mismatch: false,
                     }))
                     .await;
             });

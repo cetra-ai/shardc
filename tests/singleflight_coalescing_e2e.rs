@@ -312,6 +312,7 @@ fn sample_toolchain() -> ToolchainInfo {
         rustdoc_supported: false,
         supports_bundled_rust_lld: false,
         supports_dtlto_leader: false,
+        supports_fast_rmeta: false,
     }
 }
 
@@ -468,6 +469,7 @@ impl MockWorker {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -485,6 +487,7 @@ impl MockWorker {
                         json_artifact_line: format!("{{\"artifact\":\"{rel_path}\"}}\n")
                             .into_bytes(),
                         inline_blob: Some(inline_blob),
+                        defer_slot_release: false,
                     },
                 )),
             })
@@ -642,6 +645,7 @@ fn make_rust_exec_request(
         real_ws_manifest_root: String::new(),
         thinlto_mode: 0,
         delta_base_digest: String::new(),
+        disable_fast_rmeta: false,
     }
 }
 

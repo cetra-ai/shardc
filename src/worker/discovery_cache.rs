@@ -127,6 +127,7 @@ impl From<CachedToolchainInfo> for ToolchainInfo {
             rustdoc_supported: info.rustdoc_supported,
             supports_bundled_rust_lld: info.supports_bundled_rust_lld,
             supports_dtlto_leader: info.supports_dtlto_leader,
+            supports_fast_rmeta: false,
         }
     }
 }
@@ -1213,6 +1214,7 @@ mod tests {
                     rustdoc_supported: false,
                     supports_bundled_rust_lld: false,
                     supports_dtlto_leader: false,
+                    supports_fast_rmeta: false,
                 },
                 rustc_bin: self.rustc_bin.clone(),
                 clippy_bin: None,

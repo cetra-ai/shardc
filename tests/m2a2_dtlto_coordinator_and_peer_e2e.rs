@@ -1170,6 +1170,7 @@ async fn m2a2_end_to_end_two_phase_dtlto_compiles_real_thinlto_objects_across_pe
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
                 binary_delta: None,
+                fast_rmeta_mismatch: false,
             })),
         })
         .await
@@ -1506,6 +1507,7 @@ async fn m2a2_zero_slot_parking_avoids_deadlock_with_cap_one_and_oom_retries_on_
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
                 binary_delta: None,
+                fast_rmeta_mismatch: false,
             })),
         })
         .await
@@ -1532,6 +1534,7 @@ async fn m2a2_zero_slot_parking_avoids_deadlock_with_cap_one_and_oom_retries_on_
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
                 binary_delta: None,
+                fast_rmeta_mismatch: false,
             })),
         })
         .await
