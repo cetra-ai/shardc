@@ -56,6 +56,8 @@ pub struct BwrapMountSpec<'a> {
     pub extra_ro_bind_dirs: &'a [&'a Path],
     pub extra_ld_library_paths: &'a [&'a Path],
     pub controlled_ld_preload: Option<&'a str>,
+    pub emit_dir_override: Option<&'a Path>,
+    pub tmp_dir_override: Option<&'a Path>,
 }
 
 #[derive(Debug, Clone)]
@@ -1904,7 +1906,11 @@ mod imp {
         // Read-write ephemeral job output, scratch, and control directories.
         if spec.mount_emit_dir {
             args.push(OsString::from("--bind"));
-            args.push(spec.job_dir.join("emit").into_os_string());
+            let emit_host = spec
+                .emit_dir_override
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| spec.job_dir.join("emit"));
+            args.push(emit_host.into_os_string());
             args.push(OsString::from(format!("{CANONICAL_PREFIX}/emit")));
         }
         if let Some(cap_dir) = spec.doctest_capture_host_dir {
@@ -1914,7 +1920,11 @@ mod imp {
         }
 
         args.push(OsString::from("--bind"));
-        args.push(spec.job_dir.join("tmp").into_os_string());
+        let tmp_host = spec
+            .tmp_dir_override
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| spec.job_dir.join("tmp"));
+        args.push(tmp_host.into_os_string());
         args.push(OsString::from(format!("{CANONICAL_PREFIX}/tmp")));
 
         args.push(OsString::from("--bind"));
@@ -3216,6 +3226,8 @@ exit 0
                 extra_ro_bind_dirs: &[],
                 extra_ld_library_paths: &[],
                 controlled_ld_preload: None,
+            emit_dir_override: None,
+            tmp_dir_override: None,
             };
             build_bwrap_rustc_command(&spec)
         };
@@ -3511,6 +3523,8 @@ fn main() {
                 extra_ro_bind_dirs: &[],
                 extra_ld_library_paths: &[],
                 controlled_ld_preload: None,
+            emit_dir_override: None,
+            tmp_dir_override: None,
             };
             build_bwrap_rustc_command(&spec)
         };
@@ -3964,6 +3978,8 @@ fn main() {{
                 extra_ro_bind_dirs: &[],
                 extra_ld_library_paths: &[],
                 controlled_ld_preload: None,
+            emit_dir_override: None,
+            tmp_dir_override: None,
             };
             let (mut cmd, _cg_guard, _seccomp_guard) =
                 build_bwrap_rustc_command(&spec).unwrap();
@@ -4030,6 +4046,8 @@ fn main() {{
             extra_ro_bind_dirs: &[],
             extra_ld_library_paths: &[],
             controlled_ld_preload: None,
+            emit_dir_override: None,
+            tmp_dir_override: None,
         };
         let (cmd_off, _, seccomp_guard_off) = build_bwrap_rustc_command(&spec_off).unwrap();
         assert!(seccomp_guard_off.is_none());
@@ -4129,6 +4147,8 @@ fn main() {{
             extra_ro_bind_dirs: &[],
             extra_ld_library_paths: &[],
             controlled_ld_preload: None,
+            emit_dir_override: None,
+            tmp_dir_override: None,
         };
         let (cmd, _, _seccomp_guard) = build_bwrap_rustc_command(&spec).unwrap();
         let argv: Vec<String> = cmd
@@ -4227,6 +4247,8 @@ fn main() {{
             extra_ro_bind_dirs: &[],
             extra_ld_library_paths: &[],
             controlled_ld_preload: None,
+            emit_dir_override: None,
+            tmp_dir_override: None,
         };
         let (cmd, _, _seccomp_guard) = build_bwrap_rustc_command(&spec).unwrap();
         let argv: Vec<String> = cmd
@@ -4304,6 +4326,8 @@ fn main() {{
             extra_ro_bind_dirs: &[],
             extra_ld_library_paths: &[],
             controlled_ld_preload: None,
+            emit_dir_override: None,
+            tmp_dir_override: None,
         };
         let (cmd, _, _seccomp_guard) = build_bwrap_rustc_command(&spec).unwrap();
         let argv: Vec<String> = cmd
@@ -4536,6 +4560,8 @@ pub const GEN: &str = include_str!(concat!(env!("OUT_DIR"), "/gen.txt"));
                 extra_ro_bind_dirs: &[],
                 extra_ld_library_paths: &[],
                 controlled_ld_preload: None,
+            emit_dir_override: None,
+            tmp_dir_override: None,
             };
             build_bwrap_rustc_command(&spec)
         };
@@ -4624,6 +4650,8 @@ pub const GEN: &str = include_str!(concat!(env!("OUT_DIR"), "/gen.txt"));
                 extra_ro_bind_dirs: &[],
                 extra_ld_library_paths: &[],
                 controlled_ld_preload: None,
+            emit_dir_override: None,
+            tmp_dir_override: None,
             };
             let (cmd, _, _seccomp_guard) = build_bwrap_rustc_command(&spec).unwrap();
             cmd.as_std()
@@ -4803,6 +4831,8 @@ pub const GEN: &str = include_str!(concat!(env!("OUT_DIR"), "/gen.txt"));
                 extra_ro_bind_dirs: &[],
                 extra_ld_library_paths: &[],
                 controlled_ld_preload: None,
+            emit_dir_override: None,
+            tmp_dir_override: None,
             };
             let (cmd, _, _) = build_bwrap_rustc_command(&spec)?;
             Ok(cmd
@@ -4968,6 +4998,8 @@ pub const GEN: &str = include_str!(concat!(env!("OUT_DIR"), "/gen.txt"));
                 extra_ro_bind_dirs: &[],
                 extra_ld_library_paths: &[],
                 controlled_ld_preload: None,
+            emit_dir_override: None,
+            tmp_dir_override: None,
             };
             let (cmd, _, _) = build_bwrap_rustc_command(&spec)?;
             Ok(cmd
@@ -5609,6 +5641,8 @@ pub const GEN: &str = include_str!(concat!(env!("OUT_DIR"), "/gen.txt"));
             extra_ro_bind_dirs: &[],
             extra_ld_library_paths: &[],
             controlled_ld_preload: None,
+            emit_dir_override: None,
+            tmp_dir_override: None,
         };
         let (cmd, _, _) = build_bwrap_rustc_command(&spec).unwrap();
         let argv: Vec<String> = cmd
@@ -5748,6 +5782,8 @@ exit 0
             extra_ro_bind_dirs: &[],
             extra_ld_library_paths: &[],
             controlled_ld_preload: None,
+            emit_dir_override: None,
+            tmp_dir_override: None,
         };
         let (mut cmd, _cg, _sec) = build_bwrap_rustc_command(&spec).unwrap();
         let out = cmd.output().await.unwrap();
@@ -5826,6 +5862,8 @@ exit 0
             extra_ro_bind_dirs: &extra_ro,
             extra_ld_library_paths: &extra_ld,
             controlled_ld_preload: Some(controlled_preload),
+            emit_dir_override: None,
+            tmp_dir_override: None,
         };
         let (cmd, _, _) = build_bwrap_rustc_command(&spec).unwrap();
         let argv: Vec<String> = cmd

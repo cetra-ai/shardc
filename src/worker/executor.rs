@@ -6923,8 +6923,32 @@ fn should_filter_worker_env_key(key: &str, is_rustdoc_test: bool) -> bool {
 
 enum StderrPipelineMode {
     NormalPipeline(tokio::sync::mpsc::Sender<PipelinedMetadataEmit>),
-    PhaseBSuppressEmit(Option<tokio::sync::oneshot::Sender<()>>),
+    ParallelFastRmeta {
+        pipelined_tx: tokio::sync::mpsc::Sender<PipelinedMetadataEmit>,
+        phase_b_done_tx: Option<tokio::sync::oneshot::Sender<()>>,
+        rmeta_claimed: Arc<AtomicBool>,
+    },
     Plain,
+}
+
+struct PhaseACancelGuard(Option<tokio::sync::oneshot::Sender<()>>);
+
+impl PhaseACancelGuard {
+    fn new(tx: Option<tokio::sync::oneshot::Sender<()>>) -> Self {
+        Self(tx)
+    }
+
+    fn cancel(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+impl Drop for PhaseACancelGuard {
+    fn drop(&mut self) {
+        self.cancel();
+    }
 }
 
 enum PipelinedReadResult {
@@ -7042,45 +7066,51 @@ fn check_fast_rmeta_digest_mismatch(
     }
 }
 
-struct FastRmetaPhaseAParams<'a> {
-    job_id: &'a str,
-    sandbox: &'a MaterializedSandbox,
-    sandbox_root_str: &'a str,
+struct FastRmetaPhaseAParams {
+    job_id: String,
+    job_dir: PathBuf,
+    ctl_dir: PathBuf,
+    phase_a_emit_dir: PathBuf,
+    phase_a_tmp_dir: PathBuf,
+    sandbox_root_str: String,
     timeout: Duration,
-    bundle: &'a crate::worker::fast_rmeta::FastRmetaBundle,
-    bwrap_bin: &'a Path,
+    bundle: crate::worker::fast_rmeta::FastRmetaBundle,
+    bwrap_bin: PathBuf,
     max_job_fsize_bytes: u64,
-    helper_exe: Option<&'a Path>,
-    cgroup_cpu: &'a crate::worker::cgroup::CgroupCpuController,
+    helper_exe: Option<PathBuf>,
+    cgroup_cpu: crate::worker::cgroup::CgroupCpuController,
     seccomp_mode: crate::worker::seccomp::SeccompMode,
-    derived_sysroot: &'a Path,
-    base_env_vars: &'a [(String, String)],
-    phase_a_spawn_args: &'a [String],
-    in_sandbox_cwd: &'a str,
-    real_manifest_dir_mount: Option<&'a str>,
-    real_out_dir_mount: Option<&'a str>,
-    real_ws_manifest_root: Option<&'a str>,
-    canonical_ws_rel_dir: Option<&'a str>,
+    derived_sysroot: PathBuf,
+    base_env_vars: Vec<(String, String)>,
+    phase_a_spawn_args: Vec<String>,
+    in_sandbox_cwd: String,
+    real_manifest_dir_mount: Option<String>,
+    real_out_dir_mount: Option<String>,
+    real_ws_manifest_root: Option<String>,
+    canonical_ws_rel_dir: Option<String>,
     current_held_slots: u32,
     min_memory_bytes: u64,
-    pipelined_tx: &'a tokio::sync::mpsc::Sender<PipelinedMetadataEmit>,
-    cas_uploader: &'a Arc<dyn OutputUploader>,
-    pipelined_uploaded_digests: &'a Arc<std::sync::Mutex<HashSet<String>>>,
+    pipelined_tx: tokio::sync::mpsc::Sender<PipelinedMetadataEmit>,
+    cas_uploader: Arc<dyn OutputUploader>,
+    pipelined_uploaded_digests: Arc<std::sync::Mutex<HashSet<String>>>,
+    rmeta_claimed: Arc<AtomicBool>,
+    cancel_rx: tokio::sync::oneshot::Receiver<()>,
 }
 
-#[allow(clippy::result_large_err)]
-async fn run_fast_rmeta_phase_a<F: std::future::Future<Output = ()>>(
-    params: FastRmetaPhaseAParams<'_>,
-    mut cancel_fut: std::pin::Pin<&mut F>,
-    mut sleep: std::pin::Pin<&mut tokio::time::Sleep>,
-) -> Result<Option<(String, String)>, ExecutionOutcome> {
+async fn run_fast_rmeta_phase_a_parallel(
+    params: FastRmetaPhaseAParams,
+) -> Option<(String, String)> {
+    let mut cancel_rx = params.cancel_rx;
+    let sleep = tokio::time::sleep(params.timeout);
+    tokio::pin!(sleep);
+
     let (extra_env, phase_a_ld_preload) =
-        crate::worker::fast_rmeta::build_fast_rmeta_phase_a_env(params.bundle);
-    let mut phase_a_env = params.base_env_vars.to_vec();
+        crate::worker::fast_rmeta::build_fast_rmeta_phase_a_env(&params.bundle);
+    let mut phase_a_env = params.base_env_vars;
     phase_a_env.extend(extra_env);
 
     let private_fifo = match crate::jobserver::PrivateJobserverFifo::create(
-        params.sandbox.ctl_dir.join("fast_rmeta_jobserver.fifo"),
+        params.ctl_dir.join("fast_rmeta_jobserver.fifo"),
         params.current_held_slots,
     ) {
         Ok(f) => f,
@@ -7090,18 +7120,18 @@ async fn run_fast_rmeta_phase_a<F: std::future::Future<Output = ()>>(
                 error = %e,
                 "fast-rmeta Phase A failed creating private jobserver FIFO; falling back to stock"
             );
-            return Ok(None);
+            return None;
         }
     };
     let in_sandbox_fifo = format!("{CANONICAL_PREFIX}/ctl/fast_rmeta_jobserver.fifo");
     let extra_ro_bind_dirs = [params.bundle.root_dir.as_path()];
     let extra_ld_library_paths = [params.bundle.lib_dir.as_path()];
     let spec = BwrapMountSpec {
-        bwrap_bin: params.bwrap_bin,
-        job_dir: &params.sandbox.job_dir,
-        ctl_dir: &params.sandbox.ctl_dir,
+        bwrap_bin: &params.bwrap_bin,
+        job_dir: &params.job_dir,
+        ctl_dir: &params.ctl_dir,
         rustc_bin: &params.bundle.rustc_bin,
-        rustc_sysroot: params.derived_sysroot,
+        rustc_sysroot: &params.derived_sysroot,
         lld_driver_host_exe: None,
         lld_bin_host: None,
         dsymutil_bin_host: None,
@@ -7114,23 +7144,25 @@ async fn run_fast_rmeta_phase_a<F: std::future::Future<Output = ()>>(
         mount_emit_dir: true,
         doctest_capture_host_exe: None,
         doctest_capture_host_dir: None,
-        cargo_locate_host_exe: params.helper_exe,
+        cargo_locate_host_exe: params.helper_exe.as_deref(),
         env_vars: &phase_a_env,
         jobserver_fifo_in_sandbox: Some(&in_sandbox_fifo),
-        in_sandbox_cwd: params.in_sandbox_cwd,
-        in_sandbox_args: params.phase_a_spawn_args,
+        in_sandbox_cwd: &params.in_sandbox_cwd,
+        in_sandbox_args: &params.phase_a_spawn_args,
         max_job_fsize_bytes: params.max_job_fsize_bytes,
-        real_manifest_dir_mount: params.real_manifest_dir_mount,
-        real_out_dir_mount: params.real_out_dir_mount,
-        real_ws_manifest_root: params.real_ws_manifest_root,
-        canonical_ws_rel_dir: params.canonical_ws_rel_dir,
+        real_manifest_dir_mount: params.real_manifest_dir_mount.as_deref(),
+        real_out_dir_mount: params.real_out_dir_mount.as_deref(),
+        real_ws_manifest_root: params.real_ws_manifest_root.as_deref(),
+        canonical_ws_rel_dir: params.canonical_ws_rel_dir.as_deref(),
         cpu_slots: params.current_held_slots,
         min_memory_bytes: params.min_memory_bytes,
-        cgroup_cpu: params.cgroup_cpu,
+        cgroup_cpu: &params.cgroup_cpu,
         seccomp_mode: params.seccomp_mode,
         extra_ro_bind_dirs: &extra_ro_bind_dirs,
         extra_ld_library_paths: &extra_ld_library_paths,
         controlled_ld_preload: Some(phase_a_ld_preload.as_str()),
+        emit_dir_override: Some(&params.phase_a_emit_dir),
+        tmp_dir_override: Some(&params.phase_a_tmp_dir),
     };
     let (mut cmd, cgroup_guard, seccomp_guard) = match build_bwrap_rustc_command(&spec) {
         Ok(v) => v,
@@ -7140,7 +7172,7 @@ async fn run_fast_rmeta_phase_a<F: std::future::Future<Output = ()>>(
                 error = %e,
                 "fast-rmeta Phase A failed constructing bwrap command; falling back to stock"
             );
-            return Ok(None);
+            return None;
         }
     };
     cmd.stdin(Stdio::null())
@@ -7157,14 +7189,14 @@ async fn run_fast_rmeta_phase_a<F: std::future::Future<Output = ()>>(
                 error = %e,
                 "fast-rmeta Phase A failed spawning rustc; falling back to stock"
             );
-            return Ok(None);
+            return None;
         }
     };
     drop(seccomp_guard);
 
     let pid = child.id();
     let stderr_pipe = child.stderr.take().expect("Phase A stderr piped");
-    let emit_dir_c = params.sandbox.emit_dir.clone();
+    let emit_dir_c = params.phase_a_emit_dir.clone();
     let stderr_task = tokio::spawn(async move {
         let mut reader = BoundedStderrLineReader::new(
             stderr_pipe,
@@ -7186,19 +7218,19 @@ async fn run_fast_rmeta_phase_a<F: std::future::Future<Output = ()>>(
 
     let status = tokio::select! {
         biased;
-        _ = &mut cancel_fut => {
+        _ = &mut cancel_rx => {
             kill_child_pg_and_wait(pid, &mut child, &mut pg_guard).await;
-            return Err(ExecutionOutcome::ExecutionError(format!(
-                "job {} cancelled",
-                params.job_id
-            )));
+            drop(cgroup_guard);
+            drop(pg_guard);
+            drop(private_fifo);
+            return None;
         }
         _ = &mut sleep => {
             kill_child_pg_and_wait(pid, &mut child, &mut pg_guard).await;
-            return Err(ExecutionOutcome::ExecutionError(format!(
-                "job {} timed out after {:?}",
-                params.job_id, params.timeout
-            )));
+            drop(cgroup_guard);
+            drop(pg_guard);
+            drop(private_fifo);
+            return None;
         }
         res = child.wait() => {
             pg_guard.disarm_process();
@@ -7213,7 +7245,7 @@ async fn run_fast_rmeta_phase_a<F: std::future::Future<Output = ()>>(
                     drop(cgroup_guard);
                     drop(pg_guard);
                     drop(private_fifo);
-                    return Ok(None);
+                    return None;
                 }
             }
         }
@@ -7221,17 +7253,17 @@ async fn run_fast_rmeta_phase_a<F: std::future::Future<Output = ()>>(
 
     let stderr_res = tokio::select! {
         biased;
-        _ = &mut cancel_fut => {
-            return Err(ExecutionOutcome::ExecutionError(format!(
-                "job {} cancelled",
-                params.job_id
-            )));
+        _ = &mut cancel_rx => {
+            drop(cgroup_guard);
+            drop(pg_guard);
+            drop(private_fifo);
+            return None;
         }
         _ = &mut sleep => {
-            return Err(ExecutionOutcome::ExecutionError(format!(
-                "job {} timed out after {:?}",
-                params.job_id, params.timeout
-            )));
+            drop(cgroup_guard);
+            drop(pg_guard);
+            drop(private_fifo);
+            return None;
         }
         res = stderr_task => res,
     };
@@ -7249,7 +7281,7 @@ async fn run_fast_rmeta_phase_a<F: std::future::Future<Output = ()>>(
                 error = %e,
                 "fast-rmeta Phase A stderr read failed; falling back to stock"
             );
-            return Ok(None);
+            return None;
         }
         Err(e) => {
             tracing::warn!(
@@ -7258,7 +7290,7 @@ async fn run_fast_rmeta_phase_a<F: std::future::Future<Output = ()>>(
                 error = %e,
                 "fast-rmeta Phase A stderr task failed; falling back to stock"
             );
-            return Ok(None);
+            return None;
         }
     };
     let stderr_tail_slice = &stderr_captured[stderr_captured.len().saturating_sub(2048)..];
@@ -7269,7 +7301,7 @@ async fn run_fast_rmeta_phase_a<F: std::future::Future<Output = ()>>(
             stderr_tail = %String::from_utf8_lossy(stderr_tail_slice),
             "fast-rmeta Phase A exited non-zero; falling back to stock"
         );
-        return Ok(None);
+        return None;
     }
     let Some((rel_buf, rel_path, line_buf)) = first_rmeta_line else {
         tracing::warn!(
@@ -7278,11 +7310,16 @@ async fn run_fast_rmeta_phase_a<F: std::future::Future<Output = ()>>(
             stderr_tail = %String::from_utf8_lossy(stderr_tail_slice),
             "fast-rmeta Phase A exited 0 without valid .rmeta artifact line; falling back to stock"
         );
-        return Ok(None);
+        return None;
     };
 
-    let emit_dir_c = params.sandbox.emit_dir.clone();
-    let job_dir_c = params.sandbox.job_dir.clone();
+    // If Phase B already emitted .rmeta, skip reading/uploading.
+    if params.rmeta_claimed.load(Ordering::Acquire) {
+        return None;
+    }
+
+    let emit_dir_c = params.phase_a_emit_dir.clone();
+    let job_dir_c = params.job_dir.clone();
     let rel_buf_c = rel_buf.clone();
     let read_item = match tokio::task::spawn_blocking(move || {
         read_and_hash_pipelined_rmeta(&emit_dir_c, &rel_buf_c, &job_dir_c)
@@ -7297,7 +7334,7 @@ async fn run_fast_rmeta_phase_a<F: std::future::Future<Output = ()>>(
                 error = %e,
                 "fast-rmeta Phase A failed reading .rmeta artifact; falling back to stock"
             );
-            return Ok(None);
+            return None;
         }
         Err(e) => {
             tracing::warn!(
@@ -7306,7 +7343,7 @@ async fn run_fast_rmeta_phase_a<F: std::future::Future<Output = ()>>(
                 error = %e,
                 "fast-rmeta Phase A .rmeta read task panicked; falling back to stock"
             );
-            return Ok(None);
+            return None;
         }
     };
 
@@ -7322,19 +7359,13 @@ async fn run_fast_rmeta_phase_a<F: std::future::Future<Output = ()>>(
         } => {
             let upload_res = tokio::select! {
                 biased;
-                _ = &mut cancel_fut => {
+                _ = &mut cancel_rx => {
                     drop(temp_path);
-                    return Err(ExecutionOutcome::ExecutionError(format!(
-                        "job {} cancelled",
-                        params.job_id
-                    )));
+                    return None;
                 }
                 _ = &mut sleep => {
                     drop(temp_path);
-                    return Err(ExecutionOutcome::ExecutionError(format!(
-                        "job {} timed out after {:?}",
-                        params.job_id, params.timeout
-                    )));
+                    return None;
                 }
                 res = params.cas_uploader.upload_pipelined_file(
                     &digest,
@@ -7350,7 +7381,7 @@ async fn run_fast_rmeta_phase_a<F: std::future::Future<Output = ()>>(
                     error = %e,
                     "fast-rmeta Phase A failed uploading .rmeta artifact; falling back to stock"
                 );
-                return Ok(None);
+                return None;
             }
             params
                 .pipelined_uploaded_digests
@@ -7361,7 +7392,16 @@ async fn run_fast_rmeta_phase_a<F: std::future::Future<Output = ()>>(
         }
     };
 
-    let json_artifact_line = normalize_worker_stderr(&line_buf, params.sandbox_root_str);
+    // Atomically claim the single pipelined .rmeta emit slot; if Phase B beat us, skip emit.
+    if params
+        .rmeta_claimed
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return None;
+    }
+
+    let json_artifact_line = normalize_worker_stderr(&line_buf, &params.sandbox_root_str);
     if let Err(e) = params
         .pipelined_tx
         .send(PipelinedMetadataEmit {
@@ -7382,10 +7422,10 @@ async fn run_fast_rmeta_phase_a<F: std::future::Future<Output = ()>>(
             error = %e,
             "fast-rmeta Phase A failed sending pipelined metadata event; falling back to stock"
         );
-        return Ok(None);
+        return None;
     }
 
-    Ok(Some((rel_path, digest)))
+    Some((rel_path, digest))
 }
 
 fn should_strip_dtlto_env_key(key: &str) -> bool {
@@ -8195,6 +8235,9 @@ impl Executor for LocalProcessExecutor {
             Arc::new(std::sync::Mutex::new(HashSet::new()));
         let mut fast_rmeta_cfg_opt = ctx.fast_rmeta.take();
         let mut phase_a_emitted: Option<(String, String)> = None;
+        let mut phase_a_handle: Option<tokio::task::JoinHandle<Option<(String, String)>>> = None;
+        let mut phase_a_cancel_guard = PhaseACancelGuard::new(None);
+        let mut phase_a_rmeta_claimed: Option<Arc<AtomicBool>> = None;
         let derived_sysroot = sysroot_lld_env
             .as_ref()
             .map(|e| e.rustc_sysroot.clone())
@@ -8572,47 +8615,63 @@ impl Executor for LocalProcessExecutor {
                     phase_a_spawn_args.as_deref(),
                     pipelined_tx_opt.as_ref(),
                 ) {
-                    let phase_a_res = run_fast_rmeta_phase_a(
-                        FastRmetaPhaseAParams {
-                            job_id: &ctx.job_id,
-                            sandbox: &ctx.sandbox,
-                            sandbox_root_str,
-                            timeout: ctx.timeout,
-                            bundle: &fast_cfg.bundle,
-                            bwrap_bin,
-                            max_job_fsize_bytes,
-                            helper_exe: helper_exe.or(self.helper_exe.as_deref()),
-                            cgroup_cpu,
-                            seccomp_mode,
-                            derived_sysroot: &derived_sysroot,
-                            base_env_vars: &env_vars,
-                            phase_a_spawn_args: phase_a_args,
-                            in_sandbox_cwd: &in_sandbox_cwd,
-                            real_manifest_dir_mount,
-                            real_out_dir_mount,
-                            real_ws_manifest_root,
-                            canonical_ws_rel_dir,
-                            current_held_slots,
-                            min_memory_bytes: ctx.min_memory_bytes,
-                            pipelined_tx,
-                            cas_uploader: &cas_uploader,
-                            pipelined_uploaded_digests: &pipelined_uploaded_digests,
-                        },
-                        cancel_fut.as_mut(),
-                        sleep.as_mut(),
-                    )
-                    .await;
-                    match phase_a_res {
-                        Ok(res) => phase_a_emitted = res,
-                        Err(outcome) => return outcome,
-                    }
-                    if let Err(e) = crate::worker::fast_rmeta::clean_sandbox_emit_and_tmp(
-                        &ctx.sandbox.emit_dir,
-                        &ctx.sandbox.tmp_dir,
-                    ) {
-                        return ExecutionOutcome::ExecutionError(format!(
-                            "failed cleaning sandbox emit/tmp after fast-rmeta Phase A: {e}"
-                        ));
+                    let phase_a_emit_dir = ctx.sandbox.job_dir.join("emit_fast_rmeta");
+                    let phase_a_tmp_dir = ctx.sandbox.job_dir.join("tmp_fast_rmeta");
+                    match std::fs::create_dir_all(&phase_a_emit_dir)
+                        .and_then(|_| std::fs::create_dir_all(&phase_a_tmp_dir))
+                    {
+                        Ok(()) => {
+                            let rmeta_claimed = Arc::new(AtomicBool::new(false));
+                            let (phase_a_cancel_tx, phase_a_cancel_rx) =
+                                tokio::sync::oneshot::channel();
+                            phase_a_cancel_guard = PhaseACancelGuard::new(Some(phase_a_cancel_tx));
+                            phase_a_rmeta_claimed = Some(Arc::clone(&rmeta_claimed));
+                            phase_a_handle = Some(tokio::spawn(run_fast_rmeta_phase_a_parallel(
+                                FastRmetaPhaseAParams {
+                                    job_id: ctx.job_id.clone(),
+                                    job_dir: ctx.sandbox.job_dir.clone(),
+                                    ctl_dir: ctx.sandbox.ctl_dir.clone(),
+                                    phase_a_emit_dir,
+                                    phase_a_tmp_dir,
+                                    sandbox_root_str: sandbox_root_str.to_string(),
+                                    timeout: ctx.timeout,
+                                    bundle: fast_cfg.bundle.clone(),
+                                    bwrap_bin: bwrap_bin.to_path_buf(),
+                                    max_job_fsize_bytes,
+                                    helper_exe: helper_exe
+                                        .or(self.helper_exe.as_deref())
+                                        .map(Path::to_path_buf),
+                                    cgroup_cpu: cgroup_cpu.clone(),
+                                    seccomp_mode,
+                                    derived_sysroot: derived_sysroot.clone(),
+                                    base_env_vars: env_vars.clone(),
+                                    phase_a_spawn_args: phase_a_args.to_vec(),
+                                    in_sandbox_cwd: in_sandbox_cwd.clone(),
+                                    real_manifest_dir_mount: real_manifest_dir_mount
+                                        .map(str::to_string),
+                                    real_out_dir_mount: real_out_dir_mount.map(str::to_string),
+                                    real_ws_manifest_root: real_ws_manifest_root
+                                        .map(str::to_string),
+                                    canonical_ws_rel_dir: canonical_ws_rel_dir.map(str::to_string),
+                                    current_held_slots,
+                                    min_memory_bytes: ctx.min_memory_bytes,
+                                    pipelined_tx: pipelined_tx.clone(),
+                                    cas_uploader: Arc::clone(&cas_uploader),
+                                    pipelined_uploaded_digests: Arc::clone(
+                                        &pipelined_uploaded_digests,
+                                    ),
+                                    rmeta_claimed,
+                                    cancel_rx: phase_a_cancel_rx,
+                                },
+                            )));
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                job_id = %ctx.job_id,
+                                error = %e,
+                                "failed creating isolated fast-rmeta Phase A dirs; falling back to stock"
+                            );
+                        }
                     }
                 }
 
@@ -8628,14 +8687,14 @@ impl Executor for LocalProcessExecutor {
                     }
                 };
                 let in_sandbox_fifo = format!("{CANONICAL_PREFIX}/ctl/jobserver.fifo");
-                let phase_b_ld_preload = if phase_a_emitted.is_some() {
+                let phase_b_ld_preload = if phase_a_handle.is_some() {
                     fast_rmeta_armed.as_ref().map(|c| {
                         crate::worker::fast_rmeta::build_fast_rmeta_phase_b_ld_preload(&c.bundle)
                     })
                 } else {
                     None
                 };
-                let phase_b_ro_dirs: Vec<&Path> = if phase_a_emitted.is_some() {
+                let phase_b_ro_dirs: Vec<&Path> = if phase_a_handle.is_some() {
                     fast_rmeta_armed
                         .as_ref()
                         .map(|c| vec![c.bundle.root_dir.as_path()])
@@ -8690,6 +8749,8 @@ impl Executor for LocalProcessExecutor {
                     extra_ro_bind_dirs: &phase_b_ro_dirs,
                     extra_ld_library_paths: &[],
                     controlled_ld_preload: phase_b_ld_preload.as_deref(),
+                    emit_dir_override: None,
+                    tmp_dir_override: None,
                 };
                 match build_bwrap_rustc_command(&spec) {
                     Ok((c, cg_guard, seccomp_guard)) => (
@@ -8930,12 +8991,24 @@ impl Executor for LocalProcessExecutor {
 
         let stdout_task =
             tokio::spawn(async move { read_pipe_bounded(stdout_pipe, MAX_RUSTC_STDIO_BYTES).await });
-        let (mut stderr_mode, pipelined_rmeta_expected) = if phase_a_emitted.is_some() {
-            drop(pipelined_tx_opt.take());
+        let (mut stderr_mode, pipelined_rmeta_expected) = if let Some(rmeta_claimed) =
+            phase_a_rmeta_claimed.take()
+        {
             let phase_b_done_tx = fast_rmeta_armed
                 .as_mut()
                 .and_then(|c| c.phase_b_frontend_done_tx.take());
-            (StderrPipelineMode::PhaseBSuppressEmit(phase_b_done_tx), true)
+            if let Some(pipelined_tx) = pipelined_tx_opt.take() {
+                (
+                    StderrPipelineMode::ParallelFastRmeta {
+                        pipelined_tx,
+                        phase_b_done_tx,
+                        rmeta_claimed,
+                    },
+                    true,
+                )
+            } else {
+                (StderrPipelineMode::Plain, false)
+            }
         } else if can_pipeline_rmeta {
             if let Some(pipelined_tx) = pipelined_tx_opt.take() {
                 (StderrPipelineMode::NormalPipeline(pipelined_tx), true)
@@ -8969,7 +9042,7 @@ impl Executor for LocalProcessExecutor {
                         StderrPipelineMode::NormalPipeline(_) => {
                             pipelined_events < MAX_PIPELINED_METADATA_EVENTS
                         }
-                        StderrPipelineMode::PhaseBSuppressEmit(_) => {
+                        StderrPipelineMode::ParallelFastRmeta { .. } => {
                             !rmeta_emitted_c.load(Ordering::Acquire)
                         }
                         StderrPipelineMode::Plain => false,
@@ -8986,101 +9059,115 @@ impl Executor for LocalProcessExecutor {
                     }
                     pipelined_events += 1;
                     rmeta_emitted_c.store(true, Ordering::Release);
-                    match &mut stderr_mode {
-                        StderrPipelineMode::PhaseBSuppressEmit(tx) => {
-                            if let Some(t) = tx.take() {
-                                let _ = t.send(());
+                    let emit_tx_opt = match &mut stderr_mode {
+                        StderrPipelineMode::ParallelFastRmeta {
+                            pipelined_tx,
+                            phase_b_done_tx,
+                            rmeta_claimed,
+                        } => {
+                            if rmeta_claimed
+                                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                                .is_ok()
+                            {
+                                let _ = phase_b_done_tx.take();
+                                Some(pipelined_tx)
+                            } else {
+                                if let Some(t) = phase_b_done_tx.take() {
+                                    let _ = t.send(());
+                                }
+                                None
                             }
                         }
-                        StderrPipelineMode::NormalPipeline(pipelined_tx) => {
-                            let emit_dir_c = emit_dir.clone();
-                            let rel_buf_c = rel_buf.clone();
-                            let job_dir_c = job_dir.clone();
-                            let read_res = tokio::task::spawn_blocking(move || {
-                                read_and_hash_pipelined_rmeta(&emit_dir_c, &rel_buf_c, &job_dir_c)
-                            })
-                            .await;
-                            let read_item = match read_res {
-                                Ok(Ok(item)) => item,
-                                Ok(Err(e)) => {
+                        StderrPipelineMode::NormalPipeline(pipelined_tx) => Some(pipelined_tx),
+                        StderrPipelineMode::Plain => None,
+                    };
+                    if let Some(pipelined_tx) = emit_tx_opt {
+                        let emit_dir_c = emit_dir.clone();
+                        let rel_buf_c = rel_buf.clone();
+                        let job_dir_c = job_dir.clone();
+                        let read_res = tokio::task::spawn_blocking(move || {
+                            read_and_hash_pipelined_rmeta(&emit_dir_c, &rel_buf_c, &job_dir_c)
+                        })
+                        .await;
+                        let read_item = match read_res {
+                            Ok(Ok(item)) => item,
+                            Ok(Err(e)) => {
+                                tracing::warn!(
+                                    rel_path = %rel_path,
+                                    max_bytes = MAX_PIPELINED_RMETA_BYTES,
+                                    error = %e,
+                                    "skipping pipelined .rmeta artifact"
+                                );
+                                continue;
+                            }
+                            Err(e) => {
+                                tracing::debug!(
+                                    rel_path = %rel_path,
+                                    error = %e,
+                                    "pipelined .rmeta read task failed"
+                                );
+                                continue;
+                            }
+                        };
+                        let (digest, size_bytes, inline_blob) = match read_item {
+                            PipelinedReadResult::Inline { digest, data } => {
+                                let size_bytes = data.len() as u64;
+                                (
+                                    digest.clone(),
+                                    size_bytes,
+                                    Some(encode_inline_blob(digest, data)),
+                                )
+                            }
+                            PipelinedReadResult::File {
+                                digest,
+                                size_bytes,
+                                temp_path,
+                            } => {
+                                let upload_res = uploader_c
+                                    .upload_pipelined_file(
+                                        &digest,
+                                        temp_path.to_path_buf(),
+                                        size_bytes,
+                                    )
+                                    .await;
+                                drop(temp_path);
+                                if let Err(e) = upload_res {
                                     tracing::warn!(
-                                        rel_path = %rel_path,
+                                        %digest,
                                         max_bytes = MAX_PIPELINED_RMETA_BYTES,
                                         error = %e,
-                                        "skipping pipelined .rmeta artifact"
+                                        "failed uploading pipelined .rmeta artifact"
                                     );
                                     continue;
                                 }
-                                Err(e) => {
-                                    tracing::debug!(
-                                        rel_path = %rel_path,
-                                        error = %e,
-                                        "pipelined .rmeta read task failed"
-                                    );
-                                    continue;
-                                }
-                            };
-                            let (digest, size_bytes, inline_blob) = match read_item {
-                                PipelinedReadResult::Inline { digest, data } => {
-                                    let size_bytes = data.len() as u64;
-                                    (
-                                        digest.clone(),
-                                        size_bytes,
-                                        Some(encode_inline_blob(digest, data)),
-                                    )
-                                }
-                                PipelinedReadResult::File {
+                                uploaded_digests_c
+                                    .lock()
+                                    .expect("pipelined_uploaded_digests mutex poisoned")
+                                    .insert(digest.clone());
+                                (digest, size_bytes, None)
+                            }
+                        };
+                        let json_artifact_line =
+                            normalize_worker_stderr(&line_buf, &sandbox_root);
+                        if let Err(e) = pipelined_tx
+                            .send(PipelinedMetadataEmit {
+                                metadata: OutputFile {
+                                    rel_path,
                                     digest,
                                     size_bytes,
-                                    temp_path,
-                                } => {
-                                    let upload_res = uploader_c
-                                        .upload_pipelined_file(
-                                            &digest,
-                                            temp_path.to_path_buf(),
-                                            size_bytes,
-                                        )
-                                        .await;
-                                    drop(temp_path);
-                                    if let Err(e) = upload_res {
-                                        tracing::warn!(
-                                            %digest,
-                                            max_bytes = MAX_PIPELINED_RMETA_BYTES,
-                                            error = %e,
-                                            "failed uploading pipelined .rmeta artifact"
-                                        );
-                                        continue;
-                                    }
-                                    uploaded_digests_c
-                                        .lock()
-                                        .expect("pipelined_uploaded_digests mutex poisoned")
-                                        .insert(digest.clone());
-                                    (digest, size_bytes, None)
-                                }
-                            };
-                            let json_artifact_line =
-                                normalize_worker_stderr(&line_buf, &sandbox_root);
-                            if let Err(e) = pipelined_tx
-                                .send(PipelinedMetadataEmit {
-                                    metadata: OutputFile {
-                                        rel_path,
-                                        digest,
-                                        size_bytes,
-                                        is_executable: false,
-                                    },
-                                    json_artifact_line,
-                                    inline_blob,
-                                    defer_slot_release: false,
-                                })
-                                .await
-                            {
-                                tracing::debug!(
-                                    error = %e,
-                                    "failed sending pipelined metadata event"
-                                );
-                            }
+                                    is_executable: false,
+                                },
+                                json_artifact_line,
+                                inline_blob,
+                                defer_slot_release: false,
+                            })
+                            .await
+                        {
+                            tracing::debug!(
+                                error = %e,
+                                "failed sending pipelined metadata event"
+                            );
                         }
-                        StderrPipelineMode::Plain => {}
                     }
                 }
                 Ok::<Vec<u8>, std::io::Error>(reader.into_captured())
@@ -9937,6 +10024,12 @@ impl Executor for LocalProcessExecutor {
             res = stderr_task => res,
         };
         pg_guard.disarm_readers();
+        phase_a_cancel_guard.cancel();
+        if let Some(handle) = phase_a_handle.take()
+            && let Ok(emitted) = handle.await
+        {
+            phase_a_emitted = emitted;
+        }
         let stderr_raw = match stderr_res {
             Ok(Ok(bytes)) => bytes,
             Ok(Err(e)) => {
@@ -25897,6 +25990,7 @@ printf '{"$message_type":"artifact","artifact":"/__shardc__/emit/libdemo.rmeta",
 "#;
         let phase_b_script = r#"#!/bin/sh
 set -eu
+sleep 0.15
 if [ -e /__shardc__/emit/stale_phase_a.tmp ] || [ -e /__shardc__/tmp/stale_phase_a_tmp ] || [ -e /__shardc__/emit/libdemo.rmeta ]; then
   echo "stale Phase A artifacts survived into Phase B" >&2
   exit 3
@@ -26015,6 +26109,7 @@ printf '{"$message_type":"artifact","artifact":"/__shardc__/emit/libdemo.rmeta",
 "#;
         let phase_b_script = r#"#!/bin/sh
 set -eu
+sleep 0.15
 printf 'stock-rmeta-bytes' > /__shardc__/emit/libdemo.rmeta
 printf 'stock-rlib-bytes' > /__shardc__/emit/libdemo.rlib
 printf '{"$message_type":"artifact","artifact":"/__shardc__/emit/libdemo.rmeta","emit":"metadata"}\n' >&2
@@ -26216,6 +26311,7 @@ printf '{"$message_type":"artifact","artifact":"/__shardc__/emit/libdemo.rmeta",
 "#;
         let phase_b_script = r#"#!/bin/sh
 set -eu
+sleep 0.15
 echo "error[E0382]: borrow of moved value" >&2
 exit 1
 "#;
