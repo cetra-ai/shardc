@@ -1020,6 +1020,24 @@ fn spawn_s3_delete_guards(state: &Arc<CoordinatorState>, s3_guards: Vec<S3Inflig
     });
 }
 
+fn compute_linked_binary_group(req: &ExecuteRequest) -> String {
+    let crate_name = extract_crate_name_from_execute_request(req);
+    if crate_name.is_empty() || req.target_triple.is_empty() {
+        return String::new();
+    }
+    if crate_name.starts_with("build_script_")
+        && let Some(pkg) = req
+            .normalized_env
+            .iter()
+            .find(|e| e.key == "CARGO_PKG_NAME")
+            .map(|e| e.value.as_str())
+            .filter(|v| !v.is_empty())
+    {
+        return format!("{crate_name}:{pkg}@{}", req.target_triple);
+    }
+    format!("{crate_name}@{}", req.target_triple)
+}
+
 fn store_linked_binary_action_cache_entry(
     state: &Arc<CoordinatorState>,
     caller_namespace: &str,
@@ -1027,12 +1045,7 @@ fn store_linked_binary_action_cache_entry(
     req: &ExecuteRequest,
     result: &ActionResult,
 ) -> bool {
-    let crate_name = extract_crate_name_from_execute_request(req);
-    let binary_group = if !crate_name.is_empty() && !req.target_triple.is_empty() {
-        format!("{crate_name}@{}", req.target_triple)
-    } else {
-        String::new()
-    };
+    let binary_group = compute_linked_binary_group(req);
     match state.action_cache.put_in_linked_binary(
         caller_namespace,
         action_key,
@@ -41051,5 +41064,53 @@ mod tests {
         assert!(aborted_uploads.lock().unwrap().contains(&req_bad.upload_id));
 
         srv_handle.abort();
+    }
+
+    #[test]
+    fn build_script_binary_group_scoped_by_cargo_pkg_name() {
+        use crate::proto::EnvVar;
+
+        let make_req = |crate_name: &str, pkg_name: Option<&str>| {
+            let mut req = sample_execute_request(Vec::new(), None);
+            req.normalized_args = vec![
+                "--crate-name".to_string(),
+                crate_name.to_string(),
+                "--crate-type".to_string(),
+                "bin".to_string(),
+                "/__shardc__/build.rs".to_string(),
+            ];
+            if let Some(pkg) = pkg_name {
+                req.normalized_env = vec![EnvVar {
+                    key: "CARGO_PKG_NAME".to_string(),
+                    value: pkg.to_string(),
+                }];
+            }
+            req
+        };
+
+        assert_eq!(
+            compute_linked_binary_group(&make_req("build_script_build", Some("lindera-ipadic"))),
+            "build_script_build:lindera-ipadic@x86_64-unknown-linux-gnu"
+        );
+        assert_eq!(
+            compute_linked_binary_group(&make_req("build_script_build", Some("serde"))),
+            "build_script_build:serde@x86_64-unknown-linux-gnu"
+        );
+        assert_eq!(
+            compute_linked_binary_group(&make_req("build_script_main", Some("foo"))),
+            "build_script_main:foo@x86_64-unknown-linux-gnu"
+        );
+        assert_eq!(
+            compute_linked_binary_group(&make_req("build_script_build", None)),
+            "build_script_build@x86_64-unknown-linux-gnu"
+        );
+        assert_eq!(
+            compute_linked_binary_group(&make_req("build_script_build", Some(""))),
+            "build_script_build@x86_64-unknown-linux-gnu"
+        );
+        assert_eq!(
+            compute_linked_binary_group(&make_req("databend_query", Some("databend-binaries"))),
+            "databend_query@x86_64-unknown-linux-gnu"
+        );
     }
 }
