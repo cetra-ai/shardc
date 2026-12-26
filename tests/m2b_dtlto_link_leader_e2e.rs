@@ -2639,6 +2639,7 @@ fn main() {
                 }),
                 real_ws_manifest_root: None,
                 post_link_bg_tx: None,
+                fast_rmeta: None,
             },
             cancel_rx,
             uploader.clone(),

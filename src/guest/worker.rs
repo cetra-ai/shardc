@@ -2293,6 +2293,7 @@ async fn execute_rustc_job(
         real_ws_manifest_root: (!req.real_ws_manifest_root.is_empty())
             .then_some(req.real_ws_manifest_root),
         post_link_bg_tx: None,
+        fast_rmeta: None,
     };
 
     let uploader: Arc<dyn OutputUploader> = Arc::new(VsockOutputUploader {
@@ -2332,6 +2333,7 @@ async fn execute_rustc_job(
             inline_outputs,
             dtlto_fallback,
             dtlto_telemetry,
+            fast_rmeta_mismatch: _,
         } => {
             for blob in inline_outputs {
                 let is_executable = result

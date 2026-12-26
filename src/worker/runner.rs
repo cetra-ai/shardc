@@ -13049,6 +13049,7 @@ async fn run_assigned_job(
                     real_ws_manifest_root: (!req.real_ws_manifest_root.is_empty())
                         .then_some(req.real_ws_manifest_root),
                     post_link_bg_tx,
+                    fast_rmeta: None,
                 },
                 exec_cancel_rx,
                 uploader,
@@ -13172,6 +13173,7 @@ async fn run_assigned_job(
                 inline_outputs,
                 dtlto_fallback,
                 dtlto_telemetry,
+                fast_rmeta_mismatch: _,
             } => {
                 if !is_sharded {
                     update_speed_score_completed(&speed_score, base_score);
@@ -18226,6 +18228,7 @@ mod tests {
                             },
                             json_artifact_line: b"{\"artifact\":\"libfoo.rmeta\"}\n".to_vec(),
                             inline_blob: None,
+                            defer_slot_release: false,
                         })
                         .await;
                 }
@@ -18244,6 +18247,7 @@ mod tests {
                     inline_outputs: Vec::new(),
                     dtlto_fallback: false,
                     dtlto_telemetry: None,
+                    fast_rmeta_mismatch: false,
                 }
             }
         }
@@ -24882,6 +24886,7 @@ mod tests {
                         inline_outputs: Vec::new(),
                         dtlto_fallback: false,
                         dtlto_telemetry: None,
+                        fast_rmeta_mismatch: false,
                     }
                 }
             }

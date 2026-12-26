@@ -615,6 +615,7 @@ impl LegacyWorkerHandle {
                                                     min_memory_bytes: 0,
                                                     real_ws_manifest_root: None,
                                                     post_link_bg_tx: None,
+                                                    fast_rmeta: None,
                                                 },
                                                 cancel_rx,
                                                 uploader,
@@ -628,6 +629,7 @@ impl LegacyWorkerHandle {
                                                 inline_outputs,
                                                 dtlto_fallback,
                                                 dtlto_telemetry,
+                                                fast_rmeta_mismatch: _,
                                             } => WorkerToCoordinator {
                                                 msg: Some(worker_to_coordinator::Msg::JobCompleted(
                                                     JobCompleted {

@@ -602,6 +602,7 @@ fn spawn_pipelined_metadata_task(
                         metadata,
                         json_artifact_line,
                         inline_blob: Some(inline_blob),
+                        defer_slot_release: false,
                     })
                     .await;
             }
@@ -625,6 +626,7 @@ fn spawn_pipelined_metadata_task(
                                 metadata,
                                 json_artifact_line,
                                 inline_blob: None,
+                                defer_slot_release: false,
                             })
                             .await;
                     }

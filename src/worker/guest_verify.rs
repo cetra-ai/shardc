@@ -1001,6 +1001,7 @@ impl HostOutputBlobReceiver {
                             inline_outputs: Vec::new(),
                             dtlto_fallback,
                             dtlto_telemetry,
+                            fast_rmeta_mismatch: false,
                         },
                         blobs_to_upload: Vec::new(),
                         _staging_guard: None,
@@ -1228,6 +1229,7 @@ impl HostOutputBlobReceiver {
                         inline_outputs,
                         dtlto_fallback,
                         dtlto_telemetry,
+                        fast_rmeta_mismatch: false,
                     },
                     blobs_to_upload,
                     _staging_guard: if needs_staging_guard {
