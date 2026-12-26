@@ -1284,26 +1284,31 @@ impl LocalActionCache {
         tenant_scope: &str,
         manifest_key: &str,
     ) -> anyhow::Result<Vec<Vec<u8>>> {
-        let mut inner = self
-            .inner
-            .lock()
-            .expect("local action cache mutex poisoned");
-        let row: Option<Vec<u8>> = inner
-            .conn
-            .query_row(
-                "SELECT variants_bin
-                 FROM local_bs_manifests
-                 WHERE coordinator_url = ?1 AND tenant_scope = ?2 AND manifest_key = ?3",
-                params![coordinator_url, tenant_scope, manifest_key],
-                |r| r.get(0),
-            )
-            .optional()?;
+        let row: Option<Vec<u8>> = {
+            let read_conn = self
+                .read_conn
+                .lock()
+                .expect("local action cache read mutex poisoned");
+            read_conn
+                .query_row(
+                    "SELECT variants_bin
+                     FROM local_bs_manifests
+                     WHERE coordinator_url = ?1 AND tenant_scope = ?2 AND manifest_key = ?3",
+                    params![coordinator_url, tenant_scope, manifest_key],
+                    |r| r.get(0),
+                )
+                .optional()?
+        };
         let Some(variants_bin) = row else {
             return Ok(Vec::new());
         };
         match decode_variants_bin(&variants_bin) {
             Ok(variants) => {
                 if !variants.is_empty() {
+                    let mut inner = self
+                        .inner
+                        .lock()
+                        .expect("local action cache mutex poisoned");
                     let ts = inner.next_ts_ns();
                     inner.conn.execute(
                         "UPDATE local_bs_manifests
@@ -1315,6 +1320,10 @@ impl LocalActionCache {
                 Ok(variants)
             }
             Err(_) => {
+                let inner = self
+                    .inner
+                    .lock()
+                    .expect("local action cache mutex poisoned");
                 let _ = inner.conn.execute(
                     "DELETE FROM local_bs_manifests
                      WHERE coordinator_url = ?1 AND tenant_scope = ?2 AND manifest_key = ?3",
@@ -1495,23 +1504,28 @@ impl LocalActionCache {
         tenant_scope: &str,
         concrete_key: &str,
     ) -> anyhow::Result<Option<Vec<u8>>> {
+        let row: Option<Vec<u8>> = {
+            let read_conn = self
+                .read_conn
+                .lock()
+                .expect("local action cache read mutex poisoned");
+            read_conn
+                .query_row(
+                    "SELECT result_bin
+                     FROM local_bs_results
+                     WHERE coordinator_url = ?1 AND tenant_scope = ?2 AND concrete_key = ?3",
+                    params![coordinator_url, tenant_scope, concrete_key],
+                    |r| r.get(0),
+                )
+                .optional()?
+        };
+        let Some(result_bin) = row else {
+            return Ok(None);
+        };
         let mut inner = self
             .inner
             .lock()
             .expect("local action cache mutex poisoned");
-        let row: Option<Vec<u8>> = inner
-            .conn
-            .query_row(
-                "SELECT result_bin
-                 FROM local_bs_results
-                 WHERE coordinator_url = ?1 AND tenant_scope = ?2 AND concrete_key = ?3",
-                params![coordinator_url, tenant_scope, concrete_key],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let Some(result_bin) = row else {
-            return Ok(None);
-        };
         let ts = inner.next_ts_ns();
         inner.conn.execute(
             "UPDATE local_bs_results
@@ -3644,5 +3658,41 @@ mod tests {
             .recent_remote_digests_for_workspace(coord, scope, ws_hit, 10)
             .unwrap();
         assert_eq!(hit_digests, vec![d2, d1]);
+    }
+
+    #[test]
+    fn build_script_get_miss_does_not_block_behind_writer_lock() {
+        use std::sync::{Arc, mpsc};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("local_ac_bs_concurrent.db");
+        let cache = Arc::new(LocalActionCache::open(&db_path, 100, 10 * 1024 * 1024).unwrap());
+
+        let coord = "http://coord.example:50051";
+        let scope = "tenant-bs-concurrent";
+        cache.set_scope_meta(coord, scope, "ep1", 0).unwrap();
+
+        let inner_guard = cache.inner.lock().unwrap();
+        let cache_clone = Arc::clone(&cache);
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let manifest_miss = cache_clone
+                .get_build_script_manifest(coord, scope, "missing-mk")
+                .unwrap();
+            let result_miss = cache_clone
+                .get_build_script_result(coord, scope, "missing-ck")
+                .unwrap();
+            tx.send((manifest_miss, result_miss)).unwrap();
+        });
+
+        let (manifest_miss, result_miss) = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("build-script get() miss blocked behind writer inner lock");
+        assert!(manifest_miss.is_empty());
+        assert!(result_miss.is_none());
+
+        drop(inner_guard);
+        handle.join().unwrap();
     }
 }
