@@ -23,7 +23,8 @@ use crate::client::daemon::{
     ClusterCapabilities, PipelinedMetadataDelivery, RemoteDaemonOutcome,
 };
 use crate::client::dag::{
-    ArtifactKind, BuildRecipe, DagStore, DepEntry, NativeLibSpec, ShadowTaintRecord,
+    ArtifactKind, BuildRecipe, DAG_BUNDLE_VERSION, DagBundle, DagStore, DepEntry, NativeLibSpec,
+    RlibPair, RmetaPair, ShadowTaintRecord,
 };
 use crate::client::env::{
     ClippyEnvOptions, EnvDiscoveryOptions, collect_normalized_env_with_clippy_options,
@@ -497,20 +498,22 @@ pub(crate) fn handle_pipelined_metadata(
         tmp.into_temp_path().persist(&dest).ok()?;
     }
 
-    if let Err(err) = dag_store.record(&delivery.digest, direct_dep_entries) {
+    if let Err(err) = dag_store.record_bundle(
+        &delivery.digest,
+        &DagBundle {
+            v: DAG_BUNDLE_VERSION,
+            deps: direct_dep_entries.to_vec(),
+            native_libs: dag_native_libs.to_vec(),
+            rmeta_pair: None,
+            rlib_pair: None,
+            linked_glibc: None,
+        },
+    ) {
         tracing::warn!(
             error = %err,
             output = %rel_path.display(),
             digest = %delivery.digest,
-            "failed to record pipelined remote DAG entry"
-        );
-    }
-    if let Err(err) = dag_store.record_native_libs(&delivery.digest, dag_native_libs) {
-        tracing::warn!(
-            error = %err,
-            output = %rel_path.display(),
-            digest = %delivery.digest,
-            "failed to record pipelined remote DAG native_libs"
+            "failed to record pipelined remote DAG bundle"
         );
     }
     if let Some(recipe) = host_build_recipe
@@ -1215,74 +1218,114 @@ fn materialize_remote_outputs_with_cas_pins_inner(
     }
 
     // Best-effort DAG recording before returning stdout/stderr to Cargo.
-    let mut emitted = Vec::new();
+    let pair_key = |path: &Path| -> Option<(Option<PathBuf>, std::ffi::OsString)> {
+        let stem = path.file_stem()?;
+        path.file_name().and_then(|f| f.to_str())?;
+        Some((path.parent().map(Path::to_path_buf), stem.to_os_string()))
+    };
+    let mut rmeta_by_stem: HashMap<(Option<PathBuf>, std::ffi::OsString), RmetaPair> =
+        HashMap::new();
+    let mut rlib_by_stem: HashMap<(Option<PathBuf>, std::ffi::OsString), RlibPair> = HashMap::new();
+    if !skip_tainted_rlib_rmeta_overwrite {
+        for entry in &staged {
+            let Some(key) = pair_key(&entry.rel_path) else {
+                continue;
+            };
+            let Some(filename) = entry.rel_path.file_name().and_then(|f| f.to_str()) else {
+                continue;
+            };
+            match entry.kind {
+                ArtifactKind::Rmeta => {
+                    rmeta_by_stem.insert(
+                        key,
+                        RmetaPair {
+                            filename: filename.to_string(),
+                            digest: entry.digest.to_string(),
+                        },
+                    );
+                }
+                ArtifactKind::Rlib => {
+                    rlib_by_stem.insert(
+                        key,
+                        RlibPair {
+                            filename: filename.to_string(),
+                            digest: entry.digest.to_string(),
+                        },
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
     for entry in &staged {
         if skip_tainted_rlib_rmeta_overwrite
             && matches!(entry.kind, ArtifactKind::Rlib | ArtifactKind::Rmeta)
         {
             continue;
         }
+        let is_pipelined_match = pipelined_emitted
+            .is_some_and(|pm| entry.rel_path == pm.rel_path && entry.digest == pm.digest);
         if matches!(entry.kind, ArtifactKind::Rmeta | ArtifactKind::Rlib) {
-            emitted.push((
-                entry.rel_path.clone(),
-                entry.kind,
-                entry.digest.to_string(),
-            ));
-        }
-        if let Some(pm) = pipelined_emitted
-            && entry.rel_path == pm.rel_path
-            && entry.digest == pm.digest
-        {
+            let key = pair_key(&entry.rel_path);
+            let rmeta_pair = if entry.kind == ArtifactKind::Rlib {
+                key.as_ref().and_then(|k| rmeta_by_stem.get(k).cloned())
+            } else {
+                None
+            };
+            let rlib_pair = if entry.kind == ArtifactKind::Rmeta {
+                key.as_ref().and_then(|k| rlib_by_stem.get(k).cloned())
+            } else {
+                None
+            };
+            if is_pipelined_match && rlib_pair.is_none() {
+                continue;
+            }
+            if let Err(err) = dag_store.record_bundle(
+                entry.digest,
+                &DagBundle {
+                    v: DAG_BUNDLE_VERSION,
+                    deps: direct_dep_entries.to_vec(),
+                    native_libs: dag_native_libs.to_vec(),
+                    rmeta_pair,
+                    rlib_pair,
+                    linked_glibc: None,
+                },
+            ) {
+                tracing::warn!(
+                    error = %err,
+                    output = %entry.rel_path.display(),
+                    digest = %entry.digest,
+                    "failed to record remote DAG bundle"
+                );
+            }
+        } else if is_pipelined_match {
             continue;
-        }
-        if matches!(entry.kind, ArtifactKind::Rmeta | ArtifactKind::Rlib) {
-            if let Err(err) = dag_store.record(entry.digest, direct_dep_entries) {
-                tracing::warn!(
-                    error = %err,
-                    output = %entry.rel_path.display(),
-                    digest = %entry.digest,
-                    "failed to record remote DAG entry"
-                );
-            }
-            if let Err(err) = dag_store.record_native_libs(entry.digest, dag_native_libs) {
-                tracing::warn!(
-                    error = %err,
-                    output = %entry.rel_path.display(),
-                    digest = %entry.digest,
-                    "failed to record remote DAG native_libs"
-                );
-            }
         } else if is_proc_macro_crate && entry.kind.is_host_dylib() {
-            if let Err(err) = dag_store.record(entry.digest, &[]) {
+            let linked_glibc = if entry.kind == ArtifactKind::So {
+                result.linked_glibc.map(|g| (g.major, g.minor))
+            } else {
+                None
+            };
+            if let Err(err) = dag_store.record_bundle(
+                entry.digest,
+                &DagBundle {
+                    v: DAG_BUNDLE_VERSION,
+                    deps: Vec::new(),
+                    native_libs: Vec::new(),
+                    rmeta_pair: None,
+                    rlib_pair: None,
+                    linked_glibc,
+                },
+            ) {
                 tracing::warn!(
                     error = %err,
                     output = %entry.rel_path.display(),
                     digest = %entry.digest,
-                    "failed to record remote proc-macro DAG entry"
-                );
-            }
-            if let Err(err) = dag_store.record_native_libs(entry.digest, &[]) {
-                tracing::warn!(
-                    error = %err,
-                    output = %entry.rel_path.display(),
-                    digest = %entry.digest,
-                    "failed to record remote proc-macro DAG native_libs"
-                );
-            }
-            if entry.kind == ArtifactKind::So
-                && let Some(g) = result.linked_glibc
-                && let Err(err) = dag_store.record_linked_glibc(entry.digest, (g.major, g.minor))
-            {
-                tracing::warn!(
-                    error = %err,
-                    output = %entry.rel_path.display(),
-                    digest = %entry.digest,
-                    "failed to record remote proc-macro linked_glibc"
+                    "failed to record remote proc-macro DAG bundle"
                 );
             }
         }
     }
-    record_emitted_rmeta_pairs(dag_store, &emitted);
     if let Some(recipe) = host_build_recipe {
         for entry in &staged {
             if skip_tainted_rlib_rmeta_overwrite
@@ -5298,6 +5341,153 @@ mod tests {
         assert_eq!(
             req_preserved.normalized_args.last().map(String::as_str),
             Some("/__shardc__/src/src/lib.rs")
+        );
+    }
+
+    #[test]
+    fn materialize_remote_outputs_records_bidirectional_pair_for_pipelined_rmeta_with_rlib() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let src_root = tmp.path().join("src");
+        let emit_root = tmp.path().join("emit");
+        let dag_root = tmp.path().join("dag");
+        fs::create_dir_all(&src_root).unwrap();
+        fs::create_dir_all(&emit_root).unwrap();
+
+        let dag_store = DagStore::new(dag_root);
+        let rmeta_bytes = b"pipelined-rmeta-bytes".to_vec();
+        let rmeta_digest = blake3::hash(&rmeta_bytes).to_hex().to_string();
+        let rlib_bytes = b"final-rlib-bytes".to_vec();
+        let rlib_digest = blake3::hash(&rlib_bytes).to_hex().to_string();
+
+        let direct_deps = vec![DepEntry {
+            filename: "libdep-111.rlib".to_string(),
+            digest: blake3::hash(b"dep-rlib").to_hex().to_string(),
+            artifact_kind: ArtifactKind::Rlib,
+        }];
+        let native_libs = vec![NativeLibSpec {
+            kind: crate::client::dag::NativeLibKind::Static,
+            name: "foo".to_string(),
+            verbatim: false,
+            bundle: true,
+        }];
+
+        let mapping = PathMapping {
+            src_root,
+            out_dir_root: None,
+            emit_root: emit_root.clone(),
+            dep_dirs: Vec::new(),
+            native_dirs: Vec::new(),
+            canonical_manifest_dir: None,
+            canonical_ws_root: None,
+            ws_manifest_host_path: None,
+            clippy_conf_root: None,
+            synthetic_clippy_conf_dir: None,
+            emit_renames: Vec::new(),
+        };
+
+        let json_line = serde_json::json!({
+            "$message_type": "artifact",
+            "emit": "metadata",
+            "artifact": "/__shardc__/emit/libfoo-123.rmeta",
+        });
+        let delivery = PipelinedMetadataDelivery {
+            rel_path: "libfoo-123.rmeta".to_string(),
+            digest: rmeta_digest.clone(),
+            size_bytes: rmeta_bytes.len() as u64,
+            is_stub: false,
+            data: rmeta_bytes.clone(),
+            json_artifact_line: serde_json::to_vec(&json_line).unwrap(),
+            is_speculative_fast_rmeta: false,
+        };
+        let pipelined_emitted = handle_pipelined_metadata(
+            delivery,
+            &mapping,
+            &dag_store,
+            &direct_deps,
+            &native_libs,
+            None,
+            None,
+            false,
+            Vec::new(),
+        )
+        .expect("pipelined metadata delivery should succeed");
+
+        // Early delivery recorded deps + native_libs via V2 DagBundle, with no rlib_pair yet.
+        assert_eq!(dag_store.load(&rmeta_digest).unwrap(), Some(direct_deps.clone()));
+        assert_eq!(
+            dag_store.load_native_libs(&rmeta_digest).unwrap(),
+            Some(native_libs.clone())
+        );
+        assert_eq!(dag_store.load_rlib_pair(&rmeta_digest).unwrap(), None);
+
+        let result = ActionResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            outputs: vec![
+                crate::proto::OutputFile {
+                    rel_path: "libfoo-123.rmeta".to_string(),
+                    digest: rmeta_digest.clone(),
+                    size_bytes: rmeta_bytes.len() as u64,
+                    is_executable: false,
+                },
+                crate::proto::OutputFile {
+                    rel_path: "libfoo-123.rlib".to_string(),
+                    digest: rlib_digest.clone(),
+                    size_bytes: rlib_bytes.len() as u64,
+                    is_executable: false,
+                },
+            ],
+            linked_glibc: None,
+            orig_compile_ms: 0,
+            orig_worker_speed_score: 0.0,
+            embeds_canonical_src_path: false,
+            embeds_canonical_out_path: false,
+        };
+        let mut output_blobs = HashMap::new();
+        output_blobs.insert(rmeta_digest.clone(), rmeta_bytes);
+        output_blobs.insert(rlib_digest.clone(), rlib_bytes);
+
+        let out = materialize_remote_outputs(
+            &result,
+            &output_blobs,
+            &HashMap::new(),
+            &mapping,
+            &HashMap::new(),
+            &dag_store,
+            &direct_deps,
+            Some(&pipelined_emitted),
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            &native_libs,
+            None,
+            None,
+        )
+        .unwrap_or_else(|_| panic!("materialize_remote_outputs should succeed"));
+        assert_eq!(out.exit_code, 0);
+
+        assert_eq!(
+            dag_store.load_rmeta_pair(&rlib_digest).unwrap(),
+            Some(RmetaPair {
+                filename: "libfoo-123.rmeta".to_string(),
+                digest: rmeta_digest.clone(),
+            })
+        );
+        assert_eq!(
+            dag_store.load_rlib_pair(&rmeta_digest).unwrap(),
+            Some(RlibPair {
+                filename: "libfoo-123.rlib".to_string(),
+                digest: rlib_digest.clone(),
+            })
+        );
+        assert_eq!(dag_store.load(&rlib_digest).unwrap(), Some(direct_deps));
+        assert_eq!(
+            dag_store.load_native_libs(&rlib_digest).unwrap(),
+            Some(native_libs)
         );
     }
 }
