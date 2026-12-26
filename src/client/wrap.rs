@@ -6560,6 +6560,7 @@ async fn run_wrap_traced_inner(
                                         }
                                     }
                                     Some(ExecuteRemoteStreamEvent::PipelinedMetadata(delivery)) => {
+                                        let is_speculative = delivery.is_speculative_fast_rmeta;
                                         if pipelined_emitted.is_none()
                                             && defer_pipelined_metadata_reason.is_none()
                                             && let Some(mut emitted) = handle_pipelined_metadata(
@@ -6588,6 +6589,9 @@ async fn run_wrap_traced_inner(
                                                 );
                                             if let Some(t) = trace.as_mut() {
                                                 t.record_pipelined_metadata_emitted();
+                                                if is_speculative {
+                                                    t.record_fast_rmeta_speculative();
+                                                }
                                             }
                                             pipelined_emitted = Some(emitted);
                                             if let Some(tx) = hedge_cancel_tx.take() {
@@ -6985,6 +6989,7 @@ async fn run_wrap_traced_inner(
                                 match msg {
                                     Some(ExecuteRemoteStreamEvent::SlowSpillover) => {}
                                     Some(ExecuteRemoteStreamEvent::PipelinedMetadata(delivery)) => {
+                                        let is_speculative = delivery.is_speculative_fast_rmeta;
                                         if pipelined_emitted.is_none()
                                             && defer_pipelined_metadata_reason.is_none()
                                             && let Some(mut emitted) = handle_pipelined_metadata(
@@ -7013,6 +7018,9 @@ async fn run_wrap_traced_inner(
                                                 );
                                             if let Some(t) = trace.as_mut() {
                                                 t.record_pipelined_metadata_emitted();
+                                                if is_speculative {
+                                                    t.record_fast_rmeta_speculative();
+                                                }
                                             }
                                             pipelined_emitted = Some(emitted);
                                         }
@@ -7169,6 +7177,9 @@ async fn run_wrap_traced_inner(
                             let _ = dc.record_learned_env(&learned_env_key, &keys).await;
                         }
                         if fast_rmeta_mismatch {
+                            if let Some(t) = trace.as_mut() {
+                                t.record_fast_rmeta_mismatch();
+                            }
                             if let Some(bid) = client_env
                                 .get("SHARDC_BUILD_ID")
                                 .map(String::as_str)
