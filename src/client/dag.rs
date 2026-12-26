@@ -995,6 +995,17 @@ impl DagStore {
         {
             return Ok(Some(cached));
         }
+        self.load_rlib_pair_uncached(rmeta_digest)
+    }
+
+    /// Reads `<rmeta_digest>.rlib.json` directly from disk, bypassing `DagReadCache`,
+    /// and updates the cache with the latest mapping if present.
+    ///
+    /// Needed because a deterministic `.rmeta` digest can be paired with a newer `.rlib`
+    /// digest across builds (e.g., `SHARDC_NO_CACHE=1` or speculative `fast-rmeta` Phase A
+    /// followed by Phase B overwriting `<rmeta_digest>.rlib.json`) while the daemon's
+    /// `DagReadCache` still holds the previous build's `RlibPair`.
+    pub fn load_rlib_pair_uncached(&self, rmeta_digest: &str) -> anyhow::Result<Option<RlibPair>> {
         let path = self.rlib_pair_path(rmeta_digest)?;
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
@@ -1574,14 +1585,29 @@ impl DagStore {
 
                 match entry.artifact_kind {
                     ArtifactKind::Rmeta => {
-                        let rlib_pair = self.load_rlib_pair(&entry.digest).ok().flatten()?;
+                        let mut rlib_pair = self.load_rlib_pair(&entry.digest).ok().flatten()?;
                         let (dir_idx, rlib_path, rlib_info) = find_matching_dep_in_dirs_sync(
                             &mut info_memo,
                             &mut dir_lookup,
                             &rlib_pair.filename,
                             &rlib_pair.digest,
                             &inspect_file,
-                        )?;
+                        )
+                        .or_else(|| {
+                            let refreshed =
+                                self.load_rlib_pair_uncached(&entry.digest).ok().flatten()?;
+                            if refreshed == rlib_pair {
+                                return None;
+                            }
+                            rlib_pair = refreshed;
+                            find_matching_dep_in_dirs_sync(
+                                &mut info_memo,
+                                &mut dir_lookup,
+                                &rlib_pair.filename,
+                                &rlib_pair.digest,
+                                &inspect_file,
+                            )
+                        })?;
                         record_hydrate_stub_size(&mut hydrate_stub_sizes, &rlib_info);
                         accum.push(
                             self,
@@ -4837,6 +4863,83 @@ mod tests {
         );
         assert_eq!(reader.load_linked_glibc(&digest_so).unwrap(), Some((2, 34)));
         assert!(reader.is_shadow_tainted(&digest_taint));
+    }
+
+    #[test]
+    fn dag_read_cache_refreshes_stale_rlib_pair_on_disk_mismatch() {
+        let tmp = TempDir::new().unwrap();
+        let dag_root = tmp.path().join("dag");
+        let deps_dir = tmp.path().join("deps");
+        fs::create_dir_all(&deps_dir).unwrap();
+
+        let cache = Arc::new(DagReadCache::default());
+        let writer = DagStore::new(dag_root.clone());
+        let reader = DagStore::with_read_cache(dag_root.clone(), Arc::clone(&cache));
+
+        // Build 1: crate A has deterministic .rmeta + old .rlib digest.
+        let rmeta_a = deps_dir.join("liba-111.rmeta");
+        let rlib_a = deps_dir.join("liba-111.rlib");
+        fs::write(&rmeta_a, b"deterministic-rmeta-a").unwrap();
+        fs::write(&rlib_a, b"old-rlib-a-v1").unwrap();
+        let digest_rmeta_a = blake3::hash(b"deterministic-rmeta-a").to_hex().to_string();
+        let digest_rlib_a_v1 = blake3::hash(b"old-rlib-a-v1").to_hex().to_string();
+        writer.record(&digest_rmeta_a, &[]).unwrap();
+        writer.record(&digest_rlib_a_v1, &[]).unwrap();
+        writer
+            .record_bidirectional_pair("liba-111.rlib", &digest_rlib_a_v1, "liba-111.rmeta", &digest_rmeta_a)
+            .unwrap();
+
+        // Warm reader's DagReadCache with the v1 rlib_pair (simulating a daemon read
+        // during fast-rmeta Phase A before Phase B overwrites .rlib.json).
+        assert_eq!(
+            reader.load_rlib_pair(&digest_rmeta_a).unwrap().unwrap().digest,
+            digest_rlib_a_v1
+        );
+
+        // Build 2: crate A's Phase B finishes with a new .rlib digest for the same .rmeta.
+        fs::write(&rlib_a, b"new-rlib-a-v2").unwrap();
+        let digest_rlib_a_v2 = blake3::hash(b"new-rlib-a-v2").to_hex().to_string();
+        writer.record(&digest_rlib_a_v2, &[]).unwrap();
+        writer
+            .record_bidirectional_pair("liba-111.rlib", &digest_rlib_a_v2, "liba-111.rmeta", &digest_rmeta_a)
+            .unwrap();
+
+        // Crate B depends on liba-111.rmeta; bin C links against B (prefer_rmeta = false).
+        let rlib_b = deps_dir.join("libb-222.rlib");
+        fs::write(&rlib_b, b"rlib-b").unwrap();
+        let digest_rlib_b = blake3::hash(b"rlib-b").to_hex().to_string();
+        writer
+            .record(
+                &digest_rlib_b,
+                &[DepEntry {
+                    filename: "liba-111.rmeta".to_string(),
+                    digest: digest_rmeta_a.clone(),
+                    artifact_kind: ArtifactKind::Rmeta,
+                }],
+            )
+            .unwrap();
+
+        let search_dirs = vec![SearchDir {
+            path: deps_dir.clone(),
+            idx: 0,
+        }];
+        let resolved = reader
+            .resolve_transitive_closure_in_process(
+                &[rlib_b],
+                &search_dirs,
+                false,
+                |p| crate::client::cache::inspect_dep_file_uncached(p).ok(),
+            )
+            .expect("stale cached rlib_pair must refresh from disk and succeed");
+
+        assert!(
+            resolved.files.iter().any(|f| f.digest == digest_rlib_a_v2),
+            "expected refreshed v2 rlib digest in resolved closure"
+        );
+        assert_eq!(
+            reader.load_rlib_pair(&digest_rmeta_a).unwrap().unwrap().digest,
+            digest_rlib_a_v2
+        );
     }
 
     #[test]
