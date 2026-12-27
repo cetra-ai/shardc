@@ -88,6 +88,21 @@ const MAX_CONCURRENT_WAN_UPLOADS: usize = 16;
 const CAS_TRANSPORT_RETRY_ATTEMPTS: usize = 2; // 1 initial attempt + 1 retry after channel eviction
 const DOWNLOAD_TRANSPORT_RETRY_ATTEMPTS: usize = 3; // 1 initial attempt + 2 retries (worker already compiled!)
 const TRANSPORT_RETRY_BASE_BACKOFF: Duration = Duration::from_millis(250);
+const CIRCUIT_BREAKER_BASE_COOLDOWN: Duration = Duration::from_secs(15);
+const CIRCUIT_BREAKER_MAX_COOLDOWN: Duration = Duration::from_secs(60);
+pub(crate) const COORDINATOR_OFFLINE_ERR_MARKER: &str = "coordinator offline (circuit breaker open)";
+
+#[derive(Debug, Clone)]
+struct CoordinatorCircuitState {
+    offline_until: Instant,
+    consecutive_failures: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct ClusterStatusQueryResult {
+    pub status: Option<ClusterStatus>,
+    pub offline: bool,
+}
 
 fn coordinator_connect_timeout(coordinator_url: &str) -> Duration {
     if crate::transport::is_https_url(coordinator_url) {
@@ -796,6 +811,9 @@ pub enum DaemonRequest {
     TakeBuildMissingStubs {
         build_id: String,
     },
+    TakeBuildOfflineStubs {
+        build_id: String,
+    },
     RecordCrateTime {
         key: String,
         duration_ms: u64,
@@ -1377,7 +1395,11 @@ pub enum DaemonResponse {
         keys: Vec<String>,
     },
     LearnedEnvRecorded,
-    ClusterStatusResult { prost_bytes: Option<Vec<u8>> },
+    ClusterStatusResult {
+        prost_bytes: Option<Vec<u8>>,
+        #[serde(default)]
+        offline: bool,
+    },
     MatchingHostWorker {
         has_worker: bool,
         #[serde(default)]
@@ -1539,6 +1561,9 @@ pub enum DaemonResponse {
     },
     BuildMissingStubs {
         missing_stubs_count: u32,
+    },
+    BuildOfflineStubs {
+        offline_stubs_count: u32,
     },
     BuildFinished {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4659,6 +4684,8 @@ struct DaemonState {
     overlays_dir: PathBuf,
     in_flight_downloads: InFlightDownloadMap,
     missing_stubs_builds: std::sync::Mutex<HashMap<String, (Instant, u32)>>,
+    offline_stubs_builds: std::sync::Mutex<HashMap<String, (Instant, u32)>>,
+    coordinator_circuits: std::sync::Mutex<HashMap<String, CoordinatorCircuitState>>,
     swept_target_epochs: std::sync::Mutex<HashMap<(String, PathBuf), (String, u64)>>,
     fast_rmeta_mismatch_retry_builds: std::sync::Mutex<HashSet<String>>,
     fast_rmeta_build_stats: std::sync::Mutex<HashMap<String, (Instant, u32, u32)>>,
@@ -4876,6 +4903,7 @@ impl DaemonState {
         &self,
         coordinator_url: &str,
     ) -> anyhow::Result<(u64, CoordinatorChannel)> {
+        self.check_coordinator_circuit_open(coordinator_url)?;
         let key = self.channel_cache_key(coordinator_url);
         {
             let guard = self.channels.lock().await;
@@ -4884,14 +4912,24 @@ impl DaemonState {
             }
         }
 
-        let channel = self
+        let channel = match self
             .transport
             .connect_channel(
                 coordinator_url,
                 coordinator_connect_timeout(coordinator_url),
                 Some(self.preferred_http2_windows(coordinator_url)),
             )
-            .await?;
+            .await
+        {
+            Ok(ch) => {
+                self.record_coordinator_success(coordinator_url);
+                ch
+            }
+            Err(err) => {
+                self.record_coordinator_transport_failure(coordinator_url, Instant::now());
+                return Err(err);
+            }
+        };
 
         let mut guard = self.channels.lock().await;
         let (channel_gen, ch) = guard.entry(key).or_insert_with(|| {
@@ -4905,6 +4943,7 @@ impl DaemonState {
         &self,
         coordinator_url: &str,
     ) -> anyhow::Result<Arc<CasChannelPool>> {
+        self.check_coordinator_circuit_open(coordinator_url)?;
         let key = self.channel_cache_key(coordinator_url);
         {
             let guard = self.cas_channels.lock().await;
@@ -4921,15 +4960,21 @@ impl DaemonState {
         )?;
         let mut channels = Vec::with_capacity(pool_size);
         for _ in 0..pool_size {
-            let channel = endpoint
-                .connect()
-                .await
-                .with_context(|| format!("failed to connect to coordinator at {coordinator_url}"))?;
+            let channel = match endpoint.connect().await {
+                Ok(ch) => ch,
+                Err(err) => {
+                    self.record_coordinator_transport_failure(coordinator_url, Instant::now());
+                    return Err(err).with_context(|| {
+                        format!("failed to connect to coordinator at {coordinator_url}")
+                    });
+                }
+            };
             channels.push(tonic::service::interceptor::InterceptedService::new(
                 channel,
                 interceptor.clone(),
             ));
         }
+        self.record_coordinator_success(coordinator_url);
 
         let mut guard = self.cas_channels.lock().await;
         let pool = guard.entry(key).or_insert_with(|| {
@@ -4976,6 +5021,7 @@ impl DaemonState {
         &self,
         coordinator_url: &str,
     ) -> anyhow::Result<(u64, CoordinatorChannel, bool)> {
+        self.check_coordinator_circuit_open(coordinator_url)?;
         let key = self.channel_cache_key(coordinator_url);
         {
             let guard = self.control_channels.lock().await;
@@ -4984,14 +5030,24 @@ impl DaemonState {
             }
         }
 
-        let channel = self
+        let channel = match self
             .transport
             .connect_channel(
                 coordinator_url,
                 coordinator_connect_timeout(coordinator_url),
                 None,
             )
-            .await?;
+            .await
+        {
+            Ok(ch) => {
+                self.record_coordinator_success(coordinator_url);
+                ch
+            }
+            Err(err) => {
+                self.record_coordinator_transport_failure(coordinator_url, Instant::now());
+                return Err(err);
+            }
+        };
 
         let mut guard = self.control_channels.lock().await;
         let (channel_gen, ch) = guard.entry(key).or_insert_with(|| {
@@ -5156,6 +5212,13 @@ impl DaemonState {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         missing_guard.retain(|_, (started, _)| started.elapsed() < max_age);
+        drop(missing_guard);
+        let mut offline_guard = self
+            .offline_stubs_builds
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        offline_guard.retain(|_, (started, _)| started.elapsed() < max_age);
+        drop(offline_guard);
         let mut fast_rmeta_guard = self
             .fast_rmeta_build_stats
             .lock()
@@ -5235,6 +5298,86 @@ impl DaemonState {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         guard.remove(trimmed)
+    }
+
+    fn circuit_cooldown_for_failures(consecutive_failures: u32) -> Duration {
+        let shift = consecutive_failures.saturating_sub(1).min(2);
+        let secs = CIRCUIT_BREAKER_BASE_COOLDOWN
+            .as_secs()
+            .saturating_mul(1u64 << shift)
+            .min(CIRCUIT_BREAKER_MAX_COOLDOWN.as_secs());
+        Duration::from_secs(secs)
+    }
+
+    fn is_coordinator_circuit_open(&self, coordinator_url: &str, now: Instant) -> bool {
+        let guard = self
+            .coordinator_circuits
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        guard
+            .get(coordinator_url)
+            .is_some_and(|st| now < st.offline_until)
+    }
+
+    fn check_coordinator_circuit_open(&self, coordinator_url: &str) -> anyhow::Result<()> {
+        if self.is_coordinator_circuit_open(coordinator_url, Instant::now()) {
+            anyhow::bail!("{COORDINATOR_OFFLINE_ERR_MARKER}: {coordinator_url}");
+        }
+        Ok(())
+    }
+
+    fn record_coordinator_transport_failure(&self, coordinator_url: &str, now: Instant) {
+        let mut guard = self
+            .coordinator_circuits
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let entry = guard
+            .entry(coordinator_url.to_string())
+            .or_insert_with(|| CoordinatorCircuitState {
+                offline_until: now,
+                consecutive_failures: 0,
+            });
+        entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+        let cooldown = Self::circuit_cooldown_for_failures(entry.consecutive_failures);
+        entry.offline_until = now + cooldown;
+    }
+
+    fn record_coordinator_success(&self, coordinator_url: &str) {
+        let mut guard = self
+            .coordinator_circuits
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        guard.remove(coordinator_url);
+    }
+
+    fn record_build_offline_stubs(&self, build_id: Option<&str>, count: usize) {
+        let Some(build_id) = build_id.filter(|s| !s.is_empty()) else {
+            return;
+        };
+        if count == 0 {
+            return;
+        }
+        let add = u32::try_from(count).unwrap_or(u32::MAX);
+        let mut map = self
+            .offline_stubs_builds
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let entry = map
+            .entry(build_id.to_string())
+            .or_insert_with(|| (Instant::now(), 0));
+        entry.0 = Instant::now();
+        entry.1 = entry.1.saturating_add(add);
+    }
+
+    fn take_build_offline_stubs(&self, build_id: &str) -> u32 {
+        if build_id.is_empty() {
+            return 0;
+        }
+        let mut map = self
+            .offline_stubs_builds
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        map.remove(build_id).map(|(_, count)| count).unwrap_or(0)
     }
 
     fn record_build_missing_stubs(&self, build_id: Option<&str>, count: usize) {
@@ -7460,6 +7603,8 @@ pub async fn run_daemon_with_shutdown(
         overlays_dir,
         in_flight_downloads: Arc::new(std::sync::Mutex::new(HashMap::new())),
         missing_stubs_builds: std::sync::Mutex::new(HashMap::new()),
+        offline_stubs_builds: std::sync::Mutex::new(HashMap::new()),
+        coordinator_circuits: std::sync::Mutex::new(HashMap::new()),
         swept_target_epochs: std::sync::Mutex::new(HashMap::new()),
             fast_rmeta_mismatch_retry_builds: std::sync::Mutex::new(HashSet::new()),
             fast_rmeta_build_stats: std::sync::Mutex::new(HashMap::new()),
@@ -8421,10 +8566,28 @@ async fn handle_connection_loop(
                             .await?;
                         }
                         Err(err) => {
-                            let message = err
+                            let trial_notice = err
                                 .chain()
                                 .find_map(|c| c.downcast_ref::<tonic::Status>())
-                                .and_then(parse_trial_limit_notice)
+                                .and_then(parse_trial_limit_notice);
+                            if trial_notice.is_none() {
+                                if is_coordinator_offline_or_transport_error(&err) {
+                                    state.record_build_offline_stubs(
+                                        build_id.as_deref(),
+                                        targets.len(),
+                                    );
+                                }
+                                if err.chain().any(|c| {
+                                    c.downcast_ref::<tonic::Status>()
+                                        .is_some_and(is_transport_status)
+                                }) {
+                                    state.record_coordinator_transport_failure(
+                                        &coordinator_url,
+                                        Instant::now(),
+                                    );
+                                }
+                            }
+                            let message = trial_notice
                                 .unwrap_or_else(|| format!("HydrateStubs failed: {err:#}"));
                             write_json_frame(
                                 &mut write_half,
@@ -8506,6 +8669,7 @@ async fn handle_connection_loop(
                 return Ok(());
             }
 
+            let unique_reqs_count = unique_reqs.len();
             let ensure_fut = async {
                 let mut pinned: Vec<PinnedCasBlob> = Vec::with_capacity(unique_reqs.len());
                 let mut pin_guards: Vec<PinGuard> = Vec::with_capacity(unique_reqs.len());
@@ -8662,10 +8826,28 @@ async fn handle_connection_loop(
                             pin_guards
                         }
                         Err(err) => {
-                            let message = err
+                            let trial_notice = err
                                 .chain()
                                 .find_map(|c| c.downcast_ref::<tonic::Status>())
-                                .and_then(parse_trial_limit_notice)
+                                .and_then(parse_trial_limit_notice);
+                            if trial_notice.is_none() {
+                                if is_coordinator_offline_or_transport_error(&err) {
+                                    state.record_build_offline_stubs(
+                                        build_id.as_deref(),
+                                        unique_reqs_count,
+                                    );
+                                }
+                                if err.chain().any(|c| {
+                                    c.downcast_ref::<tonic::Status>()
+                                        .is_some_and(is_transport_status)
+                                }) {
+                                    state.record_coordinator_transport_failure(
+                                        &coordinator_url,
+                                        Instant::now(),
+                                    );
+                                }
+                            }
+                            let message = trial_notice
                                 .unwrap_or_else(|| format!("EnsureCasBlobs failed: {err:#}"));
                             write_json_frame(
                                 &mut write_half,
@@ -8716,7 +8898,7 @@ async fn handle_connection_loop(
             host_triple,
             timeout_ms,
         } => {
-            let prost_bytes = match fetch_cluster_status_once_or_retry(
+            let (prost_bytes, offline) = match fetch_cluster_status_once_or_retry(
                 &state,
                 &coordinator_url,
                 host_triple,
@@ -8726,7 +8908,7 @@ async fn handle_connection_loop(
             {
                 ClusterStatusProbeOutcome::Ok(status) => {
                     let _ = state.record_cluster_status(&coordinator_url, &status);
-                    Some(status.encode_to_vec())
+                    (Some(status.encode_to_vec()), false)
                 }
                 ClusterStatusProbeOutcome::TimedOut => {
                     tracing::debug!(
@@ -8734,22 +8916,32 @@ async fn handle_connection_loop(
                         timeout_ms,
                         "GetClusterStatus timed out"
                     );
-                    None
+                    (None, true)
                 }
-                ClusterStatusProbeOutcome::TransportError(err)
-                | ClusterStatusProbeOutcome::NonTransportError(err) => {
+                ClusterStatusProbeOutcome::TransportError(err) => {
                     tracing::debug!(
                         %coordinator_url,
                         error = %err,
                         "GetClusterStatus RPC failed"
                     );
-                    None
+                    (None, true)
+                }
+                ClusterStatusProbeOutcome::NonTransportError(err) => {
+                    tracing::debug!(
+                        %coordinator_url,
+                        error = %err,
+                        "GetClusterStatus RPC failed"
+                    );
+                    (None, false)
                 }
             };
 
             write_json_frame(
                 &mut write_half,
-                &DaemonResponse::ClusterStatusResult { prost_bytes },
+                &DaemonResponse::ClusterStatusResult {
+                    prost_bytes,
+                    offline,
+                },
             )
             .await?;
         }
@@ -9387,6 +9579,7 @@ async fn handle_connection_loop(
                 reg.remove(&build_id);
             }
             state.take_build_missing_stubs(&build_id);
+            state.take_build_offline_stubs(&build_id);
             let finalized = {
                 let mut guard = state.build_telemetry.lock().await;
                 guard.finish_build(&build_id, exit_code, wall_ms, state.local_speed_score)
@@ -10246,6 +10439,17 @@ async fn handle_connection_loop(
         DaemonRequest::MarkFastRmetaMismatchRetry { build_id } => {
             state.mark_fast_rmeta_mismatch_retry(&build_id);
             write_json_frame(&mut write_half, &DaemonResponse::Ack).await?;
+        }
+
+        DaemonRequest::TakeBuildOfflineStubs { build_id } => {
+            let offline_stubs_count = state.take_build_offline_stubs(&build_id);
+            write_json_frame(
+                &mut write_half,
+                &DaemonResponse::BuildOfflineStubs {
+                    offline_stubs_count,
+                },
+            )
+            .await?;
         }
 
         DaemonRequest::GetInfo => {
@@ -12631,6 +12835,7 @@ async fn fetch_cluster_status_once_or_retry(
                 .await
             {
                 Ok(resp) => {
+                    state.record_coordinator_success(coordinator_url);
                     state.record_coordinator_rtt(
                         coordinator_url,
                         rtt_started.elapsed().as_secs_f64() * 1000.0,
@@ -12645,6 +12850,10 @@ async fn fetch_cluster_status_once_or_retry(
                         if attempt == 0 && was_cached {
                             continue;
                         }
+                        state.record_coordinator_transport_failure(
+                            coordinator_url,
+                            Instant::now(),
+                        );
                         return ClusterStatusProbeOutcome::TransportError(status.into());
                     }
                     return ClusterStatusProbeOutcome::NonTransportError(status.into());
@@ -12655,7 +12864,10 @@ async fn fetch_cluster_status_once_or_retry(
     };
     match tokio::time::timeout(probe_timeout, fut).await {
         Ok(outcome) => outcome,
-        Err(_elapsed) => ClusterStatusProbeOutcome::TimedOut,
+        Err(_elapsed) => {
+            state.record_coordinator_transport_failure(coordinator_url, Instant::now());
+            ClusterStatusProbeOutcome::TimedOut
+        }
     }
 }
 
@@ -12723,6 +12935,18 @@ fn is_transport_status(status: &tonic::Status) -> bool {
         || msg.contains("broken pipe")
         || msg.contains("transport error")
         || msg.contains("h2 protocol error")
+}
+
+fn is_coordinator_offline_or_transport_error(err: &anyhow::Error) -> bool {
+    if err.chain().any(|c| {
+        c.downcast_ref::<tonic::Status>()
+            .is_some_and(is_transport_status)
+    }) {
+        return true;
+    }
+    let msg = format!("{err:#}");
+    msg.contains(COORDINATOR_OFFLINE_ERR_MARKER)
+        || msg.contains("failed to connect to coordinator at ")
 }
 
 #[derive(Clone)]
@@ -21134,6 +21358,24 @@ impl DaemonClient {
         })
     }
 
+    pub async fn take_build_offline_stubs(&self, build_id: &str) -> anyhow::Result<u32> {
+        if build_id.is_empty() {
+            return Ok(0);
+        }
+        match self
+            .send_request(&DaemonRequest::TakeBuildOfflineStubs {
+                build_id: build_id.to_string(),
+            })
+            .await?
+        {
+            DaemonResponse::BuildOfflineStubs {
+                offline_stubs_count,
+            } => Ok(offline_stubs_count),
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
     async fn send_request(&self, req: &DaemonRequest) -> anyhow::Result<DaemonResponse> {
         let keep_alive = is_keepalive_eligible_request(req);
         let pooled = self.pool.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -21751,12 +21993,12 @@ impl DaemonClient {
         }
     }
 
-    pub async fn get_cluster_status(
+    pub async fn get_cluster_status_with_offline(
         &self,
         coordinator_url: &str,
         host_triple: Option<String>,
         timeout: Duration,
-    ) -> anyhow::Result<Option<ClusterStatus>> {
+    ) -> anyhow::Result<ClusterStatusQueryResult> {
         let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
         match self
             .send_request(&DaemonRequest::GetClusterStatus {
@@ -21766,17 +22008,33 @@ impl DaemonClient {
             })
             .await?
         {
-            DaemonResponse::ClusterStatusResult { prost_bytes } => match prost_bytes {
-                Some(bytes) => {
-                    let status = ClusterStatus::decode(bytes.as_slice())
-                        .context("failed to decode ClusterStatus from daemon")?;
-                    Ok(Some(status))
-                }
-                None => Ok(None),
-            },
+            DaemonResponse::ClusterStatusResult {
+                prost_bytes,
+                offline,
+            } => {
+                let status = match prost_bytes {
+                    Some(bytes) => Some(
+                        ClusterStatus::decode(bytes.as_slice())
+                            .context("failed to decode ClusterStatus from daemon")?,
+                    ),
+                    None => None,
+                };
+                Ok(ClusterStatusQueryResult { status, offline })
+            }
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
         }
+    }
+
+    pub async fn get_cluster_status(
+        &self,
+        coordinator_url: &str,
+        host_triple: Option<String>,
+        timeout: Duration,
+    ) -> anyhow::Result<Option<ClusterStatus>> {
+        self.get_cluster_status_with_offline(coordinator_url, host_triple, timeout)
+            .await
+            .map(|r| r.status)
     }
 
     pub async fn has_matching_host_worker(
@@ -23792,6 +24050,8 @@ esac
             overlays_dir: PathBuf::from("/tmp/shardc-test-overlays"),
             in_flight_downloads: Arc::new(std::sync::Mutex::new(HashMap::new())),
             missing_stubs_builds: std::sync::Mutex::new(HashMap::new()),
+            offline_stubs_builds: std::sync::Mutex::new(HashMap::new()),
+            coordinator_circuits: std::sync::Mutex::new(HashMap::new()),
             swept_target_epochs: std::sync::Mutex::new(HashMap::new()),
             fast_rmeta_mismatch_retry_builds: std::sync::Mutex::new(HashSet::new()),
             fast_rmeta_build_stats: std::sync::Mutex::new(HashMap::new()),
@@ -23950,6 +24210,8 @@ esac
             overlays_dir: PathBuf::from("/tmp/shardc-test-overlays"),
             in_flight_downloads: Arc::new(std::sync::Mutex::new(HashMap::new())),
             missing_stubs_builds: std::sync::Mutex::new(HashMap::new()),
+            offline_stubs_builds: std::sync::Mutex::new(HashMap::new()),
+            coordinator_circuits: std::sync::Mutex::new(HashMap::new()),
             swept_target_epochs: std::sync::Mutex::new(HashMap::new()),
             fast_rmeta_mismatch_retry_builds: std::sync::Mutex::new(HashSet::new()),
             fast_rmeta_build_stats: std::sync::Mutex::new(HashMap::new()),
@@ -24182,6 +24444,8 @@ esac
             overlays_dir: PathBuf::from("/tmp/shardc-test-overlays"),
             in_flight_downloads: Arc::new(std::sync::Mutex::new(HashMap::new())),
             missing_stubs_builds: std::sync::Mutex::new(HashMap::new()),
+            offline_stubs_builds: std::sync::Mutex::new(HashMap::new()),
+            coordinator_circuits: std::sync::Mutex::new(HashMap::new()),
             swept_target_epochs: std::sync::Mutex::new(HashMap::new()),
             fast_rmeta_mismatch_retry_builds: std::sync::Mutex::new(HashSet::new()),
             fast_rmeta_build_stats: std::sync::Mutex::new(HashMap::new()),
@@ -25378,6 +25642,8 @@ esac
             overlays_dir: PathBuf::from("/tmp/shardc-test-overlays"),
             in_flight_downloads: Arc::new(std::sync::Mutex::new(HashMap::new())),
             missing_stubs_builds: std::sync::Mutex::new(HashMap::new()),
+            offline_stubs_builds: std::sync::Mutex::new(HashMap::new()),
+            coordinator_circuits: std::sync::Mutex::new(HashMap::new()),
             swept_target_epochs: std::sync::Mutex::new(HashMap::new()),
             fast_rmeta_mismatch_retry_builds: std::sync::Mutex::new(HashSet::new()),
             fast_rmeta_build_stats: std::sync::Mutex::new(HashMap::new()),
@@ -45012,6 +45278,8 @@ esac
                 overlays_dir,
                 in_flight_downloads: Arc::new(std::sync::Mutex::new(HashMap::new())),
                 missing_stubs_builds: std::sync::Mutex::new(HashMap::new()),
+                offline_stubs_builds: std::sync::Mutex::new(HashMap::new()),
+                coordinator_circuits: std::sync::Mutex::new(HashMap::new()),
                 swept_target_epochs: std::sync::Mutex::new(HashMap::new()),
             fast_rmeta_mismatch_retry_builds: std::sync::Mutex::new(HashSet::new()),
             fast_rmeta_build_stats: std::sync::Mutex::new(HashMap::new()),
@@ -51715,6 +51983,8 @@ esac
             overlays_dir: overlays_dir.clone(),
             in_flight_downloads: Arc::new(std::sync::Mutex::new(HashMap::new())),
             missing_stubs_builds: std::sync::Mutex::new(HashMap::new()),
+            offline_stubs_builds: std::sync::Mutex::new(HashMap::new()),
+            coordinator_circuits: std::sync::Mutex::new(HashMap::new()),
             swept_target_epochs: std::sync::Mutex::new(HashMap::new()),
             fast_rmeta_mismatch_retry_builds: std::sync::Mutex::new(HashSet::new()),
             fast_rmeta_build_stats: std::sync::Mutex::new(HashMap::new()),
@@ -52036,6 +52306,8 @@ esac
                 overlays_dir: sub_dir.join("overlays"),
                 in_flight_downloads: Arc::new(std::sync::Mutex::new(HashMap::new())),
                 missing_stubs_builds: std::sync::Mutex::new(HashMap::new()),
+                offline_stubs_builds: std::sync::Mutex::new(HashMap::new()),
+                coordinator_circuits: std::sync::Mutex::new(HashMap::new()),
                 swept_target_epochs: std::sync::Mutex::new(HashMap::new()),
             fast_rmeta_mismatch_retry_builds: std::sync::Mutex::new(HashSet::new()),
             fast_rmeta_build_stats: std::sync::Mutex::new(HashMap::new()),
@@ -52465,6 +52737,8 @@ esac
                 overlays_dir: sub_dir.join("overlays"),
                 in_flight_downloads: Arc::new(std::sync::Mutex::new(HashMap::new())),
                 missing_stubs_builds: std::sync::Mutex::new(HashMap::new()),
+                offline_stubs_builds: std::sync::Mutex::new(HashMap::new()),
+                coordinator_circuits: std::sync::Mutex::new(HashMap::new()),
                 swept_target_epochs: std::sync::Mutex::new(HashMap::new()),
             fast_rmeta_mismatch_retry_builds: std::sync::Mutex::new(HashSet::new()),
             fast_rmeta_build_stats: std::sync::Mutex::new(HashMap::new()),
@@ -53116,6 +53390,8 @@ esac
                 overlays_dir: sub_dir.join("overlays"),
                 in_flight_downloads: Arc::new(std::sync::Mutex::new(HashMap::new())),
                 missing_stubs_builds: std::sync::Mutex::new(HashMap::new()),
+                offline_stubs_builds: std::sync::Mutex::new(HashMap::new()),
+                coordinator_circuits: std::sync::Mutex::new(HashMap::new()),
                 swept_target_epochs: std::sync::Mutex::new(HashMap::new()),
             fast_rmeta_mismatch_retry_builds: std::sync::Mutex::new(HashSet::new()),
             fast_rmeta_build_stats: std::sync::Mutex::new(HashMap::new()),
@@ -53579,6 +53855,8 @@ esac
             overlays_dir: dir.join("overlays"),
             in_flight_downloads: Arc::new(std::sync::Mutex::new(HashMap::new())),
             missing_stubs_builds: std::sync::Mutex::new(HashMap::new()),
+            offline_stubs_builds: std::sync::Mutex::new(HashMap::new()),
+            coordinator_circuits: std::sync::Mutex::new(HashMap::new()),
             swept_target_epochs: std::sync::Mutex::new(HashMap::new()),
             fast_rmeta_mismatch_retry_builds: std::sync::Mutex::new(HashSet::new()),
             fast_rmeta_build_stats: std::sync::Mutex::new(HashMap::new()),
@@ -57476,6 +57754,107 @@ esac
         uds_task.abort();
     }
 
+    #[tokio::test]
+    async fn coordinator_circuit_breaker_backoff_open_and_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = make_daemon_state_for_test(dir.path());
+        let coord = "http://127.0.0.1:50051";
+        let other = "http://127.0.0.1:50052";
+        let t0 = Instant::now();
+
+        assert!(!state.is_coordinator_circuit_open(coord, t0));
+        assert!(state.check_coordinator_circuit_open(coord).is_ok());
+
+        // 1st failure -> 15s cooldown.
+        state.record_coordinator_transport_failure(coord, t0);
+        assert!(state.is_coordinator_circuit_open(coord, t0 + Duration::from_secs(14)));
+        assert!(!state.is_coordinator_circuit_open(coord, t0 + Duration::from_secs(15)));
+        assert!(!state.is_coordinator_circuit_open(other, t0));
+        assert!(state.check_coordinator_circuit_open(coord).is_err());
+
+        // 2nd failure -> 30s cooldown.
+        let t1 = t0 + Duration::from_secs(15);
+        state.record_coordinator_transport_failure(coord, t1);
+        assert!(state.is_coordinator_circuit_open(coord, t1 + Duration::from_secs(29)));
+        assert!(!state.is_coordinator_circuit_open(coord, t1 + Duration::from_secs(30)));
+
+        // 3rd failure -> 60s cooldown.
+        let t2 = t1 + Duration::from_secs(30);
+        state.record_coordinator_transport_failure(coord, t2);
+        assert!(state.is_coordinator_circuit_open(coord, t2 + Duration::from_secs(59)));
+        assert!(!state.is_coordinator_circuit_open(coord, t2 + Duration::from_secs(60)));
+
+        // 4th failure -> capped at 60s cooldown.
+        let t3 = t2 + Duration::from_secs(60);
+        state.record_coordinator_transport_failure(coord, t3);
+        assert!(state.is_coordinator_circuit_open(coord, t3 + Duration::from_secs(59)));
+        assert!(!state.is_coordinator_circuit_open(coord, t3 + Duration::from_secs(60)));
+
+        // Success clears circuit immediately and resets backoff back to 15s on future failure.
+        let t4 = t3 + Duration::from_secs(65);
+        state.record_coordinator_transport_failure(coord, t4);
+        assert!(state.is_coordinator_circuit_open(coord, t4));
+        state.record_coordinator_success(coord);
+        assert!(!state.is_coordinator_circuit_open(coord, t4));
+        assert!(state.check_coordinator_circuit_open(coord).is_ok());
+
+        state.record_coordinator_transport_failure(coord, t4);
+        assert!(state.is_coordinator_circuit_open(coord, t4 + Duration::from_secs(14)));
+        assert!(!state.is_coordinator_circuit_open(coord, t4 + Duration::from_secs(15)));
+    }
+
+    #[tokio::test]
+    async fn get_cluster_status_with_offline_trips_breaker_and_short_circuits_second_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, client, uds_task) = spawn_sweep_test_daemon(dir.path()).await;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_url = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+
+        let first = client
+            .get_cluster_status_with_offline(&dead_url, None, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert!(first.offline);
+        assert!(first.status.is_none());
+        assert!(state.is_coordinator_circuit_open(&dead_url, Instant::now()));
+        assert_eq!(
+            state
+                .coordinator_circuits
+                .lock()
+                .unwrap()
+                .get(&dead_url)
+                .map(|s| s.consecutive_failures),
+            Some(1)
+        );
+
+        let started = Instant::now();
+        let second = client
+            .get_cluster_status_with_offline(&dead_url, None, Duration::from_secs(2))
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+        assert!(second.offline);
+        assert!(second.status.is_none());
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "second call should short-circuit on open breaker, took {elapsed:?}"
+        );
+        assert_eq!(
+            state
+                .coordinator_circuits
+                .lock()
+                .unwrap()
+                .get(&dead_url)
+                .map(|s| s.consecutive_failures),
+            Some(1),
+            "circuit-open short-circuit must not extend consecutive_failures"
+        );
+
+        uds_task.abort();
+    }
+
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn uds_keepalive_reuses_single_connection_and_reconnects_on_server_close() {
@@ -57560,6 +57939,165 @@ esac
         for t in tasks.iter() {
             t.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn get_cluster_status_non_transport_error_does_not_mark_offline() {
+        use crate::proto::execution_service_server::ExecutionServiceServer;
+        use tonic::transport::server::TcpIncoming;
+
+        #[derive(Clone)]
+        struct PermissionDeniedCoord;
+
+        #[tonic::async_trait]
+        impl crate::proto::execution_service_server::ExecutionService for PermissionDeniedCoord {
+            async fn get_cluster_status(
+                &self,
+                _request: tonic::Request<GetClusterStatusRequest>,
+            ) -> Result<tonic::Response<ClusterStatus>, tonic::Status> {
+                Err(tonic::Status::permission_denied("bad token"))
+            }
+
+            async fn get_action_result(
+                &self,
+                _request: tonic::Request<GetActionResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::GetActionResultResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn prepare_action(
+                &self,
+                _request: tonic::Request<PrepareActionRequest>,
+            ) -> Result<tonic::Response<crate::proto::PrepareActionResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn verify_and_pin_outputs(
+                &self,
+                _request: tonic::Request<crate::proto::VerifyAndPinOutputsRequest>,
+            ) -> Result<tonic::Response<crate::proto::VerifyAndPinOutputsResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn get_c_object_result(
+                &self,
+                _request: tonic::Request<GetCObjectResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::GetCObjectResultResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn put_c_object_result(
+                &self,
+                _request: tonic::Request<PutCObjectResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::PutCObjectResultResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn execute_c(
+                &self,
+                _request: tonic::Request<ExecuteCRequest>,
+            ) -> Result<tonic::Response<crate::proto::ExecuteCResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type ExecuteStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::ExecuteEvent, tonic::Status>,
+            >;
+
+            async fn execute(
+                &self,
+                _request: tonic::Request<ExecuteRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type ExecuteShardsStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::ExecuteShardsEvent, tonic::Status>,
+            >;
+
+            async fn execute_shards(
+                &self,
+                _request: tonic::Request<ExecuteShardsRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteShardsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_url = format!("http://{}", listener.local_addr().unwrap());
+        let incoming = TcpIncoming::from(listener);
+        let coord_task = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(ExecutionServiceServer::new(PermissionDeniedCoord))
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let (state, client, uds_task) = spawn_sweep_test_daemon(dir.path()).await;
+
+        let res = client
+            .get_cluster_status_with_offline(&coord_url, None, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert!(!res.offline);
+        assert!(res.status.is_none());
+        assert!(!state.is_coordinator_circuit_open(&coord_url, Instant::now()));
+        assert!(state.coordinator_circuits.lock().unwrap().is_empty());
+
+        uds_task.abort();
+        coord_task.abort();
+    }
+
+    #[tokio::test]
+    async fn build_offline_stubs_record_take_and_reap() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, client, uds_task) = spawn_sweep_test_daemon(dir.path()).await;
+
+        state.record_build_offline_stubs(None, 2);
+        state.record_build_offline_stubs(Some(""), 2);
+        state.record_build_offline_stubs(Some("b1"), 0);
+        assert_eq!(client.take_build_offline_stubs("").await.unwrap(), 0);
+        assert_eq!(client.take_build_offline_stubs("b1").await.unwrap(), 0);
+
+        state.record_build_offline_stubs(Some("b1"), 2);
+        state.record_build_offline_stubs(Some("b1"), 3);
+        assert_eq!(client.take_build_offline_stubs("b1").await.unwrap(), 5);
+        assert_eq!(client.take_build_offline_stubs("b1").await.unwrap(), 0);
+
+        state.record_build_offline_stubs(Some("b2"), 4);
+        client
+            .finish_build("b2".to_string(), 1, 10)
+            .await
+            .unwrap();
+        assert_eq!(client.take_build_offline_stubs("b2").await.unwrap(), 0);
+
+        state.record_build_offline_stubs(Some("b3"), 1);
+        state.reap_stale_registered_builds(Duration::from_secs(60));
+        assert!(state.offline_stubs_builds.lock().unwrap().contains_key("b3"));
+        state.reap_stale_registered_builds(Duration::ZERO);
+        assert_eq!(client.take_build_offline_stubs("b3").await.unwrap(), 0);
+
+        uds_task.abort();
+    }
+
+    #[test]
+    fn cluster_status_result_legacy_wire_compat() {
+        let raw = r#"{"ClusterStatusResult":{"prost_bytes":null}}"#;
+        let resp: DaemonResponse = serde_json::from_str(raw).unwrap();
+        assert!(matches!(
+            resp,
+            DaemonResponse::ClusterStatusResult {
+                prost_bytes: None,
+                offline: false,
+            }
+        ));
     }
 }
 

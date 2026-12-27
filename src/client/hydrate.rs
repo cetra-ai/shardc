@@ -1719,6 +1719,22 @@ fn map_missing_digests_to_paths(
     missing
 }
 
+/// Returns `true` when an error returned by `DaemonClient` indicates the local daemon UDS
+/// socket itself could not be reached or dropped mid-request (so a direct gRPC fallback may
+/// still succeed). Returns `false` when the daemon responded with `DaemonResponse::Error`
+/// (e.g. Coordinator unreachable or circuit breaker open) — in which case bypassing the daemon
+/// to open a fresh direct gRPC connection would only multiply connect timeouts.
+fn is_daemon_uds_unavailable_error(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}");
+    if msg.contains("failed to connect to daemon socket")
+        || msg.contains("unexpected EOF reading UDS frame")
+        || msg.contains("truncated UDS frame length")
+    {
+        return true;
+    }
+    !msg.starts_with("daemon error:") && err.chain().any(|c| c.is::<std::io::Error>())
+}
+
 async fn hydrate_targets_with_daemon_or_direct(
     config: &Config,
     targets: &[HydrateTarget],
@@ -1734,10 +1750,10 @@ async fn hydrate_targets_with_daemon_or_direct(
     let outcome = if let Some(dc) = daemon {
         match dc.hydrate_stubs(&config.client.coordinator_url, targets).await {
             Ok(outcome) => outcome,
-            Err(err) => {
+            Err(err) if is_daemon_uds_unavailable_error(&err) => {
                 tracing::debug!(
                     error = %err,
-                    "daemon HydrateStubs failed; falling back to direct CAS hydration"
+                    "daemon UDS unavailable for HydrateStubs; falling back to direct CAS hydration"
                 );
                 let transport =
                     crate::transport::CoordinatorClientTransport::from_client_config(
@@ -1750,6 +1766,7 @@ async fn hydrate_targets_with_daemon_or_direct(
                 )
                 .await?
             }
+            Err(err) => return Err(err),
         }
     } else {
         let transport =
@@ -3659,13 +3676,14 @@ pub async fn hydrate_for_local_invocation_isolated(
                 });
             }
             Ok(_) => Some(dc),
-            Err(err) => {
+            Err(err) if is_daemon_uds_unavailable_error(&err) => {
                 tracing::debug!(
                     error = %err,
-                    "ensure_cas_blobs failed; falling back to overlays-direct"
+                    "daemon UDS unavailable for ensure_cas_blobs; falling back to overlays-direct"
                 );
                 None
             }
+            Err(err) => return Err(err),
         }
     } else {
         None
@@ -4277,6 +4295,34 @@ pub(crate) async fn discover_stubs_recursively(root: PathBuf) -> Vec<HydrateTarg
     })
     .await
     .unwrap_or_default()
+}
+
+/// Removes all discovered thin stubs (`MRSTUB01` and exec stubs) and their paired siblings
+/// under `target_root`. Used only when the Coordinator is offline and the user passed an
+/// explicit `--target-dir` / `CARGO_TARGET_DIR` that cannot be switched to `./target`.
+pub(crate) async fn remove_all_stubs_in_target_dir(
+    target_root: &Path,
+    dag_dir: &Path,
+) -> usize {
+    if !target_root.exists() {
+        return 0;
+    }
+    let targets = discover_stubs_recursively(target_root.to_path_buf()).await;
+    if targets.is_empty() {
+        return 0;
+    }
+    let pairs: Vec<(String, PathBuf)> = targets
+        .into_iter()
+        .map(|t| (t.stub.digest, t.path))
+        .collect();
+    let dag_dir = dag_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        cleanup_stale_stubs(&pairs, &DagStore::new(dag_dir))
+            .deleted_paths
+            .len()
+    })
+    .await
+    .unwrap_or(0)
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -7790,6 +7836,115 @@ pub fn extra_marker_for_svh_diff(_input: TokenStream) -> TokenStream {
                 rpc_succeeded: true,
             }
         );
+    }
+
+    #[test]
+    fn is_daemon_uds_unavailable_error_distinguishes_uds_vs_coordinator_errors() {
+        assert!(is_daemon_uds_unavailable_error(&anyhow::anyhow!(
+            "failed to connect to daemon socket /tmp/shardc.sock: No such file or directory"
+        )));
+        assert!(is_daemon_uds_unavailable_error(&anyhow::anyhow!(
+            "unexpected EOF reading UDS frame"
+        )));
+        assert!(is_daemon_uds_unavailable_error(&anyhow::anyhow!(
+            "truncated UDS frame length"
+        )));
+        let io_err: anyhow::Error =
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "broken pipe").into();
+        assert!(is_daemon_uds_unavailable_error(&io_err));
+
+        assert!(!is_daemon_uds_unavailable_error(&anyhow::anyhow!(
+            "daemon error: HydrateStubs failed: coordinator offline (circuit breaker open): http://127.0.0.1:50051"
+        )));
+        assert!(!is_daemon_uds_unavailable_error(&anyhow::anyhow!(
+            "daemon error: EnsureCasBlobs failed: failed to connect to coordinator at http://127.0.0.1:50051"
+        )));
+        // Even if wrapped with an io::Error source, `daemon error:` responses must never bypass daemon.
+        let daemon_wrapped_io = anyhow::Error::new(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "connection refused",
+        ))
+        .context("daemon error: HydrateStubs failed: coordinator unreachable");
+        assert!(!is_daemon_uds_unavailable_error(&daemon_wrapped_io));
+    }
+
+    #[tokio::test]
+    async fn hydrate_targets_does_not_bypass_daemon_when_circuit_breaker_open() {
+        use tokio::net::TcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // Bind a TCP listener that accepts and holds connections without sending an HTTP/2
+        // preface. Direct gRPC would block for the 5 s connect timeout against this listener,
+        // proving `hydrate_targets_with_daemon_or_direct` stays under 250 ms only if it fails
+        // fast from the daemon's open circuit breaker without dialing directly.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stalling_url = format!("http://{}", listener.local_addr().unwrap());
+        let stall_task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+
+        let (config, daemon, shutdown_tx, daemon_task) =
+            spawn_test_daemon_for_sweep(dir.path(), stalling_url.clone()).await;
+
+        let probe = daemon
+            .get_cluster_status_with_offline(&stalling_url, None, Duration::from_millis(100))
+            .await
+            .unwrap();
+        assert!(probe.offline, "timed-out probe must mark coordinator offline");
+
+        let stub_path = dir.path().join("target/shardc/debug/deps/libdemo-000.rlib");
+        let stub = write_stub_with_mtime(&stub_path, b"demo-rlib-bytes", false, None);
+        let targets = vec![HydrateTarget {
+            path: stub_path.clone(),
+            stub,
+        }];
+
+        let started = std::time::Instant::now();
+        let err = hydrate_targets_with_daemon_or_direct(&config, &targets, Some(&daemon))
+            .await
+            .expect_err("open circuit breaker must fail fast");
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "expected fail-fast < 250ms without direct gRPC dial, took {elapsed:?}"
+        );
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains(crate::client::daemon::COORDINATOR_OFFLINE_ERR_MARKER),
+            "expected daemon circuit-breaker error, got: {msg}"
+        );
+
+        let _ = shutdown_tx.send(());
+        let _ = daemon_task.await;
+        stall_task.abort();
+    }
+
+    #[tokio::test]
+    async fn remove_all_stubs_in_target_dir_deletes_stubs_and_preserves_real_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let target_root = dir.path().join("custom_target");
+        let deps_dir = target_root.join("release/deps");
+        fs::create_dir_all(&deps_dir).unwrap();
+        let dag_dir = dir.path().join("dag");
+
+        let stub_rlib = deps_dir.join("libdep-111.rlib");
+        let stub_rmeta = deps_dir.join("libdep-111.rmeta");
+        let real_rlib = deps_dir.join("libreal-222.rlib");
+
+        write_stub_with_mtime(&stub_rlib, b"stub-rlib-bytes", false, None);
+        write_stub_with_mtime(&stub_rmeta, b"stub-rmeta-bytes", false, None);
+        write_real_file(&real_rlib, b"real-compiled-rlib-bytes");
+
+        let removed = remove_all_stubs_in_target_dir(&target_root, &dag_dir).await;
+        assert_eq!(removed, 2);
+        assert!(!stub_rlib.exists(), "stub .rlib must be removed");
+        assert!(!stub_rmeta.exists(), "stub .rmeta must be removed");
+        assert!(real_rlib.exists(), "real non-stub file must be preserved");
     }
 }
 
