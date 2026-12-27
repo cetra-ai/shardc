@@ -4297,6 +4297,34 @@ pub(crate) async fn discover_stubs_recursively(root: PathBuf) -> Vec<HydrateTarg
     .unwrap_or_default()
 }
 
+/// Removes all discovered thin stubs (`MRSTUB01` and exec stubs) and their paired siblings
+/// under `target_root`. Used only when the Coordinator is offline and the user passed an
+/// explicit `--target-dir` / `CARGO_TARGET_DIR` that cannot be switched to `./target`.
+pub(crate) async fn remove_all_stubs_in_target_dir(
+    target_root: &Path,
+    dag_dir: &Path,
+) -> usize {
+    if !target_root.exists() {
+        return 0;
+    }
+    let targets = discover_stubs_recursively(target_root.to_path_buf()).await;
+    if targets.is_empty() {
+        return 0;
+    }
+    let pairs: Vec<(String, PathBuf)> = targets
+        .into_iter()
+        .map(|t| (t.stub.digest, t.path))
+        .collect();
+    let dag_dir = dag_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        cleanup_stale_stubs(&pairs, &DagStore::new(dag_dir))
+            .deleted_paths
+            .len()
+    })
+    .await
+    .unwrap_or(0)
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct StaleStubSweepReport {
     pub scanned_stubs: usize,
@@ -7894,6 +7922,29 @@ pub fn extra_marker_for_svh_diff(_input: TokenStream) -> TokenStream {
         let _ = shutdown_tx.send(());
         let _ = daemon_task.await;
         stall_task.abort();
+    }
+
+    #[tokio::test]
+    async fn remove_all_stubs_in_target_dir_deletes_stubs_and_preserves_real_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let target_root = dir.path().join("custom_target");
+        let deps_dir = target_root.join("release/deps");
+        fs::create_dir_all(&deps_dir).unwrap();
+        let dag_dir = dir.path().join("dag");
+
+        let stub_rlib = deps_dir.join("libdep-111.rlib");
+        let stub_rmeta = deps_dir.join("libdep-111.rmeta");
+        let real_rlib = deps_dir.join("libreal-222.rlib");
+
+        write_stub_with_mtime(&stub_rlib, b"stub-rlib-bytes", false, None);
+        write_stub_with_mtime(&stub_rmeta, b"stub-rmeta-bytes", false, None);
+        write_real_file(&real_rlib, b"real-compiled-rlib-bytes");
+
+        let removed = remove_all_stubs_in_target_dir(&target_root, &dag_dir).await;
+        assert_eq!(removed, 2);
+        assert!(!stub_rlib.exists(), "stub .rlib must be removed");
+        assert!(!stub_rmeta.exists(), "stub .rmeta must be removed");
+        assert!(real_rlib.exists(), "real non-stub file must be preserved");
     }
 }
 
